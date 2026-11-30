@@ -390,27 +390,41 @@ struct Recorded {
     id: String,
     raw: String,
     version: String,
+    /// The call that made the recording, as the manifest comment spells it
+    /// (`bitcoin-cli getnetworkinfo`, `NUT-06 GET /v1/info`).
+    call: String,
 }
+
+/// What each recorded call in the manifest is, as the loaded entry's `[version.call]`
+/// spells it: (manifest text, form, descriptor).
+const RECORDED_CALLS: [(&str, &str, &str); 5] = [
+    ("bitcoin-cli getnetworkinfo", "rpc", "getnetworkinfo"),
+    ("lightning-cli getinfo", "cli", "lightning-cli getinfo"),
+    ("lncli version", "grpc", "verrpc.Versioner/GetVersion"),
+    ("NUT-06 GET /v1/info", "http", "GET /v1/info"),
+    ("NIP-11 GET /", "http", "GET /"),
+];
 
 /// Reads the `# <svc> reported "<raw>" (...)` comments and the `[[service]]`
 /// block that follows each one from the lab's recorded manifest.
 fn recordings(text: &str) -> Vec<Recorded> {
-    let head = Regex::new(r#"^# ([a-z0-9-]+) reported "([^"]*)" \("#).unwrap();
+    let head =
+        Regex::new(r#"^# ([a-z0-9-]+) reported "([^"]*)" \((.*) \.[A-Za-z0-9_.]+\)"#).unwrap();
     let kv = |l: &str, key: &str| -> Option<String> {
         let rest = l.strip_prefix(key)?.strip_prefix(" = \"")?;
         Some(rest.strip_suffix('"')?.to_string())
     };
     let mut out = Vec::new();
-    let mut pending: Option<(String, String)> = None;
+    let mut pending: Option<(String, String, String)> = None;
     let mut id: Option<String> = None;
     for l in text.lines() {
         if let Some(c) = head.captures(l) {
-            pending = Some((c[1].to_string(), c[2].to_string()));
+            pending = Some((c[1].to_string(), c[2].to_string(), c[3].to_string()));
             id = None;
         } else if let Some(i) = kv(l, "id") {
             id = Some(i);
         } else if let Some(ver) = kv(l, "version") {
-            let (service, raw) = pending
+            let (service, raw, call) = pending
                 .take()
                 .expect("a version line follows a reported line");
             out.push(Recorded {
@@ -418,6 +432,7 @@ fn recordings(text: &str) -> Vec<Recorded> {
                 id: id.take().expect("an id line comes first"),
                 raw,
                 version: ver,
+                call,
             });
         }
     }
@@ -453,6 +468,20 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
             .get(id)
             .ok_or(format!("recorded service `{id}` has no catalog entry"))?;
         let e = loaded_entry(id, entry)?;
+        // The recording belongs to the call that made it: the loaded entry must name that call.
+        let recorded_call = RECORDED_CALLS
+            .iter()
+            .find(|(text, _, _)| *text == r.call)
+            .map(|(_, form, descriptor)| (*form, descriptor.to_string()));
+        if recorded_call.is_none()
+            || e.version_call()
+                .call()
+                .call()
+                .map(catalog::Call::descriptor)
+                != recorded_call
+        {
+            return Err(format!("{id}: version.call does not match recording #{n}"));
+        }
         let (proof, key) = match e.version_call().source() {
             Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
                 let missing = || {
@@ -505,11 +534,11 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                 "recording {n} ({id}): no recorded version reply file"
             ))?;
         let reply = recorded_reply(vfile, venvelope, field).ok_or(format!(
-            "{id}: recording {n}: the recorded reply has no string field `{field}`"
+            "{id}: recording {n}: version.call.field has no string value in the recorded reply"
         ))?;
         if reply.expose_untrusted() != &r.raw {
             return Err(format!(
-                "{id}: recording {n}: the recorded reply's field `{field}` differs from the manifest's reported value"
+                "{id}: recording {n}: version.call.field in the recorded reply differs from the manifest's reported value"
             ));
         }
         if proof.read_version(&key, &reply) != VersionMatch::Read(r.version.as_str()) {
@@ -876,7 +905,7 @@ fn the_recording_judge_reads_the_named_field() {
     };
     assert!(
         e == format!(
-            "core-lightning: recording {n}: the recorded reply has no string field `missing`"
+            "core-lightning: recording {n}: version.call.field has no string value in the recorded reply"
         ),
         "wrong refusal for a missing field"
     );
@@ -884,27 +913,33 @@ fn the_recording_judge_reads_the_named_field() {
 
 #[test]
 fn the_recordings_judge_asks_the_loaded_entry() {
+    // Codex r8 M2, restored in r11: the recording stays as recorded; the loaded entry is
+    // changed so it can no longer read it, and the judge must refuse.
     let good = entries();
-    let manifest = read("fixtures/lab-recorded/manifest.toml");
-    let mut rec = recordings(&manifest);
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
     assert!(
         check_recordings(&good, &rec).is_ok(),
         "judge refused the recorded lab"
     );
     let mut changed = good;
-    changed
+    let v = changed
         .get_mut("core-lightning")
         .unwrap()
         .get_mut("version")
         .unwrap()
         .as_table_mut()
-        .unwrap()
-        .insert(
-            "regex".into(),
-            Value::String(r"^v?(?P<version>26\.06\.9|7)$".into()),
-        );
+        .unwrap();
+    v.insert(
+        "regex".into(),
+        Value::String(r"^v(?P<version>26\.06\.8)$".into()),
+    );
+    // The entry's own example must still load, so it moves with the regex.
+    let ex = v["examples"].as_array_mut().unwrap()[0]
+        .as_table_mut()
+        .unwrap();
+    ex.insert("raw".into(), Value::String("v26.06.8".into()));
+    ex.insert("version".into(), Value::String("26.06.8".into()));
     let n = rec.iter().position(|r| r.service == "cln").unwrap();
-    rec[n].version = "7".into();
     let Err(e) = check_recordings(&changed, &rec) else {
         panic!("judge accepted a reply the loaded entry refuses");
     };
@@ -913,6 +948,55 @@ fn the_recordings_judge_asks_the_loaded_entry() {
             "core-lightning: the loaded entry on the recording {n} reply does not give the version the lab recorded"
         ),
         "core-lightning: wrong refusal for recording {n}"
+    );
+}
+
+#[test]
+fn the_recording_judge_binds_each_recording_to_its_call() {
+    // Codex r10 M1, Opus r10 M1: the loaded entry's `[version.call]` must be the call the
+    // manifest says made the recording, or the recorded reply says nothing about the entry.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let mut bad = entries();
+    bad.get_mut("nutshell")
+        .unwrap()
+        .get_mut("version")
+        .unwrap()
+        .get_mut("call")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("path".into(), Value::String("/".into()));
+    let n = rec.iter().position(|r| r.service == "nutshell").unwrap();
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge certified an entry whose call is not the recorded one");
+    };
+    assert!(
+        e == format!("nutshell: version.call does not match recording #{n}"),
+        "nutshell: wrong refusal for a different call"
+    );
+}
+
+#[test]
+fn judge_failures_never_print_a_setting() {
+    // Codex r10 M2: a judge failure names the schema path, the slug and the index, never
+    // the configured value.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let mut bad = entries();
+    bad.get_mut("core-lightning")
+        .unwrap()
+        .get_mut("version")
+        .unwrap()
+        .get_mut("call")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("field".into(), Value::String("operator_canary_17".into()));
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge certified a version field that is not in the reply");
+    };
+    assert!(
+        !e.contains("operator_canary_17") && e.contains("version.call.field"),
+        "core-lightning: the refusal prints a setting or lacks the schema path"
     );
 }
 
@@ -1143,6 +1227,37 @@ fn refused(stem: &str, text: &str, expect: &str) {
 fn replaced(text: &str, from: &str, to: &str) -> String {
     assert!(text.contains(from), "mutation target is gone");
     text.replacen(from, to, 1)
+}
+
+#[test]
+fn display_text_has_one_rule() {
+    // Codex r10 M3: one predicate decides display text: no control, no Unicode Cf, no
+    // U+2028 / U+2029. The shipped entry passes; each hidden-character summary is refused.
+    let lnd = text_of("lnd");
+    let from = "summary = \"Lightning Labs' Lightning Network node.\"";
+    validate(
+        "lnd",
+        &replaced(&lnd, from, "summary = \"caf\u{e9} \u{1f415} node\""),
+    )
+    .unwrap();
+    for (n, bad) in [
+        "first\u{2028}second",
+        "first\u{2029}second",
+        "first\u{0890}second",
+        "a\u{200d}b",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = replaced(&lnd, from, &format!("summary = \"{bad}\""));
+        match validate("lnd", &text) {
+            Ok(_) => panic!("lnd: summary case {n} was accepted"),
+            Err(e) => assert!(
+                e.contains("entry.summary must be one non-empty line"),
+                "lnd: wrong refusal for summary case {n}"
+            ),
+        }
+    }
 }
 
 #[test]
@@ -4890,6 +5005,7 @@ fn judge_messages_never_print_reply_text() {
         id: "other".into(),
         raw: "qzxmark.1".into(),
         version: "x".into(),
+        call: String::new(),
     }];
     let Err(e) = check_negative(&entries, &rec) else {
         panic!("lnd: the judge accepted a cross-entry reply");

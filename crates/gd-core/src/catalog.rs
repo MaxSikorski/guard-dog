@@ -1578,14 +1578,18 @@ fn key_label(k: &str) -> String {
     }
 }
 
-/// Characters of Unicode category Cf (format) plus the bidi controls: they draw
-/// nothing but can hide or reorder text, so they never belong in display text.
-fn is_format_char(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
-        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+/// Unicode category Cf (format characters, bidi controls among them).
+/// `None` only if the pattern failed to compile, and then no text passes.
+static FORMAT_CHAR: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\p{Cf}").ok());
+
+/// The one rule for display text: no control character, no Unicode Cf (format and
+/// bidi characters draw nothing but can hide or reorder text), and no line or
+/// paragraph separator (U+2028, U+2029). Every one-line field uses this.
+#[must_use]
+pub fn display_text_ok(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && FORMAT_CHAR.as_ref().is_some_and(|re| !re.is_match(s))
 }
 
 fn string<'a>(t: &'a Table, k: &str, ctx: &str) -> R<&'a str> {
@@ -1597,7 +1601,7 @@ fn string<'a>(t: &'a Table, k: &str, ctx: &str) -> R<&'a str> {
 
 fn line<'a>(t: &'a Table, k: &str, ctx: &str) -> R<&'a str> {
     let s = string(t, k, ctx)?;
-    if s.is_empty() || s.chars().any(|c| c.is_control() || is_format_char(c)) {
+    if s.is_empty() || !display_text_ok(s) {
         return Err(format!(
             "{ctx}.{k} must be one non-empty line with no control, format or bidi characters"
         ));
@@ -2810,7 +2814,7 @@ fn parse_entry(t: &Table, stem: &str) -> R<Entry> {
         https_parts(s).map_err(|e| format!("review.sources: {e}"))?;
     }
     for item in &todo {
-        if item.is_empty() || item.chars().any(|c| c.is_control() || is_format_char(c)) {
+        if item.is_empty() || !display_text_ok(item) {
             return Err("review.todo items must be one non-empty line".into());
         }
     }
