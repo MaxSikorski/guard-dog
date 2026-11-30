@@ -27,6 +27,11 @@ zeroize = "=1.9.1"
 # WebSocket client for ws:// (lab relay). No TLS, no extras.
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 
+# Linux-only key store: openat2, statx, fstatfs and geteuid without `unsafe`.
+# Already locked through tempfile; permissive (Apache-2.0 / MIT).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "process"] }
+
 [features]
 # Test-only helpers for this crate's own integration tests. Off by default, so
 # no release build ships them; the tests turn it on through the dev-dependency below.

@@ -59,6 +59,7 @@ impl Keys {
     }
 
     /// The secret as hex, for the key file only.
+    #[cfg(target_os = "linux")]
     pub(crate) fn secret_hex(&self) -> Zeroizing<String> {
         let bytes = Zeroizing::new(self.signing.to_bytes());
         Zeroizing::new(hex_encode(bytes.as_slice()))
