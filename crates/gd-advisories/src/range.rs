@@ -306,6 +306,19 @@ where
         let listed = item.expose_untrusted().trim_ascii();
         let place = Place::Listed { index };
         match &candidate {
+            Some(Candidate::Between { .. })
+                if scheme.interval_list_match(raw, listed).is_some() =>
+            {
+                if scheme.interval_list_match(raw, listed) == Some(true) {
+                    positive.get_or_insert(place);
+                } else {
+                    keep_smallest(
+                        &mut first_unknown,
+                        UnknownReason::SameVersionDifferentSpelling,
+                        place,
+                    );
+                }
+            }
             Some(Candidate::Between { low, high }) => match scheme.parse(listed) {
                 Ok(l) if l >= *low && high.as_ref().is_none_or(|h| l < *h) => {
                     keep_smallest(
@@ -326,7 +339,15 @@ where
                     positive.get_or_insert(place);
                 }
                 Some(false) => {
-                    if let Some(Candidate::Exact(v)) = other
+                    if scheme.parse(listed).is_err() {
+                        // The scheme could compare the two strings but cannot
+                        // read the listed one as a version: never a miss.
+                        keep_smallest(
+                            &mut first_unknown,
+                            UnknownReason::UnreadableListedVersion,
+                            place,
+                        );
+                    } else if let Some(Candidate::Exact(v)) = other
                         && scheme.same_version(v, listed) == Some(true)
                     {
                         keep_smallest(
@@ -469,12 +490,12 @@ fn eval_range<S: VersionScheme + ?Sized>(
     let mut limits: Vec<S::Version> = Vec::new();
     let mut unbounded = false;
     // A SEMVER range's events are always strict SemVer, whatever scheme reads
-    // the installed value; ECOSYSTEM events use the scheme's own reading.
+    // the installed value; ECOSYSTEM events use the scheme's own boundary reading.
     let boundary = |s: &str| {
         if matches!(range.kind, RangeKind::Semver) {
             scheme.parse_semver_boundary(s)
         } else {
-            scheme.parse(s)
+            scheme.parse_boundary(s)
         }
     };
     for (index, event) in range.events.iter().enumerate() {
