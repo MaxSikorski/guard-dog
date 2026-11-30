@@ -2350,12 +2350,18 @@ const H_RUNE: &str = "Abc_def-ghi=jklMNO";
 #[cfg(unix)]
 fn run_lib(name: &str, case: &str) -> Harness {
     let dir = std::env::temp_dir().join(format!("gd-lab-lib-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    run_lib_in(&dir, &root().join("lab"), case)
+}
+
+/// The same, in the temporary folder `dir` and with `lib.sh` taken from `lab`. Both paths
+/// reach the script through the environment and are used as quoted variables, never pasted
+/// into the script text, so any characters in them are only characters.
+#[cfg(unix)]
+fn run_lib_in(dir: &Path, lab: &Path, case: &str) -> Harness {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
     let script = format!(
         r#"set -euo pipefail
-LAB_DIR='{lab}'
-D='{dir}'
 . "$LAB_DIR/lib.sh"
 fail() {{ echo "FAILED: $*" >&2; exit 1; }}
 BODY='{{"ok":1}}'
@@ -2373,8 +2379,6 @@ REPLY_SECRETS=("$WATCH_PASSWORD" "$MAC_HEX" "$RUNE")
 {case}
 lab_requests_toml > "$D/requests.toml"
 "#,
-        lab = root().join("lab").display(),
-        dir = dir.display(),
         pw = h_password(),
         mac = H_MAC,
         rune = H_RUNE,
@@ -2384,6 +2388,8 @@ lab_requests_toml > "$D/requests.toml"
         .arg(script)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("LAB_DIR", lab)
+        .env("D", dir)
         .output()
         .unwrap();
     let mut replies = Vec::new();
@@ -2407,8 +2413,31 @@ lab_requests_toml > "$D/requests.toml"
         argv: fs::read_to_string(dir.join("argv.log")).unwrap_or_default(),
         stdin: fs::read_to_string(dir.join("stdin.log")).unwrap_or_default(),
     };
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(dir);
     h
+}
+
+/// Round 16 (Codex r15 M10): the harness works from a folder whose name is shell syntax
+/// (`O'Brien $(x)`), with a copy of `lib.sh` in it, and runs nothing from the name.
+#[cfg(unix)]
+#[test]
+fn the_offline_harness_survives_odd_folder_names() {
+    let parent = std::env::temp_dir().join(format!("gd-lab-odd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&parent);
+    let odd = parent.join("O'Brien $(touch pwned)");
+    let lab = odd.join("lab");
+    fs::create_dir_all(&lab).unwrap();
+    fs::copy(root().join("lab/lib.sh"), lab.join("lib.sh")).unwrap();
+    let h = run_lib_in(
+        &odd.join("work"),
+        &lab,
+        "lab_call http://nutshell:3338/v1/info </dev/null\nlab_record nutshell info",
+    );
+    let ran = parent.join("O'Brien $(touch pwned)/pwned").exists() || Path::new("pwned").exists();
+    let _ = fs::remove_dir_all(&parent);
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert_eq!(h.replies, ["nutshell/info.json"]);
+    assert!(!ran, "text in a folder name was run as a command");
 }
 
 /// up.sh's seven request shapes, in its order, with the same `lab_call` arguments and the
@@ -2751,4 +2780,79 @@ exit 0"#,
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(130));
     assert!(s.lock().symlink_metadata().is_err(), "lock left behind");
+}
+
+/// Round 16 (Opus r15 M1, Codex r15 M6, Neon M1): a TERM or HUP sent to the whole process group
+/// (as `timeout` does, or a closing terminal) arrives while the lab is started but the chain
+/// checks have not passed. The two output filters ignore it and end only at end of input, so
+/// the child's cleanup can still write its messages: the child's own exit code (130), the
+/// teardown ran, the lock is gone, and nothing from the group is left running.
+#[cfg(unix)]
+#[test]
+fn a_group_signal_to_up_sh_still_cleans_up() {
+    use std::os::unix::process::CommandExt;
+    for sig in ["TERM", "HUP"] {
+        let s = Scratch::with_docker(
+            &format!("group-{sig}"),
+            FAKE_OPENSSL,
+            // `up` marks "started" and then hangs; `down` marks the teardown.
+            r#"case " $* " in
+  *" up "*) : > "$PWD/marker-started"; sleep 30 ;;
+  *" down "*) : > "$PWD/marker-teardown" ;;
+esac
+exit 0"#,
+        );
+        let mut child = std::process::Command::new("/bin/bash")
+            .arg(s.dir.join("lab/up.sh"))
+            .current_dir(&s.dir)
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", s.dir.join("bin").display()),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id().to_string();
+        let t0 = std::time::Instant::now();
+        while !s.dir.join("marker-started").exists() {
+            assert!(t0.elapsed().as_secs() < 10, "{sig}: the lab never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sent = std::process::Command::new("kill")
+            .args([format!("-{sig}"), "--".into(), format!("-{group}")])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{sig}: the signal was not sent");
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130), "{sig}: the exit code");
+        assert!(
+            s.dir.join("marker-teardown").exists(),
+            "{sig}: the teardown did not run"
+        );
+        assert!(
+            s.lock().symlink_metadata().is_err(),
+            "{sig}: lock left behind"
+        );
+        // Nothing from the group is still running (allow a moment for the last to exit).
+        let t0 = std::time::Instant::now();
+        loop {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", "--", &format!("-{group}")])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                break;
+            }
+            assert!(
+                t0.elapsed().as_secs() < 5,
+                "{sig}: a process of the group is still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
 }

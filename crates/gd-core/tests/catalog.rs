@@ -97,6 +97,23 @@ const RECORDED_VERSIONS: [(&str, &str, &str); 5] = [
     ("strfry", "strfry/nip11.json", ""),
 ];
 
+/// The credential each recorded request must carry, by reply file: reviewed here, never read
+/// from the file under test. `None` is no credential.
+const RECORDED_AUTH: [(&str, Option<&str>); 7] = [
+    // Bitcoin Core: the least-privileged `gdwatch` login (HTTP Basic), for both calls.
+    ("bitcoind/getnetworkinfo.json", Some("basic-gdwatch")),
+    ("bitcoind/getblockchaininfo.json", Some("basic-gdwatch")),
+    // LND's state probe needs no credential (the entry's recognize probe sends none).
+    ("lnd/state.json", None),
+    // LND's version call needs a "macaroon baked with info:read".
+    ("lnd/versioner-version.json", Some("macaroon")),
+    // Core Lightning's version call needs a rune restricted to getinfo.
+    ("cln/getinfo.json", Some("rune")),
+    // Nutshell's /v1/info and strfry's NIP-11 document are public.
+    ("nutshell/info.json", None),
+    ("strfry/nip11.json", None),
+];
+
 const LAB_FILE: &str = "lab/compose.yml";
 
 fn root() -> PathBuf {
@@ -404,7 +421,11 @@ struct RecordedRequest {
     /// The URL host, a compose service name (empty for a request with no host).
     host: String,
     port: Option<u16>,
+    /// The URL path (`/` for every JSON-RPC call).
+    path: String,
     accept: Option<String>,
+    /// The credential kind the request carried (`basic-gdwatch`, `macaroon`, `rune`), if any.
+    auth: Option<String>,
     /// `GET /path`, a method name, or the command line.
     descriptor: String,
 }
@@ -440,14 +461,16 @@ struct Request<'a> {
 struct Equivalent {
     /// The catalog side: form, port and descriptor (a command's words joined by spaces).
     catalog: (&'static str, Option<u16>, &'static str),
-    /// The recorded side: form, port, `Accept` (`None` for none), the full descriptor and
-    /// the host (the compose service the REST call went to).
+    /// The recorded side: form, port, `Accept` (`None` for none), the full descriptor, the
+    /// host (the compose service the REST call went to) and the credential kind the call
+    /// carried (`None` for none).
     recorded: (
         &'static str,
         Option<u16>,
         Option<&'static str>,
         &'static str,
         &'static str,
+        Option<&'static str>,
     ),
     /// Why one stands for the other.
     reason: &'static str,
@@ -462,19 +485,33 @@ struct Equivalent {
 const EQUIVALENT_REQUESTS: [Equivalent; 3] = [
     Equivalent {
         catalog: ("grpc", Some(10009), "lnrpc.State/GetState"),
-        recorded: ("http", Some(8080), None, "GET /v1/state", "lnd"),
+        recorded: ("http", Some(8080), None, "GET /v1/state", "lnd", None),
         reason: "LND's REST proxy (grpc-gateway) maps State.GetState to GET /v1/state and returns the same `state` field (gRPC sends `state` as an enum number, REST as protojson enum names: K1 must render the names before matching, because the probe's `match` expects them)",
         doc: "lightningnetwork/lnd lnrpc/stateservice.yaml (https://lightning.engineering/api-docs/api/lnd/state/get-state/)",
     },
     Equivalent {
         catalog: ("grpc", Some(10009), "verrpc.Versioner/GetVersion"),
-        recorded: ("http", Some(8080), None, "GET /v2/versioner/version", "lnd"),
+        recorded: (
+            "http",
+            Some(8080),
+            None,
+            "GET /v2/versioner/version",
+            "lnd",
+            Some("macaroon"),
+        ),
         reason: "grpc-gateway maps Versioner.GetVersion to GET /v2/versioner/version, same `version` field",
         doc: "lightningnetwork/lnd lnrpc/verrpc/verrpc.yaml (https://lightning.engineering/api-docs/api/lnd/versioner/get-version/)",
     },
     Equivalent {
         catalog: ("cli", None, "lightning-cli getinfo"),
-        recorded: ("http", Some(3010), None, "POST /v1/getinfo", "cln"),
+        recorded: (
+            "http",
+            Some(3010),
+            None,
+            "POST /v1/getinfo",
+            "cln",
+            Some("rune"),
+        ),
         reason: "clnrest exposes every JSON-RPC method as POST /v1/<method> with the same reply object that lightning-cli getinfo prints",
         doc: "https://docs.corelightning.org/docs/rest",
     },
@@ -498,6 +535,16 @@ fn request_matches_with(
     recorded: &RecordedRequest,
     table: &[Equivalent],
 ) -> Result<(), String> {
+    // The host comes first: the row must be for the compose service this entry runs as, and
+    // must sit in that service's reply folder, before any direct or table matching.
+    if let Some(host) = entry.host
+        && (recorded.host != host || recorded.file.split('/').next() != Some(host))
+    {
+        return Err(format!(
+            "{}: {}.host does not match recording #{}",
+            entry.slug, entry.path, entry.n
+        ));
+    }
     let direct = request_equal(entry, recorded);
     if direct.is_ok() {
         return direct;
@@ -511,6 +558,7 @@ fn request_matches_with(
                 && row.recorded.2 == recorded.accept.as_deref()
                 && row.recorded.3 == recorded.descriptor
                 && row.recorded.4 == recorded.host
+                && row.recorded.5 == recorded.auth.as_deref()
         });
         if through_a_row {
             return Ok(());
@@ -578,6 +626,10 @@ fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), Stri
                     if *method != recorded.descriptor {
                         return fail(&format!("{}.method", entry.path));
                     }
+                    // A JSON-RPC call goes to the endpoint's root path.
+                    if matches!(call.kind(), CallKind::Rpc { .. }) && recorded.path != "/" {
+                        return fail(&format!("{}.path", entry.path));
+                    }
                     if recorded.accept.is_some() {
                         return fail(&format!("{}.accept", entry.path));
                     }
@@ -585,11 +637,6 @@ fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), Stri
                 _ => return fail(&entry.path),
             }
         }
-    }
-    if let Some(host) = entry.host
-        && recorded.host != host
-    {
-        return fail(&format!("{}.host", entry.path));
     }
     let port_ok = if has_port {
         entry.port == recorded.port
@@ -799,7 +846,9 @@ fn parse_requests(text: &str) -> Result<Vec<RecordedRequest>, String> {
             form: transport.to_string(),
             host: host.to_string(),
             port: Some(port),
+            path: path.to_string(),
             accept: accept.map(str::to_string),
+            auth: text("auth")?.map(str::to_string),
             descriptor,
         });
     }
@@ -841,6 +890,15 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
             if q.host != r.service || q.file.split('/').next() != Some(r.service.as_str()) {
                 return Err(format!(
                     "recording {n} ({id}): request {i}: its host or reply folder is not the service"
+                ));
+            }
+        }
+        // Each request carries exactly the credential the reviewed table expects for its file.
+        for (i, q) in r.requests.iter().enumerate() {
+            let want = RECORDED_AUTH.iter().find(|(f, _)| *f == q.file);
+            if want.is_none_or(|(_, auth)| *auth != q.auth.as_deref()) {
+                return Err(format!(
+                    "recording {n} ({id}): request {i}: its credential is not the expected one"
                 ));
             }
         }
@@ -6288,12 +6346,22 @@ fn rec_req(
         ("http", _) => "strfry",
         _ => "",
     };
+    // The path and the credential the shipped request of that shape has.
+    let path = descriptor.split_once(' ').map_or("/", |(_, p)| p);
+    let auth = match descriptor {
+        "GET /v2/versioner/version" => Some("macaroon"),
+        "POST /v1/getinfo" => Some("rune"),
+        _ if form == "rpc" => Some("basic-gdwatch"),
+        _ => None,
+    };
     RecordedRequest {
-        file: "x/y.json".into(),
+        file: format!("{host}/y.json"),
         form: form.into(),
         host: host.into(),
         port,
+        path: path.into(),
         accept: accept.map(str::to_string),
+        auth: auth.map(str::to_string),
         descriptor: descriptor.into(),
     }
 }
@@ -6303,8 +6371,12 @@ fn request_matches_compares_every_field() {
     // Codex catalog r11: one function compares the whole request; each field fails alone,
     // with fixed text, and never prints the configured or the recorded value.
     let cat = catalog::embedded().unwrap();
+    // These cases vary one other field at a time, so the host is the entry's own.
     let check = |slug: &'static str, rec: &RecordedRequest| {
-        request_matches(&version_request(slug, cat.get(slug).unwrap(), 3), rec)
+        let mut rec = rec.clone();
+        rec.host = lab_service(slug).unwrap().into();
+        rec.file = format!("{}/y.json", rec.host);
+        request_matches(&version_request(slug, cat.get(slug).unwrap(), 3), &rec)
     };
     // Controls: the shipped requests match themselves.
     let fry = rec_req("http", Some(7777), Some("application/nostr+json"), "GET /");
@@ -7039,4 +7111,157 @@ fn requests_toml_is_read_strictly() {
         e == "request 5: port is not 1 to 65535",
         "the refusal is not the row index and the field"
     );
+}
+
+// ---------- round 16: the judge compares the whole recorded request ----------
+
+/// The shipped recordings with one request row changed: the file's row is edited by `edit`.
+fn recordings_with(file: &str, edit: impl FnOnce(&mut RecordedRequest)) -> Vec<Recorded> {
+    let mut recs = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let q = recs
+        .iter_mut()
+        .flat_map(|r| r.requests.iter_mut())
+        .find(|q| q.file == file)
+        .expect("the file has a request row");
+    edit(q);
+    recs
+}
+
+#[test]
+fn every_field_of_a_recorded_request_is_compared_or_expected() {
+    // Codex catalog r15 M5, M8: the path, the credential and the host of each row are
+    // checked, not dropped. Control: every shipped row passes.
+    let shipped = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    check_recordings(&entries(), &shipped).unwrap();
+    for (what, file, edit) in [
+        (
+            "a bitcoind row with another path",
+            "bitcoind/getnetworkinfo.json",
+            Box::new(|q: &mut RecordedRequest| q.path = "/other".into())
+                as Box<dyn FnOnce(&mut RecordedRequest)>,
+        ),
+        (
+            "a bitcoind row with a rune",
+            "bitcoind/getnetworkinfo.json",
+            Box::new(|q| q.auth = Some("rune".into())),
+        ),
+        (
+            "a bitcoind row with no login",
+            "bitcoind/getblockchaininfo.json",
+            Box::new(|q| q.auth = None),
+        ),
+        (
+            "LND's state row with a macaroon",
+            "lnd/state.json",
+            Box::new(|q| q.auth = Some("macaroon".into())),
+        ),
+        (
+            "LND's versioner row with no macaroon",
+            "lnd/versioner-version.json",
+            Box::new(|q| q.auth = None),
+        ),
+        (
+            "a cln row with no rune",
+            "cln/getinfo.json",
+            Box::new(|q| q.auth = None),
+        ),
+        (
+            "a cln row with a macaroon",
+            "cln/getinfo.json",
+            Box::new(|q| q.auth = Some("macaroon".into())),
+        ),
+        (
+            "a nutshell row with a login",
+            "nutshell/info.json",
+            Box::new(|q| q.auth = Some("rune".into())),
+        ),
+        (
+            "a strfry row with a login",
+            "strfry/nip11.json",
+            Box::new(|q| q.auth = Some("basic-gdwatch".into())),
+        ),
+    ] {
+        let recs = recordings_with(file, edit);
+        assert!(
+            check_recordings(&entries(), &recs).is_err(),
+            "{what} was accepted"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_login_must_match_through_a_table_row_too() {
+    // The equivalence rows carry the credential of their recorded side and match it exactly.
+    let cat = catalog::embedded().unwrap();
+    let lnd = cat.get("lnd").unwrap();
+    let probe = probe_request("lnd", lnd, 0, 3);
+    let mut state = rec_req("http", Some(8080), None, "GET /v1/state");
+    assert!(request_matches(&probe, &state).is_ok());
+    state.auth = Some("macaroon".into());
+    assert!(
+        request_matches(&probe, &state).is_err(),
+        "lnd: a state request with a macaroon matched the table row"
+    );
+    let version = version_request("lnd", lnd, 3);
+    let mut call = rec_req("http", Some(8080), None, "GET /v2/versioner/version");
+    assert!(request_matches(&version, &call).is_ok());
+    call.auth = None;
+    assert!(
+        request_matches(&version, &call).is_err(),
+        "lnd: no macaroon matched"
+    );
+    let cln = version_request("core-lightning", cat.get("core-lightning").unwrap(), 3);
+    let mut info = rec_req("http", Some(3010), None, "POST /v1/getinfo");
+    assert!(request_matches(&cln, &info).is_ok());
+    info.auth = None;
+    assert!(
+        request_matches(&cln, &info).is_err(),
+        "cln: no rune matched"
+    );
+}
+
+#[test]
+fn a_json_rpc_request_goes_to_the_root_path() {
+    let cat = catalog::embedded().unwrap();
+    let ask = version_request("bitcoin-core", cat.get("bitcoin-core").unwrap(), 3);
+    let mut rec = rec_req("rpc", Some(18443), None, "getnetworkinfo");
+    assert!(request_matches(&ask, &rec).is_ok());
+    rec.path = "/other".into();
+    assert_eq!(
+        request_matches(&ask, &rec),
+        Err("bitcoin-core: version.call.path does not match recording #3".to_string())
+    );
+}
+
+#[test]
+fn the_host_is_checked_before_any_matching() {
+    // Codex catalog r15 M5: a row whose host is right for its file but wrong for the entry
+    // fails first, with the host named, whatever else differs.
+    let cat = catalog::embedded().unwrap();
+    let ask = version_request("nutshell", cat.get("nutshell").unwrap(), 3);
+    let mut rec = rec_req("http", Some(3338), None, "GET /v1/info");
+    rec.host = "strfry".into();
+    rec.file = "strfry/nip11.json".into();
+    assert_eq!(
+        request_matches(&ask, &rec),
+        Err("nutshell: version.call.host does not match recording #3".to_string())
+    );
+    // Even when the form, the path and the port are also wrong, the host comes first.
+    let mut other = rec_req("rpc", Some(1), Some("x/y"), "canary_recorded_17");
+    other.host = "strfry".into();
+    other.file = "strfry/nip11.json".into();
+    assert_eq!(
+        request_matches(&ask, &other),
+        Err("nutshell: version.call.host does not match recording #3".to_string())
+    );
+    // A host that is the entry's service but a file in another folder fails too.
+    let mut stray = rec_req("http", Some(3338), None, "GET /v1/info");
+    stray.file = "strfry/nip11.json".into();
+    assert!(request_matches(&ask, &stray).is_err());
+    // The table rows are behind the same check.
+    let lnd = probe_request("lnd", cat.get("lnd").unwrap(), 0, 3);
+    let mut state = rec_req("http", Some(8080), None, "GET /v1/state");
+    state.host = "strfry".into();
+    state.file = "strfry/nip11.json".into();
+    assert!(request_matches(&lnd, &state).is_err());
 }

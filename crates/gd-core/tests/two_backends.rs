@@ -1749,6 +1749,19 @@ fn request_rows(text: &str, what: &str) -> Result<Vec<Table>, String> {
         .collect()
 }
 
+/// The fields of a `[[request]]` row, fixed (`lab/lib.sh`'s `lab_requests_toml` writes them).
+const REQUEST_FIELDS: [&str; 9] = [
+    "file",
+    "transport",
+    "method",
+    "host",
+    "port",
+    "path",
+    "accept",
+    "rpc_method",
+    "auth",
+];
+
 /// Row for row, field for field. A difference names the row's index and the field's name,
 /// never a value.
 fn compare_request_rows(recorded: &[Table], live: &[Table]) -> Result<(), String> {
@@ -1760,8 +1773,15 @@ fn compare_request_rows(recorded: &[Table], live: &[Table]) -> Result<(), String
         ));
     }
     for (i, (a, b)) in recorded.iter().zip(live).enumerate() {
-        let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-        for name in names {
+        // Only the schema's own field names are ever compared or printed: a key from either
+        // file that is not one of them is "unknown", whatever it says.
+        if a.keys()
+            .chain(b.keys())
+            .any(|k| !REQUEST_FIELDS.contains(&k.as_str()))
+        {
+            return Err(format!("request {i}: unknown field"));
+        }
+        for name in REQUEST_FIELDS {
             if a.get(name) != b.get(name) {
                 return Err(format!("request {i}: field `{name}` differs"));
             }
@@ -1810,6 +1830,34 @@ fn a_difference_in_the_requests_is_named_by_row_and_field() {
         Err("request 2: field `accept` differs".to_string())
     );
     assert!(compare_request_rows(&good, &good[1..]).is_err());
+    // Codex catalog r15 M8: a key that is not a schema field, in either file, is "unknown"
+    // and is never printed.
+    for (what, a, b) in [
+        ("live", &good, &{
+            let mut t = good.clone();
+            t[0].insert("operator-private-17".into(), Value::Boolean(true));
+            t
+        }),
+        (
+            "recorded",
+            &{
+                let mut t = good.clone();
+                t[3].insert("operator-private-17".into(), Value::Boolean(true));
+                t
+            },
+            &good,
+        ),
+    ] {
+        let Err(e) = compare_request_rows(a, b) else {
+            panic!("{what}: a row with an unknown key was accepted");
+        };
+        assert!(
+            e.starts_with("request ")
+                && e.ends_with(": unknown field")
+                && !e.contains("operator-private-17"),
+            "{what}: the diagnostic is not the fixed text"
+        );
+    }
     // The rows are in the order the replies were recorded, and the file is the one up.sh writes.
     assert!(read(UP_SH).contains("lab_requests_toml > \"$DATA/requests.toml\""));
 }

@@ -16,26 +16,30 @@ set -euo pipefail
 # turns every byte outside printable ASCII, newline and tab into "?", so no message,
 # summary or tool error can put an escape sequence on the terminal. The script runs
 # itself once more as a child with both streams filtered (the marker stops a second
-# round); the child's exit code is kept exactly, and INT, TERM and HUP are passed to it
-# so its own EXIT trap still cleans up. Named pipes, not `>(...)`, so bash 3.2 can wait
-# for the filters to finish.
+# round); the child's exit code is kept exactly. INT, TERM and HUP are passed to the child
+# so its own EXIT trap still cleans up; the two filters ignore all three and end only at
+# end of input, so a signal sent to the whole process group (`timeout`, a closing
+# terminal) never leaves the child's cleanup writing to a pipe with no reader. The
+# wrapper waits until the child is really reaped, then for the filters. Named pipes, not
+# `>(...)`, so bash 3.2 can wait for the filters to finish.
 if [ -z "${GD_LAB_FILTERED:-}" ]; then
   gd_tmp="$(mktemp -d)" || { echo "lab/up.sh: FAILED: could not make a temporary folder" >&2; exit 1; }
   mkfifo "$gd_tmp/out" "$gd_tmp/err" || { rm -rf "$gd_tmp"; echo "lab/up.sh: FAILED: could not make a pipe" >&2; exit 1; }
-  LC_ALL=C tr -c '[:print:]\n\t' '?' < "$gd_tmp/out" &
+  ( trap '' INT TERM HUP; exec env LC_ALL=C tr -c '[:print:]\n\t' '?' ) < "$gd_tmp/out" &
   gd_fo=$!
-  LC_ALL=C tr -c '[:print:]\n\t' '?' < "$gd_tmp/err" >&2 &
+  ( trap '' INT TERM HUP; exec env LC_ALL=C tr -c '[:print:]\n\t' '?' ) < "$gd_tmp/err" >&2 &
   gd_fe=$!
   GD_LAB_FILTERED=1 "$BASH" "$0" "$@" > "$gd_tmp/out" 2> "$gd_tmp/err" &
   gd_child=$!
   trap 'kill -TERM "$gd_child" 2>/dev/null || true' INT TERM HUP
+  # A signal ends a `wait` early (status above 128) while the child is still there: wait
+  # again until the child is really reaped; the last wait gives its own status.
   gd_rc=0
-  wait "$gd_child" || gd_rc=$?
-  # A signal ends the first wait early; the second one gets the child's real status
-  # (127 if the first one already had it).
-  gd_rc2=0
-  wait "$gd_child" 2>/dev/null || gd_rc2=$?
-  if [ "$gd_rc2" != 127 ]; then gd_rc=$gd_rc2; fi
+  while :; do
+    gd_rc=0
+    wait "$gd_child" || gd_rc=$?
+    kill -0 "$gd_child" 2>/dev/null || break
+  done
   wait "$gd_fo" "$gd_fe" 2>/dev/null || true
   rm -rf "$gd_tmp"
   exit "$gd_rc"
@@ -65,15 +69,21 @@ image_of() { dc config --format json | jq -er --arg s "$1" '.services[$s].image'
 # containers started, and have all three chain checks passed.
 LOCK_OWNED=0 DATA_MADE=0 STARTED=0 CHAINS_OK=0
 cleanup() {
-  local rc=$?
+  local rc=$? torn=0
   trap - EXIT
+  # A write to a closed pipe must never end the cleanup: teardown and unlock come first,
+  # and every message after them is allowed to fail.
+  trap '' PIPE
   if [ "$STARTED" = 1 ] && [ "$CHAINS_OK" = 0 ]; then
-    echo "lab/up.sh: removing the lab: no node may stay up before all three chain checks pass" >&2
-    lab_teardown >/dev/null 2>&1 || echo "lab/up.sh: the lab was not fully removed; run lab/down.sh" >&2
+    lab_teardown >/dev/null 2>&1 || torn=1
   elif [ "$DATA_MADE" = 1 ] && [ "$STARTED" = 0 ]; then
     rm -rf "$DATA"
   fi
   if [ "$LOCK_OWNED" = 1 ]; then lab_unlock; fi
+  if [ "$STARTED" = 1 ] && [ "$CHAINS_OK" = 0 ]; then
+    echo "lab/up.sh: removed the lab: no node may stay up before all three chain checks pass" >&2 || true
+    if [ "$torn" = 1 ]; then echo "lab/up.sh: the lab was not fully removed; run lab/down.sh" >&2 || true; fi
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
