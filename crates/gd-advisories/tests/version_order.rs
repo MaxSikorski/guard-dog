@@ -902,9 +902,11 @@ fn same_package(ecosystem: &str, name: &str, pkg: (&str, &str)) -> bool {
 }
 
 /// Every range event value (as written) of every entry for `pkg`, with its
-/// position: (entry, range, event, kind, value). The positions are numbers
-/// only, so a failure message never repeats advisory text.
-fn endpoints(raw: &Value, pkg: (&str, &str)) -> Vec<(usize, usize, usize, String, String)> {
+/// position: (entry, range, event, kind, value, range type). The positions are
+/// numbers only, so a failure message never repeats advisory text.
+type Endpoint = (usize, usize, usize, String, String, String);
+
+fn endpoints(raw: &Value, pkg: (&str, &str)) -> Vec<Endpoint> {
     let mut out = Vec::new();
     for (ei, e) in raw["affected"].as_array().into_iter().flatten().enumerate() {
         if !same_package(
@@ -915,9 +917,17 @@ fn endpoints(raw: &Value, pkg: (&str, &str)) -> Vec<(usize, usize, usize, String
             continue;
         }
         for (ri, r) in e["ranges"].as_array().into_iter().flatten().enumerate() {
+            let range_type = r["type"].as_str().unwrap_or("").to_string();
             for (vi, ev) in r["events"].as_array().into_iter().flatten().enumerate() {
                 for (k, v) in ev.as_object().unwrap() {
-                    out.push((ei, ri, vi, k.clone(), v.as_str().unwrap().to_string()));
+                    out.push((
+                        ei,
+                        ri,
+                        vi,
+                        k.clone(),
+                        v.as_str().unwrap().to_string(),
+                        range_type.clone(),
+                    ));
                 }
             }
         }
@@ -925,40 +935,51 @@ fn endpoints(raw: &Value, pkg: (&str, &str)) -> Vec<(usize, usize, usize, String
     out
 }
 
+/// Whether a Go-product range endpoint reads in the literal order its range
+/// type uses: strict SemVer for `SEMVER` ranges, the Go tag adapter otherwise.
+fn endpoint_parses(range_type: &str, text: &str) -> bool {
+    text == "0"
+        || if range_type == "SEMVER" {
+            SemVer.parse(text).is_ok()
+        } else {
+            GoTag.parse(text).is_ok()
+        }
+}
+
 #[test]
 fn every_corpus_endpoint_of_core_lnd_lit_and_tapd_parses() {
     let (mut core_n, mut lnd_n, mut lit_n, mut tapd_n) = (0, 0, 0, 0);
     for (i, (_, _, raw)) in corpus().into_iter().enumerate() {
-        for (e, r, v, _, text) in endpoints(&raw, CORE_PKG) {
+        for (e, r, v, _, text, _) in endpoints(&raw, CORE_PKG) {
             core_n += 1;
             assert!(
                 text == "0" || core().parse(&text).is_ok(),
                 "Core advisory #{i} entry {e} range {r} event {v}"
             );
         }
-        for (e, r, v, _, text) in endpoints(&raw, LND_PKG) {
+        for (e, r, v, _, text, ty) in endpoints(&raw, LND_PKG) {
             lnd_n += 1;
             assert!(
                 text == "0" || ChannelScheme::beta().parse(&text).is_ok(),
                 "LND advisory #{i} entry {e} range {r} event {v} (channel)"
             );
             assert!(
-                text == "0" || GoTag.parse(&text).is_ok(),
-                "LND advisory #{i} entry {e} range {r} event {v} (Go tag)"
+                endpoint_parses(&ty, &text),
+                "LND advisory #{i} entry {e} range {r} event {v} (literal)"
             );
         }
-        for (e, r, v, _, text) in endpoints(&raw, LIT_PKG) {
+        for (e, r, v, _, text, ty) in endpoints(&raw, LIT_PKG) {
             lit_n += 1;
             assert!(
                 text == "0" || ChannelScheme::alpha().parse(&text).is_ok(),
                 "LiT advisory #{i} entry {e} range {r} event {v} (channel)"
             );
             assert!(
-                text == "0" || GoTag.parse(&text).is_ok(),
-                "LiT advisory #{i} entry {e} range {r} event {v} (Go tag)"
+                endpoint_parses(&ty, &text),
+                "LiT advisory #{i} entry {e} range {r} event {v} (literal)"
             );
         }
-        for (e, r, v, _, text) in endpoints(&raw, TAPD_PKG) {
+        for (e, r, v, _, text, _) in endpoints(&raw, TAPD_PKG) {
             tapd_n += 1;
             assert!(
                 text == "0" || SemVer.parse(&text).is_ok(),
@@ -1018,7 +1039,7 @@ fn catalog_version(text: &str, product: &str) -> Result<CatalogVersion, String> 
                 })
         };
         let (v, raw) = (field("version")?, field("raw")?);
-        if v.contains('\n') || raw.contains('\n') {
+        if v.contains(['\r', '\n']) || raw.contains(['\r', '\n']) {
             return Err(format!(
                 "{product} catalog example #{n} raw or version is multiline"
             ));
@@ -1071,32 +1092,44 @@ fn catalog_names_and_examples_parse_in_their_schemes() {
         lnd_cat.scheme == "semver-beta",
         "LND catalog scheme is not semver-beta"
     );
-    assert!(
-        lnd_cat.examples.len() == LND_EXAMPLES,
-        "LND catalog example count changed"
-    );
-    assert!(
-        lnd_catalog_check(&lnd_toml).is_ok_and(|n| n == LND_EXAMPLES),
-        "LND catalog check failed"
-    );
+    match lnd_catalog_check(&lnd_toml) {
+        Ok(n) => assert!(n == LND_EXAMPLES, "LND catalog example count changed"),
+        Err(message) => panic!("LND catalog check failed: {message}"),
+    }
 }
 
 #[test]
 fn real_toml_parsing_catches_a_quoted_key_multiline_raw_and_a_commented_decoy() {
     // A quoted "raw" key holding a multiline value.
     let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\n\"raw\" = \"\"\"0.21.6-beta\nscheme = \"operator-private-marker\"\n\"\"\"\n";
+    let multiline = "lnd catalog example #0 raw or version is multiline";
     assert!(
-        catalog_version(text, "lnd").is_err(),
-        "quoted-key multiline raw refused"
+        catalog_version(text, "lnd").err().as_deref() == Some(multiline),
+        "quoted-key multiline raw refused with the fixed text"
     );
-    assert!(lnd_catalog_check(text).is_err());
-    // A comment holding a triple quote cannot hide a second example whose
+    assert!(lnd_catalog_check(text).err().as_deref() == Some(multiline));
+    // Comments holding a triple quote cannot hide a second example whose
     // raw is not a version.
-    let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"0.21.6-beta\"\n# note \"\"\"\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"invalid\"\n";
+    let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"0.21.6-beta\"\n# note = \"\"\"\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"invalid\"\n# \"\"\"\n";
     let cat = catalog_version(text, "lnd").unwrap();
     assert!(cat.examples.len() == 2, "the second example is seen");
     assert!(cat.examples[1].1 == "invalid", "the second raw is read");
-    assert!(lnd_catalog_check(text).is_err(), "invalid raw refused");
+    assert!(
+        lnd_catalog_check(text).err().as_deref()
+            == Some("lnd catalog example #1 raw does not parse"),
+        "invalid raw refused with the raw-parse error"
+    );
+}
+
+#[test]
+fn catalog_example_with_a_carriage_return_is_refused() {
+    // A TOML escaped CR decodes to a real carriage return.
+    let text = "[version]\nscheme = \"bitcoin-core\"\n\n[[version.examples]]\nversion = \"32.1\"\nraw = \"/Satoshi:32.1.0/\\rsecond\"\n";
+    assert!(
+        catalog_version(text, "bitcoin-core").err().as_deref()
+            == Some("bitcoin-core catalog example #0 raw or version is multiline"),
+        "escaped CR refused with the fixed multiline error"
+    );
 }
 
 struct Pair {
@@ -1343,7 +1376,7 @@ fn the_same_package_spelled_two_ways_is_one_package_for_both_helpers() {
     assert!(idx.contains(&before), "the appended entry is applicable");
     let counted = endpoints(&changed, CORE_PKG);
     assert!(
-        counted.iter().any(|(e, _, _, _, _)| *e == before),
+        counted.iter().any(|(e, _, _, _, _, _)| *e == before),
         "the endpoint counter sees the appended entry"
     );
     // Core 32.1 is fixed in every original range but starts the new one, so
@@ -2286,17 +2319,40 @@ fn go_tag_refuses_installed_build_metadata_except_incompatible() {
             json!([]),
         )
     };
-    assert!(matches!(
-        evaluate_entry(&GoTag, &inc("v2.0.1"), 0, Some("v2.0.0+incompatible")),
-        VersionEvidence::InRange(_)
-    ));
+    // A SEMVER range's events are always strict SemVer: a `v` boundary is
+    // unreadable even when the installed value is a Go tag.
+    for bad in ["v2.0.0", "v2.0.1"] {
+        let e = evaluate_entry(&GoTag, &inc(bad), 0, Some("v2.0.0+incompatible"));
+        assert_eq!(reason(&e), UnknownReason::UnparseableBoundary, "{bad}");
+    }
     assert_eq!(
-        evaluate_entry(&GoTag, &inc("v2.0.0"), 0, Some("v2.0.0+incompatible")),
+        evaluate_entry(&GoTag, &inc("2.0.0"), 0, Some("v2.0.0+incompatible")),
         VersionEvidence::OutOfRange
     );
+    assert!(matches!(
+        evaluate_entry(&GoTag, &inc("2.0.1"), 0, Some("v2.0.0+incompatible")),
+        VersionEvidence::InRange(_)
+    ));
     // Strict SemVer and boundaries keep ordinary metadata rules.
     assert!(SemVer.candidate("1.2.3+dirty").is_ok());
     assert!(GoTag.parse("v1.2.3+build5").is_ok());
+}
+
+#[test]
+fn a_go_ecosystem_range_still_reads_v_boundaries_through_go_tag() {
+    let adv = entry(
+        "Go",
+        "github.com/example/project",
+        range(
+            "ECOSYSTEM",
+            json!([{"introduced": "0"}, {"fixed": "v2.0.0"}]),
+        ),
+        json!([]),
+    );
+    assert!(matches!(
+        evaluate_entry(&GoTag, &adv, 0, Some("v1.9.0")),
+        VersionEvidence::InRange(_)
+    ));
 }
 
 #[test]
@@ -2551,4 +2607,36 @@ fn go_tag_refuses_git_describe_installed_values() {
     assert_eq!(reason(&e), UnknownReason::InstalledVersionUnparseable);
     let e = dual(&lnd_fix("0.20.0-beta"), "v0.18.3-beta-12-gabc1234");
     assert_eq!(reason(&e), UnknownReason::InstalledVersionUnparseable);
+}
+
+#[test]
+fn channel_semver_ranges_reject_a_v_prefixed_boundary_even_with_another_range() {
+    let make = |fixed| {
+        entry(
+            "Go",
+            "github.com/lightningnetwork/lnd",
+            json!([
+                {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fixed}]},
+                {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.20.0-beta.rc1"}]}
+            ]),
+            json!([]),
+        )
+    };
+    assert_eq!(
+        reason(&dual(&make("v0.21.0-beta"), "0.20.0-beta")),
+        UnknownReason::UnparseableBoundary
+    );
+    assert!(matches!(
+        dual(&make("0.21.0-beta"), "0.20.0-beta"),
+        VersionEvidence::InRange(_)
+    ));
+}
+
+#[test]
+fn corpus_endpoint_check_refuses_a_v_prefixed_semver_endpoint() {
+    // Built here, never read from outside: a corpus-shaped SEMVER endpoint with
+    // a `v` added is refused; the same literal is fine as a Go ECOSYSTEM tag.
+    assert!(endpoint_parses("SEMVER", "0.21.0-beta"));
+    assert!(!endpoint_parses("SEMVER", "v0.21.0-beta"));
+    assert!(endpoint_parses("ECOSYSTEM", "v0.21.0-beta"));
 }
