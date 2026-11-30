@@ -221,13 +221,15 @@ pub(crate) fn publish(
 }
 
 /// True if `event` is a verified kind-10050 by `recipient_hex` that has a
-/// `relay` tag naming exactly this relay (with or without a trailing slash).
+/// `relay` tag naming exactly this relay, ignoring ASCII case, with or without a trailing slash.
 fn lists_relay(event: &Event, relay_url: &str) -> bool {
     let with_slash = format!("{relay_url}/");
     event.tags.iter().any(|t| {
         t.len() >= 2
             && t.first().is_some_and(|k| k == "relay")
-            && t.get(1).is_some_and(|u| u == relay_url || *u == with_slash)
+            && t.get(1).is_some_and(|u| {
+                u.eq_ignore_ascii_case(relay_url) || u.eq_ignore_ascii_case(&with_slash)
+            })
     })
 }
 
@@ -440,6 +442,36 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn the_inbox_relay_tag_is_compared_without_case() {
+        for (index, (tag, expected)) in [
+            ("ws://STRFRY:7777", true),
+            ("WS://strfry:7777/", true),
+            ("ws://strfry:7777", true),
+            ("ws://strfry:7778", false),
+            ("ws://strfry:7777/x", false),
+            ("wss://strfry:7777", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = Event {
+                id: String::new(),
+                pubkey: String::new(),
+                created_at: 0,
+                kind: 10050,
+                tags: vec![vec!["relay".into(), tag.into()]],
+                content: String::new(),
+                sig: String::new(),
+            };
+            assert_eq!(
+                lists_relay(&event, "ws://strfry:7777"),
+                expected,
+                "index {index}"
+            );
+        }
+    }
 
     struct Seq(u64);
     impl Entropy for Seq {

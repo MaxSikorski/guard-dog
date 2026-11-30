@@ -1,9 +1,9 @@
 use super::{
     ABOVE_UNREADABLE, DIR_CHANGED_INSTALL, KEY_FILE_NAME, KEY_OTHER_FS, Mount, OLD_KERNEL,
-    STALE_AFTER, STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX,
-    TEMP_SUFFIX_BYTES, ancestor_crossing_allowed, check_new_link, check_passed_dir,
-    check_path_text, check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic,
-    is_temp_name, landed_on, owners_match, parse_mountinfo, refuse, segments,
+    STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
+    ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
+    check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
+    landed_on, owners_match, parse_mountinfo, refuse, segments,
 };
 use crate::encoding::{hex_encode, hex32_secret};
 use crate::{Entropy, Keys, NotifyError};
@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 
 const SYSFS_MAGIC: u32 = 0x6265_6572;
 const PROC_MAGIC: u32 = 0x9fa0;
+const PROC_DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+const OPENAT2_BLOCKED: &str = "this system blocks the openat2 call Guard Dog needs to prove where the key lives (an old container runtime or seccomp profile)";
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
@@ -45,12 +47,13 @@ struct Seen {
     ino: u64,
     uid: u32,
     mode: u32,
-    mtime: i64,
+    mtime: Option<i64>,
 }
 
 impl Seen {
     fn from_statx(s: Statx) -> Result<Self, NotifyError> {
-        if !StatxFlags::from_bits_retain(s.stx_mask).contains(REQUIRED_STATS) {
+        let reported = StatxFlags::from_bits_retain(s.stx_mask);
+        if !reported.contains(REQUIRED_STATS) {
             return Err(refuse(OLD_KERNEL));
         }
         Ok(Self {
@@ -59,7 +62,9 @@ impl Seen {
             ino: s.stx_ino,
             uid: s.stx_uid,
             mode: u32::from(s.stx_mode),
-            mtime: s.stx_mtime.tv_sec,
+            mtime: reported
+                .contains(StatxFlags::MTIME)
+                .then_some(s.stx_mtime.tv_sec),
         })
     }
 }
@@ -87,30 +92,74 @@ fn magic_of(fd: BorrowedFd<'_>) -> Result<u32, NotifyError> {
         .map_err(|_| NotifyError::NotLocalFilesystem)
 }
 
-fn read_mount_table() -> Result<Vec<Mount>, NotifyError> {
+/// Opens /proc once by path (the one crossing that cannot be judged first: the
+/// mount table is inside it) and requires procfs's magic on that descriptor.
+fn open_proc() -> Result<OwnedFd, NotifyError> {
+    let refused = NotifyError::NotLocalFilesystem;
+    let proc = open("/proc", PROC_DIR | OFlags::NOFOLLOW, Mode::empty()).map_err(|_| refused)?;
+    if magic_of(proc.as_fd())? != PROC_MAGIC {
+        return Err(refused);
+    }
+    Ok(proc)
+}
+
+fn bootstrap_error(e: Errno) -> NotifyError {
+    match e {
+        Errno::NOSYS => refuse(OLD_KERNEL),
+        Errno::PERM => refuse(OPENAT2_BLOCKED),
+        _ => NotifyError::NotLocalFilesystem,
+    }
+}
+
+fn read_mount_table(proc: BorrowedFd<'_>) -> Result<Vec<Mount>, NotifyError> {
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
     let refused = NotifyError::NotLocalFilesystem;
-    let file = fs::File::open("/proc/self/mountinfo").map_err(|_| refused)?;
+    if magic_of(proc)? != PROC_MAGIC {
+        return Err(refused);
+    }
+    // Procfs resolves self to the caller's PID in this procfs's namespace.
+    // BENEATH keeps that lookup inside the checked /proc.
+    let me = openat2(
+        proc,
+        "self",
+        PROC_DIR,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(bootstrap_error)?;
+    if magic_of(me.as_fd())? != PROC_MAGIC {
+        return Err(refused);
+    }
+    let file = openat2(
+        me,
+        "mountinfo",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )
+    .map_err(|_| refused)?;
     if magic_of(file.as_fd())? != PROC_MAGIC {
         return Err(refused);
     }
+    let file = fs::File::from(file);
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| refused)?;
-    if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_BYTES) {
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_BYTES) {
         return Err(refused);
     }
     parse_mountinfo(&bytes)
 }
 
-/// sysfs accessed through a descriptor for its own filesystem.
+/// Kernel filesystem views accessed through checked descriptors.
 struct RealSys {
     sys: OwnedFd,
+    proc: OwnedFd,
 }
 
 impl RealSys {
-    fn open() -> Result<Self, NotifyError> {
+    fn open(proc: OwnedFd) -> Result<Self, NotifyError> {
         let sys = open(
             "/sys",
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -120,7 +169,7 @@ impl RealSys {
         if magic_of(sys.as_fd())? != SYSFS_MAGIC {
             return Err(NotifyError::NotLocalFilesystem);
         }
-        Ok(Self { sys })
+        Ok(Self { sys, proc })
     }
 }
 
@@ -128,7 +177,7 @@ impl SysView for RealSys {
     fn read_link(&self, path: &[u8]) -> Option<Vec<u8>> {
         let rel = OsStr::from_bytes(path.strip_prefix(b"/sys/")?);
         let fd = open_name(self.sys.as_fd(), rel, WALK).ok()?;
-        Some(readlinkat(&fd, "", Vec::new()).ok()?.into_bytes())
+        Some(readlinkat(fd, "", Vec::new()).ok()?.into_bytes())
     }
 
     fn list_dir(&self, path: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -141,16 +190,32 @@ impl SysView for RealSys {
             WALK,
         )
         .ok()?;
-        let mut names = Vec::new();
-        for entry in Dir::new(fd).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                names.push(name.to_vec());
-            }
-        }
-        Some(names)
+        list_names(fd)
     }
+
+    fn journals(&self) -> Option<Vec<Vec<u8>>> {
+        let fd = openat2(
+            &self.proc,
+            "fs/jbd2",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            WALK,
+        )
+        .ok()?;
+        list_names(fd)
+    }
+}
+
+fn list_names(fd: OwnedFd) -> Option<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    for entry in Dir::new(fd).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    Some(names)
 }
 
 fn open_name(dir: BorrowedFd<'_>, name: &OsStr, resolve: ResolveFlags) -> Result<OwnedFd, Errno> {
@@ -187,7 +252,7 @@ fn open_state_dir(
     euid: u32,
 ) -> Result<StateDir, NotifyError> {
     check_path_text(state_dir)?;
-    let mut checked = ancestor_crossing_allowed(table, b"/")?;
+    let mut checked = ancestor_crossing_allowed(table, b"/", sys)?;
     let mut cur = open(
         "/",
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -221,7 +286,7 @@ fn open_state_dir(
                 checked = if last {
                     crossing_allowed(table, &text, sys)?
                 } else {
-                    ancestor_crossing_allowed(table, &text)?
+                    ancestor_crossing_allowed(table, &text, sys)?
                 };
                 let fd = open_name(cur.as_fd(), &name, CROSS).map_err(|e| walk_error(e, last))?;
                 s = seen(fd.as_fd())?;
@@ -369,9 +434,7 @@ fn remove_stale_temporaries(dir: &StateDir) {
         let Ok(s) = seen(fd.as_fd()) else {
             continue;
         };
-        let age = i128::from(now.as_secs()) - i128::from(s.mtime);
-        if matches!(s.mode & S_IFMT, S_IFREG | S_IFLNK) && age >= i128::from(STALE_AFTER.as_secs())
-        {
+        if matches!(s.mode & S_IFMT, S_IFREG | S_IFLNK) && is_stale(s.mtime, now.as_secs()) {
             let _ = unlinkat(&dir.fd, name, AtFlags::empty());
         }
     }
@@ -451,8 +514,9 @@ pub(super) fn load_or_create(
     entropy: &mut dyn Entropy,
 ) -> Result<Keys, NotifyError> {
     check_path_text(state_dir)?;
-    let table = read_mount_table()?;
-    let sys = RealSys::open()?;
+    let proc = open_proc()?;
+    let table = read_mount_table(proc.as_fd())?;
+    let sys = RealSys::open(proc)?;
     load_or_create_as(state_dir, entropy, euid(), &table, &sys)
 }
 
@@ -527,18 +591,20 @@ mod tests {
         clippy::panic
     )]
 
-    use super::super::{ABOVE_OPEN, STATE_NOT_DIR, mounts_at};
+    use super::super::{ABOVE_OPEN, STATE_NOT_DIR, device_name, mounts_at};
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-    use std::path::PathBuf;
+
+    fn real() -> (Vec<Mount>, RealSys) {
+        let proc = open_proc().unwrap();
+        let table = read_mount_table(proc.as_fd()).unwrap();
+        let sys = RealSys::open(proc).unwrap();
+        (table, sys)
+    }
 
     fn state(p: &Path, uid: u32) -> Result<StateDir, NotifyError> {
-        open_state_dir(
-            p,
-            &read_mount_table().unwrap(),
-            &RealSys::open().unwrap(),
-            uid,
-        )
+        let (table, sys) = real();
+        open_state_dir(p, &table, &sys, uid)
     }
 
     fn make_dir(path: &Path, mode: u32) {
@@ -547,13 +613,53 @@ mod tests {
     }
 
     #[test]
+    fn the_mount_table_is_read_only_through_a_checked_proc_descriptor() {
+        let proc = open_proc().unwrap();
+        assert!(!read_mount_table(proc.as_fd()).unwrap().is_empty());
+
+        let dir = temp_dir("not-proc");
+        let fd = open(dir.as_path(), PROC_DIR, Mode::empty()).unwrap();
+        assert!(matches!(
+            read_mount_table(fd.as_fd()),
+            Err(NotifyError::NotLocalFilesystem)
+        ));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let me = openat2(
+            proc,
+            "self",
+            PROC_DIR,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+        )
+        .unwrap();
+        assert!(
+            openat2(
+                me,
+                "cwd",
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                WALK
+            )
+            .is_err()
+        );
+
+        assert_eq!(bootstrap_error(Errno::NOSYS), refuse(OLD_KERNEL));
+        assert_eq!(bootstrap_error(Errno::PERM), refuse(OPENAT2_BLOCKED));
+        assert_eq!(
+            bootstrap_error(Errno::ACCESS),
+            NotifyError::NotLocalFilesystem
+        );
+    }
+
+    #[test]
     fn this_machines_temp_folder_is_on_a_disk_guard_dog_recognises() {
         let dir = temp_dir("diag");
         let result = state(&dir, euid());
         fs::remove_dir_all(&dir).unwrap();
         if let Err(err) = result {
-            let table = read_mount_table().unwrap();
-            let sys = RealSys::open().unwrap();
+            let (table, sys) = real();
             for mount in table
                 .iter()
                 .filter(|m| dir.starts_with(OsStr::from_bytes(&m.mount_point)))
@@ -563,10 +669,23 @@ mod tests {
                 let link = link
                     .as_deref()
                     .map_or_else(|| "(no link)".into(), String::from_utf8_lossy);
+                let name = device_name(&sys, major, minor);
+                let name = name
+                    .as_deref()
+                    .map_or_else(|| "(no name)".into(), String::from_utf8_lossy);
                 eprintln!(
-                    "{} {major}:{minor} {link}",
+                    "{} {major}:{minor} {link} {name}",
                     String::from_utf8_lossy(&mount.fstype)
                 );
+            }
+            if let Some(journals) = sys.journals() {
+                let names: Vec<_> = journals
+                    .iter()
+                    .map(|name| String::from_utf8_lossy(name))
+                    .collect();
+                eprintln!("journals: {}", names.join(", "));
+            } else {
+                eprintln!("journals: (unavailable)");
             }
             panic!("temp folder failed the key store check: {err}");
         }
@@ -636,7 +755,7 @@ mod tests {
             load_or_create(Path::new("/proc/self"), &mut crate::OsEntropy).unwrap_err(),
             NotifyError::NotLocalFilesystem
         );
-        let table = read_mount_table().unwrap();
+        let (table, _) = real();
         if !matches!(mounts_at(&table, b"/dev").as_slice(), [m] if m.fstype == b"devtmpfs") {
             eprintln!("skipped the shared-memory case: /dev is not a single devtmpfs mount");
             return;
@@ -975,8 +1094,7 @@ mod tests {
     fn a_key_file_or_folder_of_another_user_is_refused_on_the_read_path() {
         let dir = temp_dir("owner");
         let euid = euid();
-        let table = read_mount_table().unwrap();
-        let sys = RealSys::open().unwrap();
+        let (table, sys) = real();
         load_or_create(&dir, &mut crate::OsEntropy).unwrap();
         let checked = state(&dir, euid).unwrap();
         // Same user: read back fine, through the real read path.

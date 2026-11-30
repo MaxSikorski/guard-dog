@@ -35,7 +35,7 @@ impl fmt::Display for NotifyError {
                 "The notifier's key store runs only on Linux, where Guard Dog can prove no other account can read the key. On this system it cannot, so no key is created or read.",
             ),
             Self::NotLocalFilesystem => f.write_str(
-                "The notifier's key must live on a local disk Guard Dog can recognise: ext2, ext3, ext4, xfs or f2fs on a SATA, NVMe, USB, SD-card or virtual-machine disk (directly, or under LVM, RAID or disk encryption), or tmpfs. This state folder, or a folder on the way to it, is somewhere Guard Dog could not confirm as one of these (a network share, a network block device, btrfs, overlay or another kind), so no key is created or read.",
+                "The notifier's key must live on a local disk Guard Dog can recognise: ext2, ext3 or ext4 with its journal inside it, or xfs without a separate log or realtime device, on a SATA, NVMe, USB, SD-card or virtual-machine disk (directly, or under LVM, RAID or disk encryption), or tmpfs. This state folder, or a folder on the way to it, is somewhere Guard Dog could not confirm as one of these (a network share, a network block device, f2fs, btrfs, overlay or ZFS for the state folder itself, or another kind), so no key is created or read.",
             ),
         }
     }

@@ -21,11 +21,14 @@
 //!
 //! The state folder is opened one name at a time, starting from `/`, with `openat2(O_PATH | O_NOFOLLOW, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`. Every descriptor is checked (`statx`: owner, mode, type, mount id) before the next name is opened through it. No symlink is followed anywhere: the state path must be the folder's real path. When a name is a mount point, the kernel refuses with `EXDEV` without entering it; Guard Dog then looks that exact path up in `/proc/self/mountinfo`, and crosses only when every mount listed there is a trusted local filesystem on a disk proven local (below). After crossing, the new descriptor's mount id, device and filesystem magic must match one of the mounts it checked. The key file, temporaries, the hard link, the folder sync and stale cleanup all work relative to the checked state-folder descriptor, again with `RESOLVE_NO_XDEV`, so a mount at `notify.key` or anywhere inside the folder is refused at its name and never entered.
 //!
-//! Directories above the state folder may also be on overlay, btrfs, ZFS or devtmpfs, which keep their bytes on this machine; the state folder and the key are held to the strict list.
+//! Every filesystem on the path is judged before it is entered. A block-backed filesystem anywhere on the path (ext2/3/4 or xfs) must sit on a block device proven local. Directories above the state folder may also be on overlay, ZFS, devtmpfs or tmpfs; Guard Dog does not look at where overlay layers or ZFS pools keep their bytes. The state folder, and every mount crossed to reach it from its nearest ancestor, must be tmpfs, or ext2/3/4 or xfs where every device the filesystem writes to is proven local: ext3 and ext4 only with their journal inside the filesystem itself (the kernel names that journal `<device>-<inode>` in `/proc/fs/jbd2`), and xfs only without a separate log (`logdev=`) or realtime device (`rtdev=`).
 //!
-//! A filesystem is trusted only if it is ext2/3/4, xfs or f2fs on a block device proven local, or tmpfs (no block device). A block device is proven local only from the kernel's own sysfs view: its `/sys/dev/block/<major>:<minor>` link must lead to a physical bus path that passes through a known local disk controller (SATA, USB other than USB/IP, NVMe on PCIe, SD/eMMC, virtio, Hyper-V, Xen); device-mapper and md devices count only when every device below them is proven local. Everything else is refused with `NotLocalFilesystem`: network filesystems, FUSE, btrfs, overlay, ZFS, loop, nbd, rbd, zram, iSCSI, Fibre Channel, NVMe over fabrics, NVMe multipath heads and any disk on an unknown controller.
+//! A block device is proven local only from the kernel's own sysfs view: its `/sys/dev/block/<major>:<minor>` link must lead to a physical bus path that passes through a known local disk controller (SATA, USB other than USB/IP, NVMe on PCIe, SD/eMMC, virtio, Hyper-V, Xen). Device-mapper and md devices count only when every device below them is proven local; an NVMe multipath head counts only when every controller in its subsystem is an NVMe controller on PCIe. Everything else is refused with `NotLocalFilesystem`: network filesystems, FUSE, btrfs, f2fs, loop, nbd, rbd, zram, iSCSI, Fibre Channel, NVMe over fabrics (tcp, rdma, fc, loop) and any disk on an unknown controller.
 //!
-//! ZFS is local on Linux, but its device numbers do not name a disk, so it is outside the list rather than distrusted.
+//! The mount table is read through a `/proc` descriptor whose filesystem magic was checked first; `self` and `mountinfo` are opened relative to it without crossing a mount.
+//!
+//! ZFS and overlay are allowed above the state folder only; the state folder itself is never on them.
+//!
 //! A mount made inside the state folder after it was checked needs root, which is outside this threat model; the link step re-checks that the key landed on the folder's own filesystem.
 //!
 //! What this does not prove is listed in the pull request and in `crates/README.md`.
@@ -41,34 +44,16 @@ use std::path::Path;
 /// The key file's name inside the state folder.
 pub const KEY_FILE_NAME: &str = "notify.key";
 
-/// Filesystems whose mode bits the kernel enforces here AND whose backing
-/// Guard Dog can prove local. btrfs (anonymous device numbers hide the disk),
-/// overlay (its layers can sit on any filesystem) and ZFS are not on it.
-const LOCAL_FILESYSTEMS: [&[u8]; 6] = [b"ext2", b"ext3", b"ext4", b"xfs", b"f2fs", b"tmpfs"];
-
-/// Only directories above the state folder may use the additional types.
-const ANCESTOR_FILESYSTEMS: [&[u8]; 10] = [
-    b"ext2",
-    b"ext3",
-    b"ext4",
-    b"xfs",
-    b"f2fs",
-    b"tmpfs",
-    b"overlay",
-    b"btrfs",
-    b"zfs",
-    b"devtmpfs",
-];
+/// Filesystems the key may live on. btrfs and f2fs cannot list their devices to Guard Dog; overlay and ZFS hide where their bytes live.
+const LOCAL_FILESYSTEMS: [&[u8]; 5] = [b"ext2", b"ext3", b"ext4", b"xfs", b"tmpfs"];
 
 /// The `statfs` magic the kernel reports for each trusted type.
 fn magic_for(fstype: &[u8]) -> Option<u32> {
     Some(match fstype {
         b"ext2" | b"ext3" | b"ext4" => 0xEF53,
         b"xfs" => 0x5846_5342,
-        b"f2fs" => 0xF2F5_2010,
         b"tmpfs" | b"devtmpfs" => 0x0102_1994,
         b"overlay" => 0x794C_7630,
-        b"btrfs" => 0x9123_683E,
         b"zfs" => 0x2FC1_2FC1,
         _ => return None,
     })
@@ -85,12 +70,7 @@ struct Mount {
     dev: (u32, u32),
     mount_point: Vec<u8>,
     fstype: Vec<u8>,
-}
-
-impl Mount {
-    fn is_local_type(&self) -> bool {
-        LOCAL_FILESYSTEMS.contains(&self.fstype.as_slice())
-    }
+    super_opts: Vec<u8>,
 }
 
 /// Undoes the octal escapes (`\040` for a space and so on) of a mountinfo field.
@@ -168,6 +148,12 @@ const TEMP_PREFIX: &str = ".notify-key-tmp-";
 /// wrong key. If the clock jumps back, cleanup just waits. Both fail safe.
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn is_stale(mtime: Option<i64>, now_secs: u64) -> bool {
+    mtime.is_some_and(|mtime| {
+        i128::from(now_secs) - i128::from(mtime) >= i128::from(STALE_AFTER.as_secs())
+    })
+}
+
 /// Bytes of randomness in a temporary's name (shown as twice as many hex
 /// characters).
 const TEMP_SUFFIX_BYTES: usize = 8;
@@ -206,12 +192,13 @@ fn parse_mountinfo(mountinfo: &[u8]) -> Result<Vec<Mount>, NotifyError> {
         let mut tail = fields.skip(1).skip_while(|f| *f != b"-").skip(1);
         let fstype = tail.next().filter(|f| !f.is_empty()).ok_or(refused)?;
         tail.next().filter(|f| !f.is_empty()).ok_or(refused)?;
-        tail.next().filter(|f| !f.is_empty()).ok_or(refused)?;
+        let super_opts = tail.next().filter(|f| !f.is_empty()).ok_or(refused)?;
         table.push(Mount {
             id,
             dev,
             mount_point,
             fstype: fstype.to_vec(),
+            super_opts: super_opts.to_vec(),
         });
     }
     if table.is_empty() {
@@ -235,6 +222,8 @@ trait SysView {
     fn read_link(&self, path: &[u8]) -> Option<Vec<u8>>;
     /// The names inside this absolute /sys folder (no "." or ".."), or None.
     fn list_dir(&self, path: &[u8]) -> Option<Vec<Vec<u8>>>;
+    /// The names in /proc/fs/jbd2, or None.
+    fn journals(&self) -> Option<Vec<Vec<u8>>>;
 }
 
 /// Joins a relative sysfs link target to the folder holding the link, as text.
@@ -269,6 +258,7 @@ fn resolve_sys_link(dir: &[u8], target: &[u8]) -> Option<Vec<u8>> {
 enum Backing {
     Local,
     Stacked(Vec<u8>),
+    NvmeHead(Vec<u8>),
     Refused,
 }
 
@@ -288,7 +278,7 @@ fn is_pci_nvme_path(parts: &[&[u8]]) -> bool {
         return false;
     };
     if !before.iter().any(|p| is_pci_bus(p))
-        || !controller.strip_prefix(b"nvme").is_some_and(all_digits)
+        || !is_controller_name(controller)
         || !namespace
             .strip_prefix(*controller)
             .and_then(|n| n.strip_prefix(b"n"))
@@ -317,6 +307,31 @@ fn is_pci_bus(part: &[u8]) -> bool {
     domain.len() == 4 && number.len() == 2 && domain.iter().chain(number).all(u8::is_ascii_hexdigit)
 }
 
+fn is_controller_name(name: &[u8]) -> bool {
+    name.strip_prefix(b"nvme").is_some_and(all_digits)
+}
+
+fn is_pci_nvme_controller(path: &[u8], name: &[u8]) -> bool {
+    let Some(path) = path.strip_prefix(b"/sys/devices/") else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
+    let [bus @ .., b"nvme", controller] = parts.as_slice() else {
+        return false;
+    };
+    *controller == name
+        && bus.first() != Some(&b"virtual".as_slice())
+        && bus.iter().any(|part| is_pci_bus(part))
+}
+
+fn is_nvme_head(name: &[u8]) -> bool {
+    let Some(namespace) = name.strip_prefix(b"nvme") else {
+        return false;
+    };
+    let mut fields = namespace.splitn(2, |b| *b == b'n');
+    fields.next().is_some_and(all_digits) && fields.next().is_some_and(all_digits)
+}
+
 /// Judges one canonical sysfs device path (`/sys/devices/...`).
 fn classify_device_path(path: &[u8]) -> Backing {
     let Some(path) = path.strip_prefix(b"/sys/devices/") else {
@@ -333,12 +348,32 @@ fn classify_device_path(path: &[u8]) -> Backing {
             b"rport-",
             b"vhci_hcd",
             b"nvme-fabrics",
-            b"nvme-subsystem",
         ]
         .iter()
         .any(|prefix| p.starts_with(prefix))
     }) {
         return Backing::Refused;
+    }
+    if parts.contains(&b"nvme-subsystem".as_slice()) {
+        let [b"virtual", b"nvme-subsystem", subsys, head, rest @ ..] = parts.as_slice() else {
+            return Backing::Refused;
+        };
+        let valid_partition = match rest {
+            [] => true,
+            [partition] => partition
+                .strip_prefix(*head)
+                .and_then(|p| p.strip_prefix(b"p"))
+                .is_some_and(all_digits),
+            _ => false,
+        };
+        return if subsys.strip_prefix(b"nvme-subsys").is_some_and(all_digits)
+            && is_nvme_head(head)
+            && valid_partition
+        {
+            Backing::NvmeHead([b"/sys/devices/virtual/nvme-subsystem/".as_slice(), subsys].concat())
+        } else {
+            Backing::Refused
+        };
     }
     if parts.contains(&b"nvme".as_slice()) {
         return if !virtual_device && is_pci_nvme_path(&parts) {
@@ -379,15 +414,38 @@ const MAX_STACK_DEPTH: u8 = 4;
 
 /// The block device major:minor is proven local (see the module doc).
 fn block_device_is_local(sys: &dyn SysView, major: u32, minor: u32) -> bool {
-    sys.read_link(format!("/sys/dev/block/{major}:{minor}").as_bytes())
-        .and_then(|target| resolve_sys_link(b"/sys/dev/block", &target))
-        .is_some_and(|path| device_is_local(sys, &path, 0))
+    block_device_path(sys, major, minor).is_some_and(|path| device_is_local(sys, &path, 0))
+}
+
+fn block_device_path(sys: &dyn SysView, major: u32, minor: u32) -> Option<Vec<u8>> {
+    let target = sys.read_link(format!("/sys/dev/block/{major}:{minor}").as_bytes())?;
+    resolve_sys_link(b"/sys/dev/block", &target)
+}
+
+fn device_name(sys: &dyn SysView, major: u32, minor: u32) -> Option<Vec<u8>> {
+    let path = block_device_path(sys, major, minor)?;
+    path.rsplit(|b| *b == b'/').next().map(<[u8]>::to_vec)
 }
 
 fn device_is_local(sys: &dyn SysView, path: &[u8], depth: u8) -> bool {
     match classify_device_path(path) {
         Backing::Local => true,
         Backing::Refused => false,
+        Backing::NvmeHead(dir) => {
+            let Some(names) = sys.list_dir(&dir) else {
+                return false;
+            };
+            let mut controllers = names
+                .iter()
+                .filter(|name| is_controller_name(name))
+                .peekable();
+            controllers.peek().is_some()
+                && controllers.all(|name| {
+                    sys.read_link(&[dir.as_slice(), b"/", name].concat())
+                        .and_then(|target| resolve_sys_link(&dir, &target))
+                        .is_some_and(|path| is_pci_nvme_controller(&path, name))
+                })
+        }
         Backing::Stacked(name) => {
             if depth >= MAX_STACK_DEPTH {
                 return false;
@@ -411,15 +469,49 @@ fn device_is_local(sys: &dyn SysView, path: &[u8], depth: u8) -> bool {
     }
 }
 
-/// A key-tier mount: tmpfs with major 0, or a trusted type on a proven local disk.
+fn has_option(opts: &[u8], prefixes: &[&[u8]]) -> bool {
+    opts.split(|b| *b == b',')
+        .any(|item| prefixes.iter().any(|prefix| item.starts_with(prefix)))
+}
+
+fn journal_is_internal(device: &[u8], journals: &[Vec<u8>]) -> bool {
+    journals.iter().any(|name| {
+        name.strip_prefix(device)
+            .and_then(|suffix| suffix.strip_prefix(b"-"))
+            .is_some_and(all_digits)
+    })
+}
+
+/// A key-tier mount must keep every device it writes to local.
 fn mount_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
     let (major, minor) = m.dev;
-    m.is_local_type()
-        && if m.fstype == b"tmpfs" {
-            major == 0
-        } else {
+    let local_disk = || major != 0 && block_device_is_local(sys, major, minor);
+    match m.fstype.as_slice() {
+        b"tmpfs" => major == 0,
+        b"ext2" => local_disk(),
+        b"ext3" | b"ext4" => {
+            local_disk()
+                && !has_option(&m.super_opts, &[b"journal_dev=", b"journal_path="])
+                && device_name(sys, major, minor).is_some_and(|name| {
+                    sys.journals()
+                        .is_some_and(|journals| journal_is_internal(&name, &journals))
+                })
+        }
+        b"xfs" => local_disk() && !has_option(&m.super_opts, &[b"logdev=", b"rtdev="]),
+        _ => false,
+    }
+}
+
+fn ancestor_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
+    let (major, minor) = m.dev;
+    match m.fstype.as_slice() {
+        b"tmpfs" | b"devtmpfs" => major == 0,
+        b"overlay" | b"zfs" => true,
+        kind if LOCAL_FILESYSTEMS.contains(&kind) => {
             major != 0 && block_device_is_local(sys, major, minor)
         }
+        _ => false,
+    }
 }
 
 /// Before entering `point`: every listed mount there must be trusted.
@@ -434,10 +526,9 @@ fn crossing_allowed<'a>(
 fn ancestor_crossing_allowed<'a>(
     table: &'a [Mount],
     point: &[u8],
+    sys: &dyn SysView,
 ) -> Result<Vec<&'a Mount>, NotifyError> {
-    checked_crossing(table, point, |m| {
-        ANCESTOR_FILESYSTEMS.contains(&m.fstype.as_slice())
-    })
+    checked_crossing(table, point, |m| ancestor_is_trusted(m, sys))
 }
 
 fn checked_crossing<'a>(
@@ -568,8 +659,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeSys {
-        links: Vec<(&'static str, &'static str)>,
-        dirs: Vec<(&'static str, Vec<&'static str>)>,
+        links: Vec<(String, String)>,
+        dirs: Vec<(String, Vec<&'static str>)>,
+        journals: Option<Vec<&'static str>>,
     }
 
     impl SysView for FakeSys {
@@ -586,24 +678,318 @@ mod tests {
                 .find(|(p, _)| p.as_bytes() == path)
                 .map(|(_, names)| names.iter().map(|n| n.as_bytes().to_vec()).collect())
         }
+
+        fn journals(&self) -> Option<Vec<Vec<u8>>> {
+            self.journals
+                .as_ref()
+                .map(|names| names.iter().map(|n| n.as_bytes().to_vec()).collect())
+        }
+    }
+
+    fn sata_link(minor: u32) -> (String, String) {
+        (
+            format!("/sys/dev/block/8:{minor}"),
+            format!("{}{minor}", SATA.strip_suffix('1').unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_filesystem_whose_second_device_cannot_be_proven_local_is_refused_for_the_key() {
+        let table = parse_mountinfo(
+            b"\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+50 22 8:3 / /k/ext4-extjournal rw,relatime - ext4 /dev/sda3 rw,data=journal
+51 22 8:4 / /k/xfs-rt rw,relatime - xfs /dev/sda4 rw,attr2,inode64,logbufs=8,logbsize=32k,rtdev=/dev/nbd0,noquota
+52 22 8:5 / /k/xfs-log rw,relatime - xfs /dev/sda5 rw,attr2,inode64,logdev=/dev/nbd1,noquota
+53 22 8:6 / /k/xfs rw,relatime - xfs /dev/sda6 rw,attr2,inode64,logbufs=8,logbsize=32k,noquota
+54 22 8:7 / /k/ext4 rw,relatime - ext4 /dev/sda7 rw
+55 22 8:8 / /k/ext4-nojournal rw,relatime - ext4 /dev/sda8 rw
+56 22 8:9 / /k/f2fs rw,relatime - f2fs /dev/sda9 rw,lazytime,background_gc=on
+57 22 8:10 / /k/ext2 rw,relatime - ext2 /dev/sda10 rw
+58 22 8:11 / /k/ext4-jpath rw,relatime - ext4 /dev/sda11 rw,journal_path=/dev/nbd2
+",
+        ).unwrap();
+        let mut sys = FakeSys {
+            links: [1].into_iter().chain(3..=11).map(sata_link).collect(),
+            journals: Some(vec!["sda1-8", "nbd0", "sda7-8", "sda11-8"]),
+            ..FakeSys::default()
+        };
+        let refused = Err(NotifyError::NotLocalFilesystem);
+        for (index, (point, id, expected)) in [
+            ("/k/ext4-extjournal", 50, refused),
+            ("/k/xfs-rt", 51, refused),
+            ("/k/xfs-log", 52, refused),
+            ("/k/xfs", 53, Ok(())),
+            ("/k/ext4", 54, Ok(())),
+            ("/k/ext4-nojournal", 55, refused),
+            ("/k/f2fs", 56, refused),
+            ("/k/ext2", 57, Ok(())),
+            ("/k/ext4-jpath", 58, refused),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let point = point.as_bytes();
+            assert_eq!(
+                crossing_allowed(&table, point, &sys).map(|_| ()),
+                expected,
+                "index {index}"
+            );
+            assert_eq!(
+                check_state_mount(&mounts_at(&table, point), id, &sys),
+                expected,
+                "index {index}"
+            );
+        }
+        sys.journals = None;
+        assert_eq!(
+            crossing_allowed(&table, b"/k/ext4", &sys).map(|_| ()),
+            refused,
+            "index 9"
+        );
+        assert!(
+            crossing_allowed(&table, b"/k/xfs", &sys).is_ok(),
+            "index 10"
+        );
+    }
+
+    #[test]
+    fn a_journal_belongs_only_to_its_exact_device() {
+        for (index, (device, journals, expected)) in [
+            ("sda1", &["sda1-8"][..], true),
+            ("sda1", &["nbd0", "sda1-12"], true),
+            ("sda1", &["sda10-8"], false),
+            ("sda1", &["sda1"], false),
+            ("sda1", &["sda1-"], false),
+            ("sda1", &["sda1-8x"], false),
+            ("sda1", &["sda-8"], false),
+            ("sda1", &[], false),
+            ("dm-1", &["dm-1-8"], true),
+            ("dm-1", &["dm-10-8"], false),
+            ("dm-1", &["dm-1"], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let journals: Vec<_> = journals
+                .iter()
+                .map(|name| name.as_bytes().to_vec())
+                .collect();
+            assert_eq!(
+                journal_is_internal(device.as_bytes(), &journals),
+                expected,
+                "index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_backed_ancestor_on_a_network_disk_is_refused() {
+        let table = parse_mountinfo(
+            b"\
+1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+20 1 43:0 / /srv rw,relatime - ext4 /dev/nbd0 rw
+50 20 8:3 /state /srv/state rw,relatime - ext4 /dev/sda3 rw
+",
+        )
+        .unwrap();
+        let sys = FakeSys {
+            links: vec![
+                sata_link(1),
+                sata_link(3),
+                ("/sys/dev/block/43:0".into(), NBD.into()),
+            ],
+            journals: Some(vec!["sda1-8", "sda3-8", "nbd0-8"]),
+            ..FakeSys::default()
+        };
+        assert!(ancestor_crossing_allowed(&table, b"/", &sys).is_ok());
+        assert!(matches!(
+            ancestor_crossing_allowed(&table, b"/srv", &sys),
+            Err(NotifyError::NotLocalFilesystem)
+        ));
+        assert!(crossing_allowed(&table, b"/srv/state", &sys).is_ok());
+    }
+
+    #[test]
+    fn ancestors_without_a_disk_follow_amendment_a_and_btrfs_and_f2fs_are_refused() {
+        let table = parse_mountinfo(
+            b"\
+1 0 0:40 / / rw - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w
+30 1 0:45 /@home /home rw - btrfs /dev/sda2 rw,subvol=/@home
+31 1 0:46 / /tank rw - zfs tank rw,xattr,noacl
+32 1 0:5 / /dev rw - devtmpfs devtmpfs rw,size=4096k,mode=755
+33 1 0:47 / /run rw - tmpfs tmpfs rw,mode=755
+34 1 8:9 / /f rw - f2fs /dev/sda9 rw
+35 1 8:4 / /x rw - xfs /dev/sda4 rw,attr2,inode64,rtdev=/dev/nbd0,noquota
+36 1 8:6 / /e rw - ext4 /dev/sda6 rw
+",
+        )
+        .unwrap();
+        let sys = FakeSys {
+            links: [4, 6, 9].into_iter().map(sata_link).collect(),
+            journals: Some(vec![]),
+            ..FakeSys::default()
+        };
+        for (index, point) in ["/", "/tank", "/dev", "/run", "/x", "/e"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                ancestor_crossing_allowed(&table, point.as_bytes(), &sys).is_ok(),
+                "index {index}"
+            );
+        }
+        for (index, point) in ["/home", "/f"].into_iter().enumerate() {
+            assert!(
+                matches!(
+                    ancestor_crossing_allowed(&table, point.as_bytes(), &sys),
+                    Err(NotifyError::NotLocalFilesystem)
+                ),
+                "index {index}"
+            );
+        }
+        for (index, point) in ["/x", "/e"].into_iter().enumerate() {
+            assert!(
+                matches!(
+                    crossing_allowed(&table, point.as_bytes(), &sys),
+                    Err(NotifyError::NotLocalFilesystem)
+                ),
+                "index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_nvme_multipath_head_is_local_only_when_every_controller_is_on_pcie() {
+        let base = "/sys/devices/virtual/nvme-subsystem";
+        let links = [
+            "0/nvme0n1",
+            "0/nvme0n1/nvme0n1p1",
+            "1/nvme1n1/nvme1n1p2",
+            "2/nvme2n1",
+            "3/nvme3n1",
+            "4/nvme4n1",
+            "5/nvme5n1",
+            "0/nvme0n1/extra",
+            "6/nvme6n1",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(minor, head)| {
+            (
+                format!("/sys/dev/block/259:{minor}"),
+                format!("../../devices/virtual/nvme-subsystem/nvme-subsys{head}"),
+            )
+        });
+        let controllers = [
+            (
+                "0/nvme0",
+                "../../../pci0000:00/0000:00:1d.0/0000:3d:00.0/nvme/nvme0",
+            ),
+            (
+                "1/nvme1",
+                "../../../pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme1",
+            ),
+            (
+                "1/nvme2",
+                "../../../pci0000:00/0000:00:01.1/0000:02:00.0/nvme/nvme2",
+            ),
+            (
+                "2/nvme3",
+                "../../../pci0000:00/0000:00:02.0/0000:04:00.0/nvme/nvme3",
+            ),
+            ("2/nvme4", "../../nvme-fabrics/ctl/nvme4"),
+            (
+                "4/nvme5",
+                "../../../pci0000:00/0000:00:03.0/0000:05:00.0/nvme/nvme9",
+            ),
+            (
+                "5/nvme6",
+                "/sys/devices/pci0000:00/0000:00:03.0/0000:06:00.0/nvme/nvme6",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, target)| (format!("{base}/nvme-subsys{path}"), target.into()));
+        let dirs = [
+            vec![
+                "firmware_rev",
+                "iopolicy",
+                "model",
+                "nvme0",
+                "nvme0n1",
+                "power",
+                "serial",
+                "subsysnqn",
+                "subsystype",
+                "uevent",
+            ],
+            vec!["model", "nvme1", "nvme1n1", "nvme2"],
+            vec!["model", "nvme2n1", "nvme3", "nvme4"],
+            vec!["model", "nvme3n1"],
+            vec!["nvme4n1", "nvme5"],
+            vec!["nvme5n1", "nvme6"],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, names)| (format!("{base}/nvme-subsys{index}"), names));
+        let sys = FakeSys {
+            links: links.chain(controllers).collect(),
+            dirs: dirs.collect(),
+            ..FakeSys::default()
+        };
+        for minor in 0..=8 {
+            assert_eq!(
+                block_device_is_local(&sys, 259, minor),
+                minor <= 2,
+                "index {minor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_temporary_without_a_reported_mtime_is_never_stale() {
+        const NOW: i64 = 1_000_000;
+        for (index, (mtime, expected)) in [
+            (None, false),
+            (Some(0), true),
+            (Some(NOW - 60), true),
+            (Some(NOW - 59), false),
+            (Some(NOW), false),
+            (Some(NOW + 10), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                is_stale(mtime, u64::try_from(NOW).unwrap()),
+                expected,
+                "index {index}"
+            );
+        }
     }
 
     #[test]
     fn mountinfo_lines_are_read_whole_and_a_truncated_line_is_refused() {
         let mounts = parse_mountinfo(MOUNTINFO).unwrap();
         let expected = [
-            (22, (8, 1), b"/".as_slice(), b"ext4".as_slice()),
-            (30, (0, 27), b"/srv/nfs", b"nfs4"),
-            (31, (0, 28), b"/srv/nfs/local", b"xfs"),
-            (32, (0, 29), b"/mnt/share", b"cifs"),
-            (33, (0, 30), b"/mnt/my disk", b"xfs"),
+            (
+                22,
+                (8, 1),
+                b"/".as_slice(),
+                b"ext4".as_slice(),
+                b"rw".as_slice(),
+            ),
+            (30, (0, 27), b"/srv/nfs", b"nfs4", b"rw,vers=4.2"),
+            (31, (0, 28), b"/srv/nfs/local", b"xfs", b"rw"),
+            (32, (0, 29), b"/mnt/share", b"cifs", b"rw"),
+            (33, (0, 30), b"/mnt/my disk", b"xfs", b"rw"),
         ];
         assert_eq!(mounts.len(), expected.len());
-        for (m, (id, dev, point, kind)) in mounts.iter().zip(expected) {
+        for (m, (id, dev, point, kind, opts)) in mounts.iter().zip(expected) {
             assert_eq!(m.id, id);
             assert_eq!(m.dev, dev);
             assert!(
-                m.mount_point == point && m.fstype == kind,
+                m.mount_point == point && m.fstype == kind && m.super_opts == opts,
                 "wrong mount fields"
             );
         }
@@ -633,22 +1019,29 @@ mod tests {
     }
 
     #[test]
-    fn only_ext_xfs_f2fs_and_tmpfs_are_trusted_and_each_has_its_magic() {
+    fn only_ext_xfs_and_tmpfs_are_trusted_and_each_has_its_magic() {
         for (kind, magic) in [
             ("ext2", 0xEF53),
             ("ext3", 0xEF53),
             ("ext4", 0xEF53),
             ("xfs", 0x5846_5342),
-            ("f2fs", 0xF2F5_2010),
             ("tmpfs", 0x0102_1994),
             ("overlay", 0x794C_7630),
-            ("btrfs", 0x9123_683E),
             ("zfs", 0x2FC1_2FC1),
             ("devtmpfs", 0x0102_1994),
         ] {
             assert_eq!(magic_for(kind.as_bytes()), Some(magic));
         }
-        for kind in ["nfs4", "cifs", "fuse.sshfs", "autofs", "proc", "9p"] {
+        for kind in [
+            "nfs4",
+            "cifs",
+            "fuse.sshfs",
+            "autofs",
+            "proc",
+            "9p",
+            "f2fs",
+            "btrfs",
+        ] {
             assert_eq!(magic_for(kind.as_bytes()), None);
         }
         assert_eq!(fs_magic(i128::from(-218_816_496i32)), 0xF2F5_2010);
@@ -674,10 +1067,11 @@ mod tests {
         .unwrap();
         let sys = FakeSys {
             links: vec![
-                ("/sys/dev/block/8:1", SATA),
-                ("/sys/dev/block/8:17", USB),
-                ("/sys/dev/block/43:0", NBD),
+                ("/sys/dev/block/8:1".into(), SATA.into()),
+                ("/sys/dev/block/8:17".into(), USB.into()),
+                ("/sys/dev/block/43:0".into(), NBD.into()),
             ],
+            journals: Some(vec!["sda1-8", "sdb1-8"]),
             ..FakeSys::default()
         };
         for point in ["/", "/data", "/mnt/t"] {
@@ -703,75 +1097,76 @@ mod tests {
     fn block_devices_are_local_only_on_a_known_local_bus() {
         let sys = FakeSys {
             links: vec![
-                ("/sys/dev/block/8:1", SATA),
+                ("/sys/dev/block/8:1".into(), SATA.into()),
                 (
-                    "/sys/dev/block/8:2",
-                    "../../devices/platform/scb/fd500000.pcie/pci0000:01/0000:01:00.0/usb2/2-1/2-1:1.0/host0/target0:0:0/0:0:0:0/block/sda/sda2",
+                    "/sys/dev/block/8:2".into(),
+                    "../../devices/platform/scb/fd500000.pcie/pci0000:01/0000:01:00.0/usb2/2-1/2-1:1.0/host0/target0:0:0/0:0:0:0/block/sda/sda2".into(),
                 ),
                 (
-                    "/sys/dev/block/8:3",
-                    "../../devices/platform/emmc2bus/fe340000.mmc/mmc_host/mmc0/mmc0:aaaa/block/mmcblk0/mmcblk0p2",
+                    "/sys/dev/block/8:3".into(),
+                    "../../devices/platform/emmc2bus/fe340000.mmc/mmc_host/mmc0/mmc0:aaaa/block/mmcblk0/mmcblk0p2".into(),
                 ),
                 (
-                    "/sys/dev/block/8:4",
-                    "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/nvme/nvme0/nvme0n1",
+                    "/sys/dev/block/8:4".into(),
+                    "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/nvme/nvme0/nvme0n1".into(),
                 ),
                 (
-                    "/sys/dev/block/8:5",
-                    "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p1",
+                    "/sys/dev/block/8:5".into(),
+                    "../../devices/pci0000:00/0000:00:01.1/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p1".into(),
                 ),
                 (
-                    "/sys/dev/block/8:6",
-                    "../../devices/pci0000:00/0000:00:04.0/virtio1/block/vda/vda1",
+                    "/sys/dev/block/8:6".into(),
+                    "../../devices/pci0000:00/0000:00:04.0/virtio1/block/vda/vda1".into(),
                 ),
                 (
-                    "/sys/dev/block/8:7",
-                    "../../devices/LNXSYSTM:00/LNXSYBUS:00/ACPI0004:00/VMBUS:00/f8b3781b-1e82-4818-a1c3-63d806ec15bb/host0/target0:0:0/0:0:0:0/block/sda/sda1",
+                    "/sys/dev/block/8:7".into(),
+                    "../../devices/LNXSYSTM:00/LNXSYBUS:00/ACPI0004:00/VMBUS:00/f8b3781b-1e82-4818-a1c3-63d806ec15bb/host0/target0:0:0/0:0:0:0/block/sda/sda1".into(),
                 ),
                 (
-                    "/sys/dev/block/8:8",
-                    "../../devices/vbd-51712/block/xvda/xvda1",
+                    "/sys/dev/block/8:8".into(),
+                    "../../devices/vbd-51712/block/xvda/xvda1".into(),
                 ),
-                ("/sys/dev/block/9:1", NBD),
-                ("/sys/dev/block/9:2", "../../devices/virtual/block/rbd0"),
-                ("/sys/dev/block/9:3", "../../devices/virtual/block/loop0"),
-                ("/sys/dev/block/9:4", "../../devices/virtual/block/zram0"),
+                ("/sys/dev/block/9:1".into(), NBD.into()),
+                ("/sys/dev/block/9:2".into(), "../../devices/virtual/block/rbd0".into()),
+                ("/sys/dev/block/9:3".into(), "../../devices/virtual/block/loop0".into()),
+                ("/sys/dev/block/9:4".into(), "../../devices/virtual/block/zram0".into()),
                 (
-                    "/sys/dev/block/9:5",
-                    "../../devices/platform/host3/session1/target3:0:0/3:0:0:0/block/sdb/sdb1",
-                ),
-                (
-                    "/sys/dev/block/9:6",
-                    "../../devices/pci0000:00/0000:00:03.0/0000:05:00.0/host1/rport-1:0-0/target1:0:0/1:0:0:0/block/sdc",
+                    "/sys/dev/block/9:5".into(),
+                    "../../devices/platform/host3/session1/target3:0:0/3:0:0:0/block/sdb/sdb1".into(),
                 ),
                 (
-                    "/sys/dev/block/9:7",
-                    "../../devices/platform/vhci_hcd.0/usb3/3-1/3-1:1.0/host4/target4:0:0/4:0:0:0/block/sdd",
+                    "/sys/dev/block/9:6".into(),
+                    "../../devices/pci0000:00/0000:00:03.0/0000:05:00.0/host1/rport-1:0-0/target1:0:0/1:0:0:0/block/sdc".into(),
                 ),
                 (
-                    "/sys/dev/block/9:8",
-                    "../../devices/virtual/nvme-fabrics/ctl/nvme1/nvme1n1",
+                    "/sys/dev/block/9:7".into(),
+                    "../../devices/platform/vhci_hcd.0/usb3/3-1/3-1:1.0/host4/target4:0:0/4:0:0:0/block/sdd".into(),
                 ),
                 (
-                    "/sys/dev/block/9:9",
-                    "../../devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1",
+                    "/sys/dev/block/9:8".into(),
+                    "../../devices/virtual/nvme-fabrics/ctl/nvme1/nvme1n1".into(),
+                ),
+                // No subsystem folder is listed, so this head has no proven controller.
+                (
+                    "/sys/dev/block/9:9".into(),
+                    "../../devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1".into(),
                 ),
                 (
-                    "/sys/dev/block/9:10",
-                    "../../devices/pci0000:00/0000:00:02.0/0000:03:00.0/host0/target0:2:0/0:2:0:0/block/sda",
+                    "/sys/dev/block/9:10".into(),
+                    "../../devices/pci0000:00/0000:00:02.0/0000:03:00.0/host0/target0:2:0/0:2:0:0/block/sda".into(),
                 ),
                 (
-                    "/sys/dev/block/9:11",
-                    "/sys/devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0/0:0:0:0/block/sda",
+                    "/sys/dev/block/9:11".into(),
+                    "/sys/devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0/0:0:0:0/block/sda".into(),
                 ),
-                ("/sys/dev/block/9:12", "../../../../../x"),
+                ("/sys/dev/block/9:12".into(), "../../../../../x".into()),
                 (
-                    "/sys/dev/block/9:13",
-                    "../../devices/platform/nvme/nvme0/nvme0n1",
+                    "/sys/dev/block/9:13".into(),
+                    "../../devices/platform/nvme/nvme0/nvme0n1".into(),
                 ),
                 (
-                    "/sys/dev/block/9:14",
-                    "../../devices/platform/ata1/nvme/nvme0/block/nvme0n1",
+                    "/sys/dev/block/9:14".into(),
+                    "../../devices/platform/ata1/nvme/nvme0/block/nvme0n1".into(),
                 ),
             ],
             ..FakeSys::default()
@@ -783,6 +1178,7 @@ mod tests {
             );
         }
         for minor in 1..=15 {
+            // 9:15 is missing.
             assert!(
                 !block_device_is_local(&sys, 9, minor),
                 "refused device index {minor}"
@@ -794,26 +1190,27 @@ mod tests {
     fn stacked_devices_are_local_only_when_every_disk_below_them_is() {
         let mut sys = FakeSys {
             links: vec![
-                ("/sys/dev/block/253:0", "../../devices/virtual/block/dm-0"),
+                ("/sys/dev/block/253:0".into(), "../../devices/virtual/block/dm-0".into()),
                 (
-                    "/sys/dev/block/9:1",
-                    "../../devices/virtual/block/md0/md0p1",
+                    "/sys/dev/block/9:1".into(),
+                    "../../devices/virtual/block/md0/md0p1".into(),
                 ),
-                ("/sys/devices/virtual/block/dm-0/slaves/sda3", SATA_SLAVE),
-                ("/sys/devices/virtual/block/dm-0/slaves/nbd0", "../../nbd0"),
-                ("/sys/devices/virtual/block/md0/slaves/sda1", SATA_SLAVE),
+                ("/sys/devices/virtual/block/dm-0/slaves/sda3".into(), SATA_SLAVE.into()),
+                ("/sys/devices/virtual/block/dm-0/slaves/nbd0".into(), "../../nbd0".into()),
+                ("/sys/devices/virtual/block/md0/slaves/sda1".into(), SATA_SLAVE.into()),
                 (
-                    "/sys/devices/virtual/block/md0/slaves/sdb1",
-                    "../../../../pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sdb/sdb1",
+                    "/sys/devices/virtual/block/md0/slaves/sdb1".into(),
+                    "../../../../pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sdb/sdb1".into(),
                 ),
             ],
             dirs: vec![
-                (DM_SLAVES, vec!["sda3"]),
+                (DM_SLAVES.into(), vec!["sda3"]),
                 (
-                    "/sys/devices/virtual/block/md0/slaves",
+                    "/sys/devices/virtual/block/md0/slaves".into(),
                     vec!["sda1", "sdb1"],
                 ),
             ],
+            ..FakeSys::default()
         };
         assert!(block_device_is_local(&sys, 253, 0));
         assert!(block_device_is_local(&sys, 9, 1));
@@ -830,19 +1227,49 @@ mod tests {
         sys.dirs.clear();
         assert!(!block_device_is_local(&sys, 253, 0));
         sys.dirs.extend([
-            (DM_SLAVES, vec!["dm-1"]),
-            ("/sys/devices/virtual/block/dm-1/slaves", vec!["dm-2"]),
-            ("/sys/devices/virtual/block/dm-2/slaves", vec!["dm-3"]),
-            ("/sys/devices/virtual/block/dm-3/slaves", vec!["sda3"]),
-            ("/sys/devices/virtual/block/dm-4/slaves", vec!["sda3"]),
+            (DM_SLAVES.into(), vec!["dm-1"]),
+            (
+                "/sys/devices/virtual/block/dm-1/slaves".into(),
+                vec!["dm-2"],
+            ),
+            (
+                "/sys/devices/virtual/block/dm-2/slaves".into(),
+                vec!["dm-3"],
+            ),
+            (
+                "/sys/devices/virtual/block/dm-3/slaves".into(),
+                vec!["sda3"],
+            ),
+            (
+                "/sys/devices/virtual/block/dm-4/slaves".into(),
+                vec!["sda3"],
+            ),
         ]);
         sys.links.extend([
-            ("/sys/devices/virtual/block/dm-0/slaves/dm-1", "../../dm-1"),
-            ("/sys/devices/virtual/block/dm-1/slaves/dm-2", "../../dm-2"),
-            ("/sys/devices/virtual/block/dm-2/slaves/dm-3", "../../dm-3"),
-            ("/sys/devices/virtual/block/dm-3/slaves/dm-4", "../../dm-4"),
-            ("/sys/devices/virtual/block/dm-3/slaves/sda3", SATA_SLAVE),
-            ("/sys/devices/virtual/block/dm-4/slaves/sda3", SATA_SLAVE),
+            (
+                "/sys/devices/virtual/block/dm-0/slaves/dm-1".into(),
+                "../../dm-1".into(),
+            ),
+            (
+                "/sys/devices/virtual/block/dm-1/slaves/dm-2".into(),
+                "../../dm-2".into(),
+            ),
+            (
+                "/sys/devices/virtual/block/dm-2/slaves/dm-3".into(),
+                "../../dm-3".into(),
+            ),
+            (
+                "/sys/devices/virtual/block/dm-3/slaves/dm-4".into(),
+                "../../dm-4".into(),
+            ),
+            (
+                "/sys/devices/virtual/block/dm-3/slaves/sda3".into(),
+                SATA_SLAVE.into(),
+            ),
+            (
+                "/sys/devices/virtual/block/dm-4/slaves/sda3".into(),
+                SATA_SLAVE.into(),
+            ),
         ]);
         assert!(block_device_is_local(&sys, 253, 0));
         sys.dirs[3].1 = vec!["dm-4"];
@@ -959,7 +1386,7 @@ mod tests {
         let message = NotifyError::NotLocalFilesystem.to_string();
         assert!(message.contains("local disk") && !message.contains('/'));
         assert!(message.contains("network block device"));
-        assert!(message.contains("btrfs, overlay or another kind"));
+        assert!(message.contains("f2fs, btrfs, overlay or ZFS for the state folder itself"));
     }
 
     #[test]
@@ -972,10 +1399,11 @@ mod tests {
         )
         .unwrap();
         let sys = FakeSys {
-            links: vec![("/sys/dev/block/8:1", SATA)],
+            links: vec![("/sys/dev/block/8:1".into(), SATA.into())],
+            journals: Some(vec!["sda1-8"]),
             ..FakeSys::default()
         };
-        let root = ancestor_crossing_allowed(&table, b"/").unwrap();
+        let root = ancestor_crossing_allowed(&table, b"/", &sys).unwrap();
         assert_eq!(landed_on(&root, 1, (0, 40), 0x794C_7630), Ok(()));
         let state = crossing_allowed(&table, b"/var/lib/guard-dog", &sys).unwrap();
         assert_eq!(landed_on(&state, 50, (8, 1), 0xEF53), Ok(()));
@@ -985,7 +1413,7 @@ mod tests {
     fn an_overlay_state_folder_is_refused() {
         let table = parse_mountinfo(b"1 0 0:40 / / rw - overlay overlay rw\n").unwrap();
         let sys = FakeSys::default();
-        let root = ancestor_crossing_allowed(&table, b"/").unwrap();
+        let root = ancestor_crossing_allowed(&table, b"/", &sys).unwrap();
         assert_eq!(
             check_state_mount(&root, 1, &sys),
             Err(NotifyError::NotLocalFilesystem)
@@ -1003,12 +1431,13 @@ mod tests {
         )
         .unwrap();
         let sys = FakeSys {
-            links: vec![("/sys/dev/block/8:1", SATA)],
+            links: vec![("/sys/dev/block/8:1".into(), SATA.into())],
+            journals: Some(vec!["sda1-8"]),
             ..FakeSys::default()
         };
         assert!(crossing_allowed(&table, b"/srv/state", &sys).is_ok());
         assert!(matches!(
-            ancestor_crossing_allowed(&table, b"/srv"),
+            ancestor_crossing_allowed(&table, b"/srv", &sys),
             Err(NotifyError::NotLocalFilesystem)
         ));
     }
