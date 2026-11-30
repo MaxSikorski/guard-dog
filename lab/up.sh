@@ -421,6 +421,11 @@ entry() { # compose-service reported-text how-it-was-read version
   lid="$(label "$1" id)"
   printf '\n# %s reported "%s" (%s)\n# image %s\n[[service]]\nid = "%s"\nversion = "%s"\n' \
     "$1" "$2" "$3" "$img" "$lid" "$4"
+  # The full request behind each recorded reply file, for the catalog judge:
+  # file, form, port (- for none), Accept (- for none), then the call.
+  shift 4
+  local req
+  for req in "$@"; do printf '# request %s\n' "$req"; done
 }
 {
   printf '# Written by lab/up.sh. Every version was read from the running service itself,\n'
@@ -429,11 +434,17 @@ entry() { # compose-service reported-text how-it-was-read version
   printf 'chain = "%s"\n' "$BTC_CHAIN"
   printf 'arch = "%s"\nblock_storage = "%s"\nexposure = "%s"\n' "$LAB_ARCH" "$LAB_STORAGE" "$LAB_EXPOSURE"
   printf 'description = "Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint."\n'
-  entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER"
-  entry cln "$CLN_RAW" "lightning-cli getinfo .version" "$CLN_VER"
-  entry lnd "$LND_RAW" "lncli version .lnd.version" "$LND_VER"
-  entry nutshell "$NUT_RAW" "NUT-06 GET /v1/info .version" "$NUT_VER"
-  entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER"
+  entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER" \
+    "bitcoind/getnetworkinfo.json rpc - - getnetworkinfo"
+  entry cln "$CLN_RAW" "lightning-cli getinfo .version" "$CLN_VER" \
+    "cln/getinfo.json cli - - lightning-cli getinfo"
+  entry lnd "$LND_RAW" "lncli version .lnd.version" "$LND_VER" \
+    "lnd/versioner-version.json grpc 10009 - verrpc.Versioner/GetVersion" \
+    "lnd/state.json grpc 10009 - lnrpc.State/GetState"
+  entry nutshell "$NUT_RAW" "NUT-06 GET /v1/info .version" "$NUT_VER" \
+    "nutshell/info.json http 3338 - GET /v1/info"
+  entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER" \
+    "strfry/nip11.json http 7777 application/nostr+json GET /"
 } > "$DATA/manifest.toml"
 chmod 644 "$DATA/manifest.toml"
 

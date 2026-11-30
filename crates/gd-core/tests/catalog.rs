@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 
 use gd_core::Untrusted;
 use gd_core::catalog::{
-    self, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS, Pattern,
-    READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source, Unreadable,
+    self, CallKind, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS,
+    Pattern, READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source, Unreadable,
     VersionMatch, normalise_image,
 };
 use regex::Regex;
@@ -390,20 +390,83 @@ struct Recorded {
     id: String,
     raw: String,
     version: String,
-    /// The call that made the recording, as the manifest comment spells it
-    /// (`bitcoin-cli getnetworkinfo`, `NUT-06 GET /v1/info`).
-    call: String,
+    /// The full requests behind the recorded reply files, one per file, as the manifest's
+    /// `# request` lines spell them.
+    requests: Vec<RecordedRequest>,
 }
 
-/// What each recorded call in the manifest is, as the loaded entry's `[version.call]`
-/// spells it: (manifest text, form, descriptor).
-const RECORDED_CALLS: [(&str, &str, &str); 5] = [
-    ("bitcoin-cli getnetworkinfo", "rpc", "getnetworkinfo"),
-    ("lightning-cli getinfo", "cli", "lightning-cli getinfo"),
-    ("lncli version", "grpc", "verrpc.Versioner/GetVersion"),
-    ("NUT-06 GET /v1/info", "http", "GET /v1/info"),
-    ("NIP-11 GET /", "http", "GET /"),
-];
+/// One recorded request: `# request <file> <form> <port|-> <accept|-> <descriptor>`.
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    file: String,
+    form: String,
+    port: Option<u16>,
+    accept: Option<String>,
+    /// `GET /path`, a method name, or the command line.
+    descriptor: String,
+}
+
+/// The entry's side of the comparison: the call it makes, the port it goes to, and where
+/// each part sits in the schema, for the fixed-text failure.
+struct Request<'a> {
+    slug: &'a str,
+    /// The schema path of the call (`version.call`, `recognize.probes[0]`).
+    path: String,
+    /// The schema path of its port.
+    port_path: String,
+    /// The index of the recording it is compared with.
+    n: usize,
+    call: Option<&'a catalog::Call>,
+    port: Option<u16>,
+}
+
+/// The one comparison every judge path uses: the entry's FULL request against the
+/// recording's FULL request. HTTP: method, path, `accept` (including its absence) and the
+/// port as a number. RPC and gRPC: the method. A command: every argument. The failure is
+/// fixed text with the slug, the schema path and the recording's index, never a value.
+fn request_matches(entry: &Request, recorded: &RecordedRequest) -> Result<(), String> {
+    let fail = |at: &str| {
+        Err(format!(
+            "{}: {at} does not match recording #{}",
+            entry.slug, entry.n
+        ))
+    };
+    let Some(call) = entry.call else {
+        return fail(&entry.path);
+    };
+    if call.descriptor().0 != recorded.form {
+        return fail(&entry.path);
+    }
+    match call.kind() {
+        CallKind::Http { path, accept } => {
+            if recorded.descriptor.strip_prefix("GET ").is_none() {
+                return fail(&format!("{}.method", entry.path));
+            }
+            if recorded.descriptor.strip_prefix("GET ") != Some(path.as_str()) {
+                return fail(&format!("{}.path", entry.path));
+            }
+            if accept.as_deref() != recorded.accept.as_deref() {
+                return fail(&format!("{}.accept", entry.path));
+            }
+        }
+        CallKind::Cli { argv, .. } => {
+            let words: Vec<&str> = recorded.descriptor.split(' ').collect();
+            if words.len() != argv.len() || words.iter().zip(argv).any(|(w, a)| w != a) {
+                return fail(&format!("{}.argv", entry.path));
+            }
+        }
+        CallKind::Rpc { method } | CallKind::Grpc { method } => {
+            if *method != recorded.descriptor {
+                return fail(&format!("{}.method", entry.path));
+            }
+        }
+        _ => return fail(&entry.path),
+    }
+    if entry.port != recorded.port {
+        return fail(&entry.port_path);
+    }
+    Ok(())
+}
 
 /// Reads the `# <svc> reported "<raw>" (...)` comments and the `[[service]]`
 /// block that follows each one from the lab's recorded manifest.
@@ -424,7 +487,7 @@ fn recordings(text: &str) -> Vec<Recorded> {
         } else if let Some(i) = kv(l, "id") {
             id = Some(i);
         } else if let Some(ver) = kv(l, "version") {
-            let (service, raw, call) = pending
+            let (service, raw, _) = pending
                 .take()
                 .expect("a version line follows a reported line");
             out.push(Recorded {
@@ -432,8 +495,23 @@ fn recordings(text: &str) -> Vec<Recorded> {
                 id: id.take().expect("an id line comes first"),
                 raw,
                 version: ver,
-                call,
+                requests: Vec::new(),
             });
+        } else if let Some(rest) = l.strip_prefix("# request ") {
+            let mut w = rest.splitn(5, ' ');
+            let mut next = || w.next().expect("a request line has five parts");
+            let (file, form, port, accept) = (next(), next(), next(), next());
+            let descriptor = next();
+            out.last_mut()
+                .expect("a request line follows its service")
+                .requests
+                .push(RecordedRequest {
+                    file: file.to_string(),
+                    form: form.to_string(),
+                    port: (port != "-").then(|| port.parse().expect("a request port is a number")),
+                    accept: (accept != "-").then(|| accept.to_string()),
+                    descriptor: descriptor.to_string(),
+                });
         }
     }
     out
@@ -468,19 +546,55 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
             .get(id)
             .ok_or(format!("recorded service `{id}` has no catalog entry"))?;
         let e = loaded_entry(id, entry)?;
-        // The recording belongs to the call that made it: the loaded entry must name that call.
-        let recorded_call = RECORDED_CALLS
+        // Every request the entry makes must be the request that was recorded, before any
+        // recorded reply is read: version evidence and identity evidence alike.
+        let (_, vfile, venvelope) = RECORDED_VERSIONS
             .iter()
-            .find(|(text, _, _)| *text == r.call)
-            .map(|(_, form, descriptor)| (*form, descriptor.to_string()));
-        if recorded_call.is_none()
-            || e.version_call()
-                .call()
-                .call()
-                .map(catalog::Call::descriptor)
-                != recorded_call
-        {
-            return Err(format!("{id}: version.call does not match recording #{n}"));
+            .find(|(owner, _, _)| *owner == id)
+            .ok_or(format!(
+                "recording {n} ({id}): no recorded version reply file"
+            ))?;
+        let recorded_for = |file: &str| r.requests.iter().find(|q| q.file == file);
+        let version_request = Request {
+            slug: id,
+            path: "version.call".into(),
+            port_path: "version.endpoint_port".into(),
+            n,
+            call: e.version_call().call().call(),
+            port: e.version_call().endpoint_port(),
+        };
+        match recorded_for(vfile) {
+            Some(q) => request_matches(&version_request, q)?,
+            None => return Err(format!("{id}: version.call does not match recording #{n}")),
+        }
+        if matches!(
+            e.version_call().source(),
+            Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
+        ) {
+            let (_, pfile, _) = RECORDED_PROBES
+                .iter()
+                .find(|(owner, _, _)| *owner == id)
+                .ok_or(format!(
+                    "recording {n} ({id}): no recorded probe reply file"
+                ))?;
+            for (i, probe) in e.identity_probes().iter().enumerate() {
+                let probe_request = Request {
+                    slug: id,
+                    path: format!("recognize.probes[{i}]"),
+                    port_path: format!("recognize.probes[{i}].port"),
+                    n,
+                    call: Some(probe.call()),
+                    port: probe.port().or(e.version_call().endpoint_port()),
+                };
+                match recorded_for(pfile) {
+                    Some(q) => request_matches(&probe_request, q)?,
+                    None => {
+                        return Err(format!(
+                            "{id}: recognize.probes[{i}] does not match recording #{n}"
+                        ));
+                    }
+                }
+            }
         }
         let (proof, key) = match e.version_call().source() {
             Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
@@ -527,12 +641,6 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
         // The version reply comes from the recorded file, read at the field the loaded entry
         // names; the manifest's `raw` is only compared with it, never read as the reply.
         let field = e.version_call().call().field();
-        let (_, vfile, venvelope) = RECORDED_VERSIONS
-            .iter()
-            .find(|(owner, _, _)| *owner == id)
-            .ok_or(format!(
-                "recording {n} ({id}): no recorded version reply file"
-            ))?;
         let reply = recorded_reply(vfile, venvelope, field).ok_or(format!(
             "{id}: recording {n}: version.call.field has no string value in the recorded reply"
         ))?;
@@ -692,9 +800,19 @@ fn check_lab_ports(
             }
             let port = p["port"].as_integer().unwrap();
             let own = Regex::new(&format!(r"[:=]{port}(?:[^0-9]|$)|(?:^|[^0-9]){port}:")).unwrap();
-            let other = format!("{svc}:{port}");
+            // `<service>:<digits>` in another lab service: the whole decimal port, compared
+            // as a number, never a substring.
+            let after = Regex::new(&format!(
+                r"(?:^|[^A-Za-z0-9_-]){}:([0-9]+)",
+                regex::escape(svc)
+            ))
+            .unwrap();
             let found = texts.get(svc).is_some_and(|t| own.is_match(t))
-                || texts.values().any(|t| t.contains(&other));
+                || texts.values().any(|t| {
+                    after
+                        .captures_iter(t)
+                        .any(|c| c[1].parse::<u64>().ok() == u64::try_from(port).ok())
+                });
             if !found {
                 return Err(format!(
                     "{id}: a port the entry takes from {LAB_FILE} is not in it for `{svc}`"
@@ -971,7 +1089,7 @@ fn the_recording_judge_binds_each_recording_to_its_call() {
         panic!("the judge certified an entry whose call is not the recorded one");
     };
     assert!(
-        e == format!("nutshell: version.call does not match recording #{n}"),
+        e == format!("nutshell: version.call.path does not match recording #{n}"),
         "nutshell: wrong refusal for a different call"
     );
 }
@@ -5005,7 +5123,7 @@ fn judge_messages_never_print_reply_text() {
         id: "other".into(),
         raw: "qzxmark.1".into(),
         version: "x".into(),
-        call: String::new(),
+        requests: Vec::new(),
     }];
     let Err(e) = check_negative(&entries, &rec) else {
         panic!("lnd: the judge accepted a cross-entry reply");
@@ -5554,4 +5672,262 @@ fn the_lab_judge_uses_the_production_image_matcher() {
     // One level, as the wildcard allows, is identified.
     deeper[at].2 = "docker.io/lightninglabs/lnd-test".into();
     check_lab(&good, &deeper).unwrap();
+}
+
+#[test]
+fn a_probe_request_that_was_not_recorded_is_refused() {
+    // Codex catalog r11 M1: the identity probe's own request must be the recorded one, or
+    // the recorded reply says nothing about the entry. Only the probe path changes; the
+    // version call is untouched.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let mut bad = entries();
+    bad.get_mut("nutshell")
+        .unwrap()
+        .get_mut("recognize")
+        .unwrap()
+        .get_mut("probes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("path".into(), Value::String("/".into()));
+    let n = rec.iter().position(|r| r.service == "nutshell").unwrap();
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge certified a probe the lab never made");
+    };
+    assert!(
+        e == format!("nutshell: recognize.probes[0].path does not match recording #{n}"),
+        "nutshell: wrong refusal for a different probe path"
+    );
+}
+
+#[test]
+fn a_version_accept_header_that_was_not_recorded_is_refused() {
+    // Codex catalog r11 M2: `accept` is part of the request.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let mut bad = entries();
+    bad.get_mut("strfry")
+        .unwrap()
+        .get_mut("version")
+        .unwrap()
+        .get_mut("call")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("accept".into(), Value::String("text/html".into()));
+    let n = rec.iter().position(|r| r.service == "strfry").unwrap();
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge certified a version request with another media type");
+    };
+    assert!(
+        e == format!("strfry: version.call.accept does not match recording #{n}"),
+        "strfry: wrong refusal for a different accept"
+    );
+    assert!(
+        !e.contains("text/html"),
+        "strfry: the refusal prints a setting"
+    );
+}
+
+#[test]
+fn the_lab_port_judge_compares_whole_ports() {
+    // Codex catalog r11 M3: `1844` is a prefix of the recorded `18443`, not that port.
+    let texts = lab_texts();
+    let mut bad = entries();
+    bad.get_mut("bitcoin-core")
+        .unwrap()
+        .get_mut("recognize")
+        .unwrap()
+        .get_mut("ports")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("port".into(), Value::Integer(1844));
+    let Err(e) = check_lab_ports(&bad, &texts) else {
+        panic!("the lab-port judge certified a prefix of a port");
+    };
+    assert!(
+        e.starts_with("bitcoin-core: a port the entry takes from"),
+        "bitcoin-core: wrong refusal for a port prefix"
+    );
+}
+
+fn rec_req(
+    form: &str,
+    port: Option<u16>,
+    accept: Option<&str>,
+    descriptor: &str,
+) -> RecordedRequest {
+    RecordedRequest {
+        file: "x/y.json".into(),
+        form: form.into(),
+        port,
+        accept: accept.map(str::to_string),
+        descriptor: descriptor.into(),
+    }
+}
+
+#[test]
+fn request_matches_compares_every_field() {
+    // Codex catalog r11: one function compares the whole request; each field fails alone,
+    // with fixed text, and never prints the configured or the recorded value.
+    let cat = catalog::embedded().unwrap();
+    let ask = |slug: &'static str| {
+        let e = cat.get(slug).unwrap();
+        (
+            e.version_call().call().call().unwrap().clone(),
+            e.version_call().endpoint_port(),
+        )
+    };
+    let check = |slug: &'static str, rec: &RecordedRequest| {
+        let (call, port) = ask(slug);
+        request_matches(
+            &Request {
+                slug,
+                path: "version.call".into(),
+                port_path: "version.endpoint_port".into(),
+                n: 3,
+                call: Some(&call),
+                port,
+            },
+            rec,
+        )
+    };
+    // Controls: the shipped requests match themselves.
+    let fry = rec_req("http", Some(7777), Some("application/nostr+json"), "GET /");
+    assert!(check("strfry", &fry).is_ok(), "strfry: its own request");
+    assert!(
+        check(
+            "nutshell",
+            &rec_req("http", Some(3338), None, "GET /v1/info")
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            "bitcoin-core",
+            &rec_req("rpc", None, None, "getnetworkinfo")
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            "lnd",
+            &rec_req("grpc", Some(10009), None, "verrpc.Versioner/GetVersion")
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            "core-lightning",
+            &rec_req("cli", None, None, "lightning-cli getinfo")
+        )
+        .is_ok()
+    );
+    // Each field alone.
+    let mut cases: Vec<(&str, &str, RecordedRequest)> = vec![
+        (
+            "strfry",
+            "version.call",
+            rec_req("rpc", Some(7777), Some("application/nostr+json"), "GET /"),
+        ),
+        (
+            "strfry",
+            "version.call.path",
+            rec_req(
+                "http",
+                Some(7777),
+                Some("application/nostr+json"),
+                "GET /canary_recorded_17",
+            ),
+        ),
+        (
+            "strfry",
+            "version.call.method",
+            rec_req("http", Some(7777), Some("application/nostr+json"), "POST /"),
+        ),
+        (
+            "strfry",
+            "version.call.accept",
+            rec_req("http", Some(7777), Some("text/canary_recorded_17"), "GET /"),
+        ),
+        (
+            "strfry",
+            "version.call.accept",
+            rec_req("http", Some(7777), None, "GET /"),
+        ),
+        (
+            "strfry",
+            "version.endpoint_port",
+            rec_req("http", Some(7778), Some("application/nostr+json"), "GET /"),
+        ),
+        (
+            "strfry",
+            "version.endpoint_port",
+            rec_req("http", None, Some("application/nostr+json"), "GET /"),
+        ),
+        (
+            "bitcoin-core",
+            "version.call.method",
+            rec_req("rpc", None, None, "canary_recorded_17"),
+        ),
+        (
+            "lnd",
+            "version.call.method",
+            rec_req("grpc", Some(10009), None, "canary_recorded_17"),
+        ),
+        (
+            "core-lightning",
+            "version.call.argv",
+            rec_req(
+                "cli",
+                None,
+                None,
+                "lightning-cli getinfo canary_recorded_17",
+            ),
+        ),
+        (
+            "core-lightning",
+            "version.call.argv",
+            rec_req("cli", None, None, "lightning-cli"),
+        ),
+    ];
+    for (slug, at, rec) in cases.drain(..) {
+        let Err(e) = check(slug, &rec) else {
+            panic!("{slug}: a request that differs at {at} matched");
+        };
+        assert!(
+            e == format!("{slug}: {at} does not match recording #3"),
+            "{slug}: wrong refusal at {at}"
+        );
+        assert!(
+            !e.contains("canary_recorded_17") && !e.contains("nostr+json"),
+            "{slug}: a value leaked"
+        );
+    }
+}
+
+#[test]
+fn cf_table_matches_unicode() {
+    // Opus catalog r11 MEDIUM: production code cannot use regex `\p{Cf}` (the
+    // `unicode-gencat` feature is off in a normal build), so it has its own table; this
+    // test keeps the table equal to the regex's Unicode data for every code point.
+    let re = Regex::new(r"\p{Cf}").unwrap();
+    let mut buf = [0u8; 4];
+    let mut checked = 0u32;
+    for cp in 0..=0x10FFFFu32 {
+        let Some(c) = char::from_u32(cp) else {
+            continue; // surrogates
+        };
+        let want = re.is_match(c.encode_utf8(&mut buf));
+        assert!(
+            catalog::is_format_char(c) == want,
+            "the Cf table differs from Unicode at U+{cp:04X}"
+        );
+        checked += 1;
+    }
+    assert!(checked == 0x110000 - 0x800, "every code point was checked");
 }
