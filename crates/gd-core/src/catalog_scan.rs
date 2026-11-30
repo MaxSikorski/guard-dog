@@ -300,8 +300,53 @@ const fn scan_tokens(v: &[u8], hexmin: usize) -> usize {
     best
 }
 
+// Unicode White_Space, the set used by char::is_whitespace.
+const WHITE_SPACE: &[(u32, u32)] = &[
+    (0x0020, 0x0020),
+    (0x0009, 0x000d),
+    (0x0085, 0x0085),
+    (0x00a0, 0x00a0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200a),
+    (0x2028, 0x2029),
+    (0x202f, 0x202f),
+    (0x205f, 0x205f),
+    (0x3000, 0x3000),
+];
+
+/// The byte width of a UTF-8 whitespace character at `i`, or zero.
+const fn ws_len(t: &[u8], i: usize) -> usize {
+    let Some(first) = at(t, i) else { return 0 };
+    let (mut cp, width) = match first {
+        0..=b' ' => (first as u32, 1),
+        0xc2..=0xdf => ((first & 0x1f) as u32, 2),
+        0xe0..=0xef => ((first & 0x0f) as u32, 3),
+        // White_Space has no four-byte characters.
+        _ => return 0,
+    };
+    let mut n = 1;
+    while n < width {
+        match at(t, i + n) {
+            Some(b @ 0x80..=0xbf) => cp = (cp << 6) | (b & 0x3f) as u32,
+            _ => return 0,
+        }
+        n += 1;
+    }
+    if width == 3 && cp < 0x800 {
+        return 0;
+    }
+    let mut ranges = WHITE_SPACE;
+    while let Some((&(start, end), rest)) = ranges.split_first() {
+        if start <= cp && cp <= end {
+            return width;
+        }
+        ranges = rest;
+    }
+    0
+}
+
 /// W1 on the line view: 12 or more consecutive maximal word tokens, each
-/// `[a-z]{3,8}`, separated by exactly one space. The end of the 12th, or `NONE`.
+/// `[a-z]{3,8}`, separated by one whitespace character. The end of the 12th, or `NONE`.
 const fn seed_words(v: &[u8]) -> usize {
     let mut i = 0;
     let mut count = 0;
@@ -322,8 +367,7 @@ const fn seed_words(v: &[u8]) -> usize {
         let len = i - s;
         let seed = len >= 3 && len <= 8 && count_class(v, s, LOWER, 9) == len;
         if seed {
-            let adjacent =
-                prev_end != NONE && prev_end + 1 == s && matches!(at(v, prev_end), Some(b' '));
+            let adjacent = prev_end != NONE && prev_end + ws_len(v, prev_end) == s;
             count = if adjacent { count + 1 } else { 1 };
             prev_end = i;
             if count >= 12 {
@@ -340,20 +384,7 @@ const fn seed_words(v: &[u8]) -> usize {
 const fn is_sep(c: u8) -> bool {
     matches!(
         c,
-        b' ' | b'\t'
-            | b'\n'
-            | b'\r'
-            | b'\\'
-            | b','
-            | b';'
-            | b'"'
-            | b'\''
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b':'
-            | 0
+        b'\\' | b',' | b';' | b'"' | b'\'' | b'[' | b']' | b'{' | b'}' | b':' | 0
     )
 }
 
@@ -365,13 +396,14 @@ const fn seed_stream(v: &[u8]) -> usize {
     let mut count = 0;
     while i < v.len() {
         let Some(c) = at(v, i) else { break };
-        if is_sep(c) {
-            i += 1;
+        let ws = ws_len(v, i);
+        if ws != 0 || is_sep(c) {
+            i += if ws == 0 { 1 } else { ws };
             continue;
         }
         let s = i;
         while let Some(d) = at(v, i) {
-            if is_sep(d) {
+            if is_sep(d) || ws_len(v, i) != 0 {
                 break;
             }
             i += 1;
@@ -736,6 +768,23 @@ pub const fn credential_line(text: &str) -> usize {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_whitespace_matches_char_is_whitespace() {
+        for point in 0..=0x10ffff {
+            let Some(ch) = char::from_u32(point) else {
+                continue;
+            };
+            let mut bytes = [0; 4];
+            let encoded = ch.encode_utf8(&mut bytes);
+            let expected = if ch.is_whitespace() { encoded.len() } else { 0 };
+            assert_eq!(
+                ws_len(encoded.as_bytes(), 0),
+                expected,
+                "wrong whitespace classification for code point {point}"
+            );
+        }
+    }
 
     #[test]
     fn the_decoded_view_matches_the_toml_crate() {

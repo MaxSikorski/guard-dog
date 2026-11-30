@@ -90,24 +90,36 @@ fn read(rel: &str) -> String {
     fs::read_to_string(root().join(rel)).unwrap_or_else(|_| panic!("could not read {rel}"))
 }
 
-/// Every `catalog/*.toml`, sorted by file name: (id from the file name, text).
-fn entry_files() -> Vec<(String, String)> {
-    let dir = root().join("catalog");
+/// Catalog entry paths, sorted by file name.
+fn catalog_inventory(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let metadata = fs::symlink_metadata(dir).map_err(|_| "could not inspect catalog/")?;
+    if !metadata.is_dir() {
+        return Err("catalog/ holds something that is not a regular file".into());
+    }
     let mut files = Vec::new();
-    for item in fs::read_dir(&dir).expect("catalog/ exists") {
-        let path = item.unwrap().path();
-        assert!(
-            !path.is_dir(),
-            "catalog/ is one flat folder, found a folder"
-        );
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+    for item in fs::read_dir(dir).map_err(|_| "could not list catalog/")? {
+        let path = item.map_err(|_| "could not list catalog/")?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| "could not inspect catalog/")?;
+        if !metadata.is_file() {
+            return Err("catalog/ holds something that is not a regular file".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("unexpected file in catalog/")?;
         if let Some(stem) = name.strip_suffix(".toml") {
             files.push((stem.to_string(), path));
-        } else {
-            assert!(name == "README.md", "unexpected file in catalog/");
+        } else if name != "README.md" {
+            return Err("unexpected file in catalog/".into());
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// Every `catalog/*.toml`, sorted by file name: (id from the file name, text).
+fn entry_files() -> Vec<(String, String)> {
+    let files = catalog_inventory(&root().join("catalog")).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         files
             .iter()
@@ -1193,9 +1205,12 @@ fn broken_entries_are_refused() {
     );
     // a stray `)` must not close the wrapper and free the rest of the pattern
     for bad in [r"^nomatch)|(?:(?P<version>\d+\.\d+)\.0/$", r"^x)|(?:.*$"] {
+        let Err(e) = Pattern::new(bad) else {
+            panic!("invalid pattern was accepted");
+        };
         assert!(
-            Pattern::new(bad).unwrap_err().contains("on its own"),
-            "{bad}"
+            e.contains("on its own"),
+            "wrong refusal for an invalid pattern"
         );
     }
     c(
@@ -1535,8 +1550,9 @@ fn advisory_examples_are_refused_when_unbacked() {
     // The version is not in the advisory, or the example is not the bare value.
     // A refusal names the field and the item, never the version or the advisory's path.
     let unbacked = |from: &str, to: &str, leaked: &[&str]| {
-        let e = validate("alby-hub", &replaced(&alby, from, to))
-            .expect_err("alby-hub: unbacked advisory example accepted");
+        let Err(e) = validate("alby-hub", &replaced(&alby, from, to)) else {
+            panic!("alby-hub: unbacked advisory example accepted");
+        };
         assert!(
             e.contains("version.examples.source (item 0): the advisory does not list this version"),
             "alby-hub: wrong refusal for an unbacked advisory example"
@@ -1671,10 +1687,12 @@ fn broken_cross_checks_are_refused() {
         "regex".into(),
         Value::String(r"^/Satoshi:(?P<version>\d+)\.\d+\.0/$".into()),
     );
-    let e = check_recordings(&bad, &rec).unwrap_err();
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge accepted a different recorded version");
+    };
     assert!(
         e.contains("does not give the version the lab recorded") && !e.contains("32.1"),
-        "{e}"
+        "bitcoin-core: wrong or unredacted error for a different recorded version"
     );
 
     // A recorded version the entry's regex cannot give.
@@ -1689,29 +1707,17 @@ fn broken_cross_checks_are_refused() {
     let mut remapped = recordings(&read("fixtures/lab-recorded/manifest.toml"));
     remapped[0].id = "lnd".into();
     assert!(
-        check_recordings(&good, &remapped)
-            .unwrap_err()
-            .contains("LAB_SERVICES says")
+        matches!(check_recordings(&good, &remapped), Err(e) if e.contains("LAB_SERVICES says"))
     );
     assert!(
-        check_recordings(&good, &rec[1..])
-            .unwrap_err()
-            .contains("no recorded reply")
+        matches!(check_recordings(&good, &rec[1..]), Err(e) if e.contains("no recorded reply"))
     );
 
     // A recorded service whose entry is missing.
     let mut missing = good.clone();
     missing.remove("strfry");
-    assert!(
-        check_recordings(&missing, &rec)
-            .unwrap_err()
-            .contains("no catalog entry")
-    );
-    assert!(
-        check_lab(&missing, &lab)
-            .unwrap_err()
-            .contains("has no catalog entry")
-    );
+    assert!(matches!(check_recordings(&missing, &rec), Err(e) if e.contains("no catalog entry")));
+    assert!(matches!(check_lab(&missing, &lab), Err(e) if e.contains("has no catalog entry")));
 
     // A version regex, or a probe pattern, wide enough to read another service's reply.
     let mut wide = good.clone();
@@ -1723,9 +1729,7 @@ fn broken_cross_checks_are_refused() {
         .unwrap()
         .insert("regex".into(), Value::String(r"^(?P<version>.+)$".into()));
     assert!(
-        check_negative(&wide, &rec)
-            .unwrap_err()
-            .contains("version regex also matches")
+        matches!(check_negative(&wide, &rec), Err(e) if e.contains("version regex also matches"))
     );
     let mut wide_probe = good.clone();
     let probes = wide_probe
@@ -1742,9 +1746,7 @@ fn broken_cross_checks_are_refused() {
         .unwrap()
         .insert("match".into(), Value::String(r"^.+$".into()));
     assert!(
-        check_negative(&wide_probe, &rec)
-            .unwrap_err()
-            .contains("probe pattern also matches")
+        matches!(check_negative(&wide_probe, &rec), Err(e) if e.contains("probe pattern also matches"))
     );
 
     // The negative check runs on recorded replies: an advisory-derived example is skipped
@@ -1763,25 +1765,17 @@ fn broken_cross_checks_are_refused() {
         .unwrap();
     examples[0].as_table_mut().unwrap().remove("source_kind");
     assert!(
-        check_negative(&unmarked, &rec)
-            .unwrap_err()
-            .contains("also matches rtl's reply")
+        matches!(check_negative(&unmarked, &rec), Err(e) if e.contains("also matches rtl's reply"))
     );
 
     // An image no recognize.images pattern covers, and a lab service the map does not know.
     let mut other_image = lab.clone();
     other_image[0].2 = "docker.io/someone/else".into();
-    assert!(
-        check_lab(&good, &other_image)
-            .unwrap_err()
-            .contains("matches none")
-    );
+    assert!(matches!(check_lab(&good, &other_image), Err(e) if e.contains("matches none")));
     let mut extra_service = lab.clone();
     extra_service.push(("newcomer".into(), "lnd".into(), "docker.io/x/y".into()));
     assert!(
-        check_lab(&good, &extra_service)
-            .unwrap_err()
-            .contains("differs from the services")
+        matches!(check_lab(&good, &extra_service), Err(e) if e.contains("differs from the services"))
     );
 
     // A port the entry takes from the lab file that the lab file does not have.
@@ -1798,9 +1792,7 @@ fn broken_cross_checks_are_refused() {
         .unwrap()
         .insert("port".into(), Value::Integer(9999));
     assert!(
-        check_lab_ports(&port, &lab_texts())
-            .unwrap_err()
-            .contains("lab/compose.yml")
+        matches!(check_lab_ports(&port, &lab_texts()), Err(e) if e.contains("lab/compose.yml"))
     );
 
     // The one image normaliser.
@@ -1836,11 +1828,7 @@ fn broken_cross_checks_are_refused() {
         .get_mut("nutshell")
         .unwrap()
         .insert("aliases".into(), Value::Array(vec![]));
-    assert!(
-        check(&alias, &UNCATALOGUED, &[])
-            .unwrap_err()
-            .contains("aliases differ")
-    );
+    assert!(matches!(check(&alias, &UNCATALOGUED, &[]), Err(e) if e.contains("aliases differ")));
     let mut pkg = good.clone();
     pkg.get_mut("lnd")
         .unwrap()
@@ -1852,51 +1840,31 @@ fn broken_cross_checks_are_refused() {
             "osv_packages".into(),
             Value::Array(vec![Value::String("Go example.com/lnd".into())]),
         );
-    assert!(
-        check(&pkg, &UNCATALOGUED, &[])
-            .unwrap_err()
-            .contains("osv_packages differ")
-    );
+    assert!(matches!(check(&pkg, &UNCATALOGUED, &[]), Err(e) if e.contains("osv_packages differ")));
 
     // The gap lists are exact, and the baseline cannot go back: too long, too short, a catalogued id
     // listed again, a baseline entry removed, and an entry that is not a product.
     let mut longer: Vec<&str> = UNCATALOGUED.to_vec();
     longer.push("zzz-unknown");
+    assert!(matches!(check(&good, &longer, &[]), Err(e) if e.contains("may only shrink")));
     assert!(
-        check(&good, &longer, &[])
-            .unwrap_err()
-            .contains("may only shrink")
-    );
-    assert!(
-        check(&good, &UNCATALOGUED[1..], &[])
-            .unwrap_err()
-            .contains("may only shrink")
+        matches!(check(&good, &UNCATALOGUED[1..], &[]), Err(e) if e.contains("may only shrink"))
     );
     let mut back: Vec<&str> = UNCATALOGUED.to_vec();
     back.push("lnd");
+    assert!(matches!(check(&good, &back, &[]), Err(e) if e.contains("CATALOGUED_BEFORE")));
     assert!(
-        check(&good, &back, &[])
-            .unwrap_err()
-            .contains("CATALOGUED_BEFORE")
-    );
-    assert!(
-        check(&missing, &UNCATALOGUED, &[])
-            .unwrap_err()
-            .contains("CATALOGUED_BEFORE")
+        matches!(check(&missing, &UNCATALOGUED, &[]), Err(e) if e.contains("CATALOGUED_BEFORE"))
     );
     let mut stray = good.clone();
     let copy = stray["lnd"].clone();
     stray.insert("not-a-product".into(), copy);
     assert!(
-        check(&stray, &UNCATALOGUED, &[])
-            .unwrap_err()
-            .contains("NOT_YET_IN_JUDGE_B")
+        matches!(check(&stray, &UNCATALOGUED, &[]), Err(e) if e.contains("NOT_YET_IN_JUDGE_B"))
     );
     check(&stray, &UNCATALOGUED, &["not-a-product"]).unwrap();
     assert!(
-        check(&good, &UNCATALOGUED, &["not-a-product"])
-            .unwrap_err()
-            .contains("NOT_YET_IN_JUDGE_B")
+        matches!(check(&good, &UNCATALOGUED, &["not-a-product"]), Err(e) if e.contains("NOT_YET_IN_JUDGE_B"))
     );
 }
 
@@ -1960,7 +1928,10 @@ fn broken_catalogs_are_refused() {
         let f = files.iter_mut().find(|(s, _)| s == stem).unwrap();
         f.1 = replaced(&f.1, from, to);
     }
-    let err = catalog::load_all(&pairs(&files)).unwrap_err().to_string();
+    let Err(err) = catalog::load_all(&pairs(&files)) else {
+        panic!("catalog load accepted overlapping images");
+    };
+    let err = err.to_string();
     assert!(err.contains("overlap"), "{err}");
     // A port shared outside SHARED_PORTS (lnd's gRPC port).
     load_refused(
@@ -2005,14 +1976,20 @@ fn broken_catalogs_are_refused() {
         let f = files.iter_mut().find(|(s, _)| s == stem).unwrap();
         f.1 = replaced(&f.1, from, to);
     }
-    let err = catalog::load_all(&pairs(&files)).unwrap_err();
+    let Err(err) = catalog::load_all(&pairs(&files)) else {
+        panic!("catalog load accepted a bundle cycle");
+    };
     assert!(err.to_string().contains("cycle"), "{err}");
     // The same file twice.
     let lnd = text_of("lnd");
-    let err = catalog::load_all(&[("lnd", &lnd), ("lnd", &lnd)]).unwrap_err();
+    let Err(err) = catalog::load_all(&[("lnd", &lnd), ("lnd", &lnd)]) else {
+        panic!("lnd: catalog load accepted a duplicate entry");
+    };
     assert!(err.to_string().contains("listed twice"), "{err}");
     // A broken entry anywhere fails the whole catalog, naming the entry.
-    let err = load_changed("lnd", "id = \"lnd\"", "id = \"Bad_Id\"").unwrap_err();
+    let Err(err) = load_changed("lnd", "id = \"lnd\"", "id = \"Bad_Id\"") else {
+        panic!("lnd: catalog load accepted an invalid id");
+    };
     assert!(err.to_string().starts_with("lnd: "), "{err}");
 }
 
@@ -2478,7 +2455,9 @@ fn a_port_in_too_many_entries_is_refused() {
         catalog::load_all(&pairs(&texts))
     };
     build(gd_core::MAX_CANDIDATES).unwrap();
-    let err = build(gd_core::MAX_CANDIDATES + 1).unwrap_err();
+    let Err(err) = build(gd_core::MAX_CANDIDATES + 1) else {
+        panic!("catalog load accepted too many entries on a port");
+    };
     assert!(
         err.to_string().contains("CATALOG_MAX_PRODUCTS_PER_PORT"),
         "{err}"
@@ -2571,7 +2550,10 @@ fn hardening_cases_are_refused() {
 
     // Depth: deeply nested TOML is refused, not walked.
     let deep = format!("a = {}1{}\n", "[".repeat(40), "]".repeat(40));
-    let err = catalog::scan_secret_shapes(&deep).unwrap_err().to_string();
+    let Err(err) = catalog::scan_secret_shapes(&deep) else {
+        panic!("secret scan accepted deeply nested TOML");
+    };
+    let err = err.to_string();
     assert!(err.contains("deeper"), "{err}");
     assert!(catalog::scan_secret_shapes("a = [[[1]]]\n").is_ok());
 
@@ -2610,9 +2592,10 @@ fn hardening_cases_are_refused() {
 
 /// The loader's error for an entry text, as the whole message a user would see.
 fn load_error(stem: &str, text: &str) -> String {
-    catalog::load(stem, text)
-        .expect_err("catalog load accepted an invalid entry")
-        .to_string()
+    let Err(e) = catalog::load(stem, text) else {
+        panic!("catalog load accepted an invalid entry");
+    };
+    e.to_string()
 }
 
 #[test]
@@ -2677,9 +2660,10 @@ fn errors_name_the_field_and_never_echo_values() {
         !e.contains(&xprv),
         "malformed TOML leaked a key-shaped value"
     );
-    let e = catalog::scan_secret_shapes(&format!("name = \"{xprv}\" oops\n"))
-        .unwrap_err()
-        .to_string();
+    let Err(e) = catalog::scan_secret_shapes(&format!("name = \"{xprv}\" oops\n")) else {
+        panic!("secret scan accepted a key-shaped value");
+    };
+    let e = e.to_string();
     assert!(
         !e.contains(&xprv),
         "the secret scan leaked a key-shaped value"
@@ -3024,7 +3008,9 @@ fn display_text_has_no_hidden_characters_and_names_are_unique() {
         "name = \"Synthetic two-svc\"",
         "name = \"Synthetic one-svc \"",
     );
-    let err = catalog::load_all(&[("one-svc", &a), ("two-svc", &b)]).unwrap_err();
+    let Err(err) = catalog::load_all(&[("one-svc", &a), ("two-svc", &b)]) else {
+        panic!("one-svc: catalog load accepted an invalid name");
+    };
     assert!(
         err.to_string().contains("entry.name must not start or end"),
         "{err}"
@@ -3036,7 +3022,9 @@ fn display_text_has_no_hidden_characters_and_names_are_unique() {
         "name = \"Synthetic two-svc\"",
         "name = \"SYNTHETIC ONE-SVC\"",
     );
-    let err = catalog::load_all(&[("one-svc", &a), ("two-svc", &b)]).unwrap_err();
+    let Err(err) = catalog::load_all(&[("one-svc", &a), ("two-svc", &b)]) else {
+        panic!("catalog load accepted duplicate display names");
+    };
     assert!(err.to_string().contains("display name"), "{err}");
 }
 
@@ -3112,7 +3100,9 @@ fn link_checks_survive_a_long_chain_and_still_find_cycles() {
         "aliases = []\nbundles = [\"aa\"]",
     );
     let a = replaced(&a, "name = \"Synthetic aa\"", "name = \"Synthetic aa\"");
-    let err = catalog::load_all(&[("aa", &a), ("bb", &b)]).unwrap_err();
+    let Err(err) = catalog::load_all(&[("aa", &a), ("bb", &b)]) else {
+        panic!("catalog load accepted a link cycle");
+    };
     assert!(err.to_string().contains("cycle"), "{err}");
 }
 
@@ -3147,7 +3137,7 @@ fn trust_roots_are_on_a_reviewed_forge_in_a_fixed_shape() {
         let e = load_error("lnd", &text);
         // The URL's own path is never quoted back.
         for part in ["issues", "pull/1", "wiki/Keys", "discussions/5"] {
-            assert!(!e.contains(part), "{e}");
+            assert!(!e.contains(part), "lnd: signing.keys_url text leaked");
         }
     }
     let feed = "release_feed = \"https://github.com/lightningnetwork/lnd/releases.atom\"";
@@ -3260,7 +3250,10 @@ fn catalog_work_is_bounded() {
     let big = format!("{lnd}# {}\n", "x".repeat(pad));
     assert_eq!(big.len(), 32_769);
     refused("lnd", &big, "larger than 32768 bytes");
-    let e = catalog::scan_secret_shapes(&big).unwrap_err().to_string();
+    let Err(e) = catalog::scan_secret_shapes(&big) else {
+        panic!("secret scan accepted oversized TOML");
+    };
+    let e = e.to_string();
     assert!(e.contains("larger than 32768 bytes"), "{e}");
 
     let images = "images = [\"docker.io/lightninglabs/lnd\"]";
@@ -3290,7 +3283,10 @@ fn catalog_work_is_bounded() {
     // The count check runs before any entry is parsed (the texts are empty).
     let many: Vec<(String, &str)> = (0..1025).map(|i| (format!("x{i}"), "")).collect();
     let files: Vec<(&str, &str)> = many.iter().map(|(n, t)| (n.as_str(), *t)).collect();
-    let e = catalog::load_all(&files).unwrap_err().to_string();
+    let Err(e) = catalog::load_all(&files) else {
+        panic!("catalog load accepted too many entries");
+    };
+    let e = e.to_string();
     assert!(e.contains("more than 1024 entries"), "{e}");
 }
 
@@ -3317,7 +3313,10 @@ fn errors_never_quote_untrusted_values() {
     let cln = text_of("core-lightning");
     let nutshell = text_of("nutshell");
     let load = |stem: &str, text: &str| {
-        catalog::load(stem, text).expect_err("catalog load accepted a marker case")
+        let Err(e) = catalog::load(stem, text) else {
+            panic!("catalog load accepted a marker case");
+        };
+        e
     };
     check(load("QZXMARK\u{1b}", &lnd), "<entry>");
     // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
@@ -3403,10 +3402,10 @@ fn errors_never_quote_untrusted_values() {
         "images = [\"docker.io/o/two-svc\"]",
         "images = [\"docker.io/o/qzxmark\"]",
     );
-    check(
-        catalog::load_all(&[("one-svc", &one), ("two-svc", &two)]).unwrap_err(),
-        "recognize.images",
-    );
+    let Err(e) = catalog::load_all(&[("one-svc", &one), ("two-svc", &two)]) else {
+        panic!("catalog load accepted overlapping images");
+    };
+    check(e, "recognize.images");
     // Codex r3 MED 5: an unknown key is shown as a fixed placeholder, in the loader's
     // own message and in the paths the secret scan builds.
     check(
@@ -3440,7 +3439,10 @@ fn errors_never_quote_untrusted_values() {
         &replaced(&lnd, "releases.atom\"", "releases\u{202e}.atom\""),
     );
     check(e.clone(), "upstream.release_feed");
-    assert!(e.to_string().contains("URL must be ASCII"), "{e}");
+    assert!(
+        e.to_string().contains("URL must be ASCII"),
+        "lnd: wrong refusal for upstream.release_feed"
+    );
 }
 
 /// A field of a recorded JSON reply, as outside text. The field name comes from the
@@ -3873,9 +3875,10 @@ fn a_secret_in_a_comment_is_refused() {
         &format!("# {token}\n{lnd}"),
         "line 1 has a secret shape",
     );
-    let e = catalog::scan_secret_shapes(&in_comment)
-        .expect_err("secret scan accepted a comment token")
-        .to_string();
+    let Err(e) = catalog::scan_secret_shapes(&in_comment) else {
+        panic!("secret scan accepted a comment token");
+    };
+    let e = e.to_string();
     assert!(
         e.contains("has a secret shape"),
         "wrong refusal for a comment token"
@@ -3891,9 +3894,10 @@ fn a_secret_in_a_comment_is_refused() {
         "has a secret shape",
     );
     // A catalog of files refuses it too, naming the file's slug.
-    let err = catalog::load_all(&[("lnd", &in_comment)])
-        .expect_err("lnd: catalog load accepted a comment token")
-        .to_string();
+    let Err(err) = catalog::load_all(&[("lnd", &in_comment)]) else {
+        panic!("lnd: catalog load accepted a comment token");
+    };
+    let err = err.to_string();
     assert!(
         err.contains("lnd") && err.contains("secret shape"),
         "lnd: wrong refusal for a comment token"
@@ -3944,11 +3948,16 @@ fn citations_resolve_only_against_the_trusted_inventory() {
         "fixtures",
         "lab/README.md",
     ] {
-        let e = source_exists(&inv, "version.examples.source", 3, bad).unwrap_err();
-        assert!(e.starts_with("version.examples.source (item 3)"), "{e}");
+        let Err(e) = source_exists(&inv, "version.examples.source", 3, bad) else {
+            panic!("version.examples.source (item 3): untrusted citation was accepted");
+        };
+        assert!(
+            e.starts_with("version.examples.source (item 3)"),
+            "wrong field or index for an untrusted citation"
+        );
         assert!(
             !e.to_lowercase().contains("qzxmark") && !e.contains("passwd"),
-            "{e}"
+            "version.examples.source (item 3): citation text leaked"
         );
     }
     // A symlink is not in the inventory, whatever it points at, and a folder that is a
@@ -4011,6 +4020,41 @@ const WORDS: [&str; 12] = [
     "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
     "abuse", "access", "accident",
 ];
+
+#[test]
+fn credential_line_splits_words_on_unicode_whitespace() {
+    for (i, (separator, expected)) in [
+        (r"\u00A0", true),
+        ("\u{00a0}", true),
+        ("\u{3000}", true),
+        ("\u{2028}", true),
+        ("\u{200b}", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let left = WORDS[..6].join(" ");
+        let right = WORDS[6..].join(" ");
+        let text = format!("note = \"{left}{separator}{right}\"\n");
+        assert!(
+            (catalog::raw_credential_line(&text) != 0) == expected,
+            "wrong seed guard result for case {i}"
+        );
+        if !expected {
+            // The runtime loader's split_whitespace also keeps U+200B inside the word.
+            assert_eq!(
+                format!("{left}{separator}{right}")
+                    .split_whitespace()
+                    .count(),
+                11
+            );
+            assert!(
+                catalog::scan_secret_shapes(&text).is_ok(),
+                "runtime scan refused case {i}"
+            );
+        }
+    }
+}
 
 /// One synthetic sample per credential rule, built from pieces: (rule, sample line).
 fn credential_samples() -> Vec<(&'static str, String)> {
@@ -4247,8 +4291,14 @@ fn urls_follow_one_https_grammar() {
             &format!("{feed}\nrelated_repos = ['{backslash}']"),
         ),
     );
-    assert!(e.contains("upstream.related_repos"), "{e}");
-    assert!(!e.contains("issues"), "{e}");
+    assert!(
+        e.contains("upstream.related_repos"),
+        "lnd: wrong refusal for upstream.related_repos"
+    );
+    assert!(
+        !e.contains("issues"),
+        "lnd: upstream.related_repos text leaked"
+    );
     let old_feeds =
         "feeds = [{ kind = \"atom\", url = \"https://security.lightning.engineering/feed.xml\" }]";
     let e = load_error(
@@ -4259,8 +4309,14 @@ fn urls_follow_one_https_grammar() {
             &format!("feeds = [{{ kind = \"markdown-repo\", url = '{backslash}' }}]"),
         ),
     );
-    assert!(e.contains("advisories.feeds.url"), "{e}");
-    assert!(!e.contains("issues"), "{e}");
+    assert!(
+        e.contains("advisories.feeds.url"),
+        "lnd: wrong refusal for advisories.feeds.url"
+    );
+    assert!(
+        !e.contains("issues"),
+        "lnd: advisories.feeds.url text leaked"
+    );
     for bad in [
         "//releases.atom",
         "/releases.atom;x",
@@ -4307,7 +4363,7 @@ fn urls_follow_one_https_grammar() {
         let e = load_error("lnd", &text);
         assert!(
             e.contains("repo URL must be https://host/owner/repo with forge-style names"),
-            "{bad}: {e}"
+            "lnd: wrong refusal for upstream.related_repos"
         );
     }
     // A website on a subdomain of a code host is not the repo.
@@ -4452,7 +4508,9 @@ fn errors_carry_only_slug_field_and_index() {
         ),
     ] {
         let pairs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
-        let e = catalog::load_all(&pairs).expect_err("catalog load accepted a marker");
+        let Err(e) = catalog::load_all(&pairs) else {
+            panic!("catalog load accepted a marker");
+        };
         for shown in [e.to_string(), format!("{e:?}")] {
             assert!(
                 !shown.to_lowercase().contains(marker),
@@ -4485,7 +4543,9 @@ fn judge_messages_never_print_reply_text() {
         raw: "qzxmark.1".into(),
         version: "x".into(),
     }];
-    let e = check_negative(&entries, &rec).unwrap_err();
+    let Err(e) = check_negative(&entries, &rec) else {
+        panic!("lnd: the judge accepted a cross-entry reply");
+    };
     assert!(
         e.contains("lnd") && e.contains("recording 0"),
         "lnd: refusal must name recording 0"
@@ -4723,6 +4783,57 @@ fn a_digits_only_reply_cannot_skip_the_permitted_majors() {
 }
 
 #[test]
+fn catalog_examples_use_the_final_version_pattern() {
+    let cln = text_of("core-lightning");
+    let shipped_regex = r"regex = '^v(?P<version>\d+\.\d+(?:\.\d+)?(?:rc\d+)?(?:-\d+-g[0-9a-f]{7,})?(?:-modded)?)$'";
+    let text = replaced(
+        &cln,
+        shipped_regex,
+        r"regex = '^v?(?P<version>26\.06\.9|7)$'",
+    );
+    let text = replaced(
+        &text,
+        "[advisories]",
+        concat!(
+            "[[version.examples]]\n",
+            "raw = \"7\"\n",
+            "version = \"7\"\n",
+            "source = \"fixtures/lab-recorded/manifest.toml\"\n\n",
+            "[advisories]"
+        ),
+    );
+    let Err(e) = catalog::load("core-lightning", &text) else {
+        panic!("core-lightning: version.examples[1] was accepted");
+    };
+    assert!(
+        e.to_string()
+            .starts_with("core-lightning: version.examples[1].raw: the regex does not read it"),
+        "core-lightning: version.examples[1] failed for the wrong reason"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_inventory_refuses_symlinks() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("catalog-inventory-{}", std::process::id()));
+    fs::create_dir(&dir).expect("could not create catalog test directory");
+    fs::copy(
+        root().join("catalog/core-lightning.toml"),
+        dir.join("core-lightning.toml"),
+    )
+    .expect("could not copy catalog test file");
+    std::os::unix::fs::symlink("core-lightning.toml", dir.join("linked.toml"))
+        .expect("could not create catalog test symlink");
+    let result = catalog_inventory(&dir);
+    fs::remove_dir_all(&dir).expect("could not clean up catalog test directory");
+    assert!(
+        matches!(result, Err(e) if e == "catalog/ holds something that is not a regular file"),
+        "catalog inventory did not refuse the symlink"
+    );
+}
+
+#[test]
 fn image_patterns_follow_the_runtime_grammar() {
     for images in [
         r#"images = ["docker.io/elementsproject//lightningd"]"#,
@@ -4791,6 +4902,8 @@ fn judge_parsers_never_print_their_input() {
         (concat!("parse::<", "Table>"), 0),
         (concat!("parse::<", "toml"), 0),
         (concat!("parse::<", "serde_json"), 0),
+        (concat!("expect_", "err("), 0),
+        (concat!("unwrap_", "err("), 0),
     ] {
         assert_eq!(source.matches(needle).count(), expected, "{needle}");
     }
@@ -4816,7 +4929,9 @@ fn a_malformed_toml_file_is_never_printed() {
         matches!(parse_table(&bad, "lnd"), Err(m) if m == "lnd: not valid TOML"),
         "wrong TOML refusal"
     );
-    let err = validate("lnd", &bad).expect_err("validate accepted malformed TOML");
+    let Err(err) = validate("lnd", &bad) else {
+        panic!("validate accepted malformed TOML");
+    };
     assert!(
         !err.contains("qzxmark") && !err.contains("unterminated"),
         "validate leaked TOML text"
@@ -4831,8 +4946,9 @@ fn a_malformed_toml_file_is_never_printed() {
         "wrong Judge B refusal"
     );
 
-    let err = lab_services_from("services:\n  a: [\n# qzxmark\n")
-        .expect_err("the lab judge accepted malformed YAML");
+    let Err(err) = lab_services_from("services:\n  a: [\n# qzxmark\n") else {
+        panic!("the lab judge accepted malformed YAML");
+    };
     assert!(!err.contains("qzxmark"), "the lab judge leaked YAML text");
 }
 
@@ -4886,7 +5002,9 @@ fn numeric_values_never_appear_in_errors() {
         "[version]\n",
         &format!("{}{}[version]\n", port("a"), port("b")),
     );
-    let e = catalog::load("strfry", &twice).expect_err("strfry: duplicate port was accepted");
+    let Err(e) = catalog::load("strfry", &twice) else {
+        panic!("strfry: duplicate port was accepted");
+    };
     for s in shown(&e) {
         assert!(!s.contains(marker), "strfry: a duplicate port leaked");
     }
@@ -4898,8 +5016,9 @@ fn numeric_values_never_appear_in_errors() {
     let nut = text_of("nutshell");
     let a = replaced(&fry, "[version]\n", &format!("{}[version]\n", port("a")));
     let b = replaced(&nut, "[version]\n", &format!("{}[version]\n", port("b")));
-    let e = catalog::load_all(&[("strfry", &a), ("nutshell", &b)])
-        .expect_err("shared port was accepted");
+    let Err(e) = catalog::load_all(&[("strfry", &a), ("nutshell", &b)]) else {
+        panic!("shared port was accepted");
+    };
     for s in shown(&e) {
         assert!(!s.contains(marker), "a shared port leaked");
     }
@@ -4917,7 +5036,9 @@ fn numeric_values_never_appear_in_errors() {
         "regex = '^(?P<version>(?:45678)\\.\\d+\\.\\d+)$'",
     );
     let t = replaced(&t, ex, "raw = \"45678.5.1\"\nversion = \"45678.5.1\"");
-    let e = catalog::load("tapd", &t).expect_err("tapd: unpinned major was accepted");
+    let Err(e) = catalog::load("tapd", &t) else {
+        panic!("tapd: unpinned major was accepted");
+    };
     for s in shown(&e) {
         assert!(!s.contains(marker), "tapd: a major leaked");
     }
@@ -4947,7 +5068,9 @@ fn the_lab_judge_uses_the_production_image_matcher() {
     let mut deeper = lab.clone();
     let at = deeper.iter().position(|(_, id, _)| id == "lnd").unwrap();
     deeper[at].2 = "docker.io/lightninglabs/lnd-test/other".into();
-    let e = check_lab(&good, &deeper).unwrap_err();
+    let Err(e) = check_lab(&good, &deeper) else {
+        panic!("lnd: the judge accepted a deeper image path");
+    };
     assert!(
         e.contains("matches none of recognize.images"),
         "lnd: wrong refusal for a deeper image path"

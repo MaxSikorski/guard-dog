@@ -532,17 +532,21 @@ impl Pattern {
         let Some(caps) = self.re.captures(text) else {
             return ReplyMatch::NoMatch;
         };
-        match caps.name("version").map(|m| m.as_str()) {
+        let version = caps.name("version").map(|m| m.as_str());
+        if let Some(set) = &self.majors
+            && !text.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            let bare = text.trim_ascii();
+            if version != Some(bare) || !numeric_major(bare).is_some_and(|m| set.contains(&m)) {
+                return ReplyMatch::Unreadable(Unreadable::NotAVersion);
+            }
+        }
+        match version {
             Some(v) if is_version_token(v) => {
-                // A bare reply is decided from the whole reply; its capture must be the whole reply and its major must be permitted.
-                let Some(set) = &self.majors else {
-                    return ReplyMatch::Read(v);
-                };
-                if let Some(m) = numeric_major(text) {
-                    if v != text || !set.contains(&m) {
-                        return ReplyMatch::Unreadable(Unreadable::NotAVersion);
-                    }
-                } else if !set.is_empty() && numeric_major(v).is_some_and(|m| !set.contains(&m)) {
+                if let Some(set) = &self.majors
+                    && !set.is_empty()
+                    && numeric_major(v).is_some_and(|m| !set.contains(&m))
+                {
                     return ReplyMatch::Unreadable(Unreadable::NotAVersion);
                 }
                 ReplyMatch::Read(v)
@@ -3149,35 +3153,14 @@ fn parse_version(
                 );
             }
         }
-        let reply = Untrusted::new(raw.to_string());
-        // The reply text is never quoted: only where it is and what came out.
-        match pattern.version(&reply) {
-            ReplyMatch::Read(got) if got == want => {}
-            ReplyMatch::Read(_) => {
-                return Err(format!(
-                    "version.examples[{}].raw: the regex reads a different version than version.examples[{}].version",
-                    examples.len(),
-                    examples.len()
-                ));
-            }
-            other => {
-                return Err(format!(
-                    "version.examples[{}].raw: the regex does not read it ({})",
-                    examples.len(),
-                    match other {
-                        ReplyMatch::Unreadable(_) =>
-                            "unreadable: too long, non-ASCII or a bad token",
-                        _ => "no match",
-                    }
-                ));
-            }
-        }
-        examples.push(Example {
-            raw: reply,
+        let example = Example {
+            raw: Untrusted::new(raw.to_string()),
             version: want.to_string(),
             source: src.to_string(),
             advisory,
-        });
+        };
+        check_version_example(&pattern, &example, examples.len())?;
+        examples.push(example);
     }
 
     // No version regex reads plain versions (`1.2`, `28.1.0`, `2026.1.0.3`) of more
@@ -3234,6 +3217,9 @@ fn parse_version(
             "`{id}` is in PLAIN_VERSION_OK but its regex no longer reads many majors: remove it"
         ));
     }
+    for (i, example) in examples.iter().enumerate() {
+        check_version_example(&pattern, example, i)?;
+    }
     // With no recorded reply there is nothing to recognise the product by: no image,
     // probe or port yet. They arrive when a recorded example replaces the advisory one.
     if advisory_only && (!rec.images.is_empty() || !rec.probes.is_empty() || !rec.ports.is_empty())
@@ -3254,6 +3240,23 @@ fn parse_version(
         examples,
         pattern,
     })
+}
+
+fn check_version_example(pattern: &Pattern, example: &Example, i: usize) -> R<()> {
+    // Use the same reply matcher as Identified::read_version, without quoting the reply.
+    match pattern.version(&example.raw) {
+        ReplyMatch::Read(got) if got == example.version => Ok(()),
+        ReplyMatch::Read(_) => Err(format!(
+            "version.examples[{i}].raw: the regex reads a different version than version.examples[{i}].version"
+        )),
+        other => Err(format!(
+            "version.examples[{i}].raw: the regex does not read it ({})",
+            match other {
+                ReplyMatch::Unreadable(_) => "unreadable: too long, non-ASCII or a bad token",
+                _ => "no match",
+            }
+        )),
+    }
 }
 
 fn parse_advisories(id: &str, t: &Table, up: &Upstream) -> R<Advisories> {
@@ -3608,6 +3611,29 @@ mod tests {
         for token in ["", "7.", ".7", "v7", "7a"] {
             assert_eq!(numeric_major(token), None, "{token}");
         }
+    }
+
+    #[test]
+    fn replies_without_ascii_letters_are_held_to_the_permitted_majors() {
+        let mut p = Pattern::new_version(r"^v?(?P<version>26\.06\.9|7)\s*$").unwrap();
+        p.majors = Some(BTreeSet::new());
+        for (i, text) in ["7\n", "26.06.9 "].into_iter().enumerate() {
+            assert!(
+                p.version(&reply(text)) == ReplyMatch::Unreadable(Unreadable::NotAVersion),
+                "bare reply case {i} was read"
+            );
+        }
+        assert!(
+            p.version(&reply("v7")) == ReplyMatch::Read("7"),
+            "prefixed reply was refused"
+        );
+
+        let mut punctuated = Pattern::new_version(r"^(?P<version>7\.0-1)$").unwrap();
+        punctuated.majors = Some(BTreeSet::new());
+        assert!(
+            punctuated.version(&reply("7.0-1")) == ReplyMatch::Unreadable(Unreadable::NotAVersion),
+            "bare reply with punctuation was read"
+        );
     }
 
     #[test]
