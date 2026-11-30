@@ -81,7 +81,7 @@ todo = [
   "version.tls.server_name: LND's own certificate always lists localhost; the lab adds `lnd` with --tlsextradomain=lnd, and other platforms may add other names",
   "licence: the lab comment says (MIT); confirm against the upstream LICENSE file",
   "upstream.security_policy: not found in the repo records",
-  "ports: 9735 and 10009 are as set in lab/compose.yml; confirm they are upstream defaults; REST (8080) is not enabled in the lab (--norest) and is left out until a source is checked",
+  "ports: 9735 and 10009 are as set in lab/compose.yml; confirm they are upstream defaults; REST on 8080 is enabled in the lab (--restlisten in lab/compose.yml) and the two LND recordings come from it; whether 8080 is the upstream default stays unverified and it is left out of recognize.ports until a source is checked",
   "units: RaspiBlitz and myNode systemd unit names",
   "signing.min_signatures: the latest release had 5 signer files; the rule is not confirmed",
   "signing.keys: fingerprints of the 11 keys in scripts/keys",

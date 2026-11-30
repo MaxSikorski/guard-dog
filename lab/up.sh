@@ -227,16 +227,38 @@ sent() {
   esac
 }
 probe() { dc run --rm -T probe --silent --show-error --max-time 10 --write-out '\n%{http_code}\n%header{www-authenticate}END' "$@"; }
+# `call` speaks a reviewed argument grammar and nothing else (catalog.rs enforces the same
+# grammar on this file's text): -H 'Content-Type: application/json', -H 'Accept: <token>',
+# -H @-, --data <body>, --insecure, --pinnedpubkey <sha256//...>, and exactly one URL. Any
+# other argument fails the run. The method is POST if --data is present, else GET; a body
+# of exactly the JSON-RPC shape below makes it an RPC call named by the body's method.
 call() {
-  local out rest re='^[0-9]{3}$' a url="" accept=- method=GET rpc="" rpcre='"method":"([a-z]+)"'
+  local out rest re='^[0-9]{3}$' a want="" url="" accept=- method=GET body="" rpc=""
+  local n_data=0 n_accept=0
+  local rpcre='^\{"jsonrpc":"1\.0","id":"gd","method":"([a-z]+)","params":\[\]\}$'
+  local acre='^Accept: ([A-Za-z0-9.+/-]+)$' bad="a call has an argument outside the reviewed set"
   for a in "$@"; do
-    case $a in
-      *://*) url=$a ;; # sent checks it is http(s) with a port
-      Accept:\ *) accept=${a#Accept: } ;;
-      --data) method=POST ;;
+    case $want in
+      H)
+        if [ "$a" = 'Content-Type: application/json' ] || [ "$a" = '@-' ]; then :
+        elif [[ $a =~ $acre ]] && [ "$n_accept" = 0 ]; then accept=${BASH_REMATCH[1]} n_accept=1
+        else fail "$bad"; fi
+        want="" ;;
+      data) body=$a method=POST want="" ;;
+      pin) [[ $a == sha256//* ]] || fail "$bad"; want="" ;;
+      *)
+        case $a in
+          -H) want=H ;;
+          --data) [ "$n_data" = 0 ] || fail "$bad"; n_data=1 want=data ;;
+          --insecure) ;;
+          --pinnedpubkey) want=pin ;;
+          http://* | https://*) [ -z "$url" ] || fail "$bad"; url=$a ;;
+          *) fail "$bad" ;;
+        esac ;;
     esac
-    if [[ $a =~ $rpcre ]]; then rpc=${BASH_REMATCH[1]}; fi
   done
+  { [ -z "$want" ] && [ -n "$url" ]; } || fail "$bad"
+  if [[ $body =~ $rpcre ]]; then rpc=${BASH_REMATCH[1]}; fi
   if [ -n "$rpc" ]; then sent rpc "$rpc" "$url" "$accept"; else sent http "$method" "$url" "$accept"; fi
   out="$(probe "$@")" || fail "a request from the probe to the lab failed"
   HTTP_AUTH="${out##*$'\n'}"
@@ -262,7 +284,8 @@ fetch_cert() {
   printf '%s\n' "$pem" > "$3"
   chmod 600 "$3"
 }
-# record <service> <call> <body>: keep a raw reply in lab/.data/replies/<service>/<call>.json.
+# record <service> <call>: keep the raw reply of the call just made (HTTP_BODY) in
+# lab/.data/replies/<service>/<call>.json, with that call's request line.
 # Nothing is stripped: a reply holding a credential or a canary fails the run instead.
 REPLIES="$DATA/replies"
 # Every form of a credential a reply must not hold: the passwords, the mint key,
@@ -272,7 +295,7 @@ MAC_B64URL="$(printf '%s' "$MAC_B64" | tr '+/' '-_' | tr -d '=')"
 REPLY_SECRETS=("$RPC_PASSWORD" "$WATCH_PASSWORD" "$MINT_KEY" "$MAC_HEX" "$MAC_B64" "$MAC_B64URL" "$RUNE" "${RPCAUTH_LINE#*:}" "${WATCH_RPCAUTH_LINE#*:}")
 for each in "${REPLY_SECRETS[@]}"; do [ -n "$each" ] || fail "an empty credential in the reply check"; done
 record() {
-  local svc=$1 name=$2 body=$3 secret
+  local svc=$1 name=$2 body=$HTTP_BODY secret
   [[ $svc =~ ^[a-z]+$ ]] && [[ $name =~ ^[a-z0-9-]+$ ]] || fail "unexpected reply name"
   for secret in "${REPLY_SECRETS[@]}"; do
     [[ $body != *"$secret"* ]] || fail "the $svc $name reply holds a credential: not recording it"
@@ -297,9 +320,9 @@ btc_rpc() {
   printf '%s' "$HTTP_BODY" | jq -e '.error == null and .result != null' >/dev/null || fail "bitcoind $1 over HTTP returned an error"
 }
 btc_rpc getnetworkinfo
-record bitcoind getnetworkinfo "$HTTP_BODY"
+record bitcoind getnetworkinfo
 btc_rpc getblockchaininfo
-record bitcoind getblockchaininfo "$HTTP_BODY"
+record bitcoind getblockchaininfo
 
 # The two REST certificates (certificates only), and the pins taken from them.
 fetch_cert lnd /data/tls.cert "$DATA/creds/lnd-tls.cert"
@@ -320,7 +343,7 @@ wrong_pin clnrest --insecure --pinnedpubkey "$LND_PIN" https://cln:3010/v1/getin
 call --insecure --pinnedpubkey "$LND_PIN" https://lnd:8080/v1/state </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "LND's REST /v1/state answered HTTP $HTTP_STATUS, not 200"
 printf '%s' "$HTTP_BODY" | jq -e '.state | type == "string"' >/dev/null || fail "LND's /v1/state reply has no state"
-record lnd state "$HTTP_BODY"
+record lnd state
 # LND, info:read macaroon: the versioner reads, the balance is refused.
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/version < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 [ "$HTTP_STATUS" = 200 ] || fail "the info:read macaroon could not read LND's versioner over REST (HTTP $HTTP_STATUS)"
@@ -328,7 +351,7 @@ LND_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "LND's REST
 LND_REST_VER="$(plain "$LND_REST_RAW")"
 LND_WANT="$(label lnd expected-version)" || fail "could not read LND's expected version"
 [ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner does not report the pinned image's version"
-record lnd versioner-version "$HTTP_BODY"
+record lnd versioner-version
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v1/balance/blockchain < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 case $HTTP_STATUS in 403 | 500) ;; *) fail "the info:read macaroon was not refused the blockchain balance over REST (HTTP $HTTP_STATUS)" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'permission denied' || fail "LND refused the blockchain balance, but not with a permission error"
@@ -341,7 +364,7 @@ CLN_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "clnrest ge
 CLN_REST_VER="$(plain "$CLN_REST_RAW")"
 CLN_WANT="$(label cln expected-version)" || fail "could not read Core Lightning's expected version"
 [ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest does not report the pinned image's version"
-record cln getinfo "$HTTP_BODY"
+record cln getinfo
 call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/listfunds < <(printf 'Rune: %s\n' "$RUNE")
 case $HTTP_STATUS in 2*) fail "the getinfo rune was allowed clnrest listfunds" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'not permitted' || fail "clnrest refused listfunds, but with an unexpected error"
@@ -349,16 +372,17 @@ CLN_REFUSED_STATUS=$HTTP_STATUS
 # Nutshell and strfry, no credential.
 call http://nutshell:3338/v1/info </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "Nutshell's /v1/info answered HTTP $HTTP_STATUS, not 200"
-record nutshell info "$HTTP_BODY"
+record nutshell info
 call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "strfry's NIP-11 answered HTTP $HTTP_STATUS, not 200"
-record strfry nip11 "$HTTP_BODY"
+record strfry nip11
 step "identification: bitcoind 401 without a login; LND and clnrest answer under a pinned certificate; REST logins read the version and are refused wider calls (LND HTTP $LND_REFUSED_STATUS, clnrest HTTP $CLN_REFUSED_STATUS); 7 replies recorded"
 
 # 9. Versions, read from the services themselves, must match the pinned images' labels.
 # Versions are written as upstream names them: no leading "v", and Bitcoin Core's
 # "32.1.0" is its release "32.1".
 BTC_CHAIN="$(plain "$(bcli getblockchaininfo | jq -er .chain)")"
+[ "$BTC_CHAIN" = regtest ] || fail "bitcoind does not report the regtest chain"
 BTC_RAW="$(plain "$(bcli getnetworkinfo | jq -er .subversion)")"
 BTC_VER="$(printf '%s' "$BTC_RAW" | sed -E 's#^/Satoshi:([0-9]+[.][0-9]+)[.]0/$#\1#; s#^/Satoshi:([0-9]+[.][0-9]+[.][0-9]+)/$#\1#')"
 LND_RAW="$(plain "$(lncli version | jq -er .lnd.version)")"
@@ -463,7 +487,7 @@ entry() { # compose-service reported-text how-it-was-read version
   printf '# Written by lab/up.sh. Every version was read from the running service itself,\n'
   printf '# never from an image tag.\n'
   printf 'format = 1\nplatform = "docker"\nsource = "lab"\nrecorder = "lab/up.sh format 1"\n'
-  printf 'chain = "%s"\n' "$BTC_CHAIN"
+  printf 'chain = "regtest"\n'
   printf 'arch = "%s"\nblock_storage = "%s"\nexposure = "%s"\n' "$LAB_ARCH" "$LAB_STORAGE" "$LAB_EXPOSURE"
   printf 'description = "Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint."\n'
   entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER"
@@ -475,10 +499,13 @@ entry() { # compose-service reported-text how-it-was-read version
 chmod 644 "$DATA/manifest.toml"
 
 # 11. Health summary. Never prints a credential. Messages that go to the terminal
-# name a service and the failed check in fixed text; the only service-read values
-# printed are the versions below, which step 9 proved equal to the pinned images' labels.
+# name a service and the failed check in fixed text. A value read from a service reaches
+# the terminal or the manifest only after it is proven equal to a trusted literal (the
+# five versions, equal to the pinned images' labels in step 9; the chain, equal to
+# "regtest") or matched against a strict shape (the block height below).
 ELAPSED=$(( $(date +%s) - T0 ))
 HEIGHT="$(bcli getblockcount)"
+[[ $HEIGHT =~ ^[0-9]{1,9}$ ]] || fail "bitcoind gave an unexpected block height"
 echo
 echo "gd-lab is up (regtest), cold start to funded channel in ${ELAPSED}s"
 printf '  %-9s %-20s %s\n' service version status

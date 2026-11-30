@@ -455,7 +455,7 @@ const EQUIVALENT_REQUESTS: [Equivalent; 3] = [
     Equivalent {
         catalog: ("grpc", Some(10009), "lnrpc.State/GetState"),
         recorded: ("http", Some(8080), None, "GET /v1/state"),
-        reason: "LND's REST proxy (grpc-gateway) maps State.GetState to GET /v1/state and returns the same `state` field",
+        reason: "LND's REST proxy (grpc-gateway) maps State.GetState to GET /v1/state and returns the same `state` field (gRPC sends `state` as an enum number, REST as protojson enum names: K1 must render the names before matching, because the probe's `match` expects them)",
         doc: "lightningnetwork/lnd lnrpc/stateservice.yaml (https://lightning.engineering/api-docs/api/lnd/state/get-state/)",
     },
     Equivalent {
@@ -510,6 +510,11 @@ fn request_matches_with(
     direct
 }
 
+/// Direct equality compares EVERY field of the recording, whatever the form: an HTTP
+/// call its method, path, `accept` and port; RPC and gRPC their method and port; a
+/// command every argument; an image label its full key. A field the entry's form does
+/// not have (`accept` for RPC, gRPC, CLI and image labels; the port for CLI and image
+/// labels) must be absent from the recording.
 fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), String> {
     let fail = |at: &str| {
         Err(format!(
@@ -517,6 +522,8 @@ fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), Stri
             entry.slug, entry.n
         ))
     };
+    // Whether the form takes a port; the port is compared at the end only for those.
+    let mut has_port = true;
     match &entry.ask {
         None => return fail(&entry.path),
         Some(Ask::ImageLabel(key)) => {
@@ -553,18 +560,29 @@ fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), Stri
                     if words.len() != argv.len() || words.iter().zip(argv).any(|(w, a)| w != a) {
                         return fail(&format!("{}.argv", entry.path));
                     }
+                    if recorded.accept.is_some() {
+                        return fail(&format!("{}.accept", entry.path));
+                    }
+                    has_port = false;
                 }
                 CallKind::Rpc { method } | CallKind::Grpc { method } => {
                     if *method != recorded.descriptor {
                         return fail(&format!("{}.method", entry.path));
+                    }
+                    if recorded.accept.is_some() {
+                        return fail(&format!("{}.accept", entry.path));
                     }
                 }
                 _ => return fail(&entry.path),
             }
         }
     }
-    let port_ok = entry.port == recorded.port
-        || (entry.port.is_none() && recorded.port.is_some_and(|p| entry.ports.contains(&p)));
+    let port_ok = if has_port {
+        entry.port == recorded.port
+            || (entry.port.is_none() && recorded.port.is_some_and(|p| entry.ports.contains(&p)))
+    } else {
+        entry.port.is_none() && recorded.port.is_none()
+    };
     if port_ok {
         Ok(())
     } else {
@@ -942,10 +960,14 @@ fn loaded_entry(id: &str, entry: &Table) -> Result<Entry, String> {
     catalog::load(id, &text).map_err(|_| format!("{id}: the entry does not load"))
 }
 
-/// A whole decimal port: ASCII digits only, 1 to 65535 (never a prefix, never a number
-/// embedded in other text).
+/// A whole decimal port: ASCII digits only, no leading `0`, 1 to 65535 (never a prefix,
+/// never a number embedded in other text).
 fn whole_port(text: &str) -> Option<u64> {
-    if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.is_empty()
+        || text.len() > 5
+        || text.starts_with('0')
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     text.parse::<u64>().ok().filter(|p| (1..=65535).contains(p))
@@ -968,22 +990,12 @@ fn yaml_words(y: &Yaml) -> Vec<String> {
     }
 }
 
-/// Every scalar string anywhere under a YAML value.
-fn yaml_strings(y: &Yaml, out: &mut Vec<String>) {
-    match y {
-        Yaml::Array(a) => a.iter().for_each(|x| yaml_strings(x, out)),
-        Yaml::Hash(h) => h.iter().for_each(|(k, v)| {
-            yaml_strings(k, out);
-            yaml_strings(v, out);
-        }),
-        other => out.extend(yaml_text(other)),
-    }
-}
-
 /// The ports a service's own definition names in port-bearing places, and only there:
-/// compose `ports:` and `expose:` items; the command flags in `PORT_FLAGS`; environment
-/// keys ending in `_PORT`; healthcheck URLs `http://127.0.0.1:<port>/...`. A port is a
-/// whole decimal number; for a `host:port` value it is the digits after the last `:`.
+/// compose `ports:` short syntax (`[host-ip:][host-port:]container-port[/proto]`, an IPv6
+/// host in brackets; only the container port counts) and `expose:` items; the command
+/// flags in `PORT_FLAGS`; environment keys ending in `_PORT`; healthcheck URLs
+/// `http://127.0.0.1:<port>/...`. A port is a whole decimal number with no leading `0`;
+/// for a `host:port` flag value it is the digits after the last `:`.
 const PORT_FLAGS: [&str; 8] = [
     "--listen=",
     "--rpclisten=",
@@ -995,15 +1007,68 @@ const PORT_FLAGS: [&str; 8] = [
     "-rpcbind=",
 ];
 
+/// The flags that name ANOTHER service's `<service>:<port>`; the only cross-service
+/// evidence. Every flag the shipped compose uses for it is here.
+const CROSS_SERVICE_FLAGS: [&str; 1] = ["--bitcoind.rpchost="];
+
+/// The container port of one compose `ports:` short-syntax item, or `None` when the item
+/// is not in that grammar (then it is no evidence).
+fn container_port_of(item: &str) -> Option<u64> {
+    let (addr, proto) = match item.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (item, None),
+    };
+    if proto.is_some_and(|p| !matches!(p, "tcp" | "udp" | "sctp")) {
+        return None;
+    }
+    // An IPv6 host is in brackets; everything after its `]:` is `[host-port:]container-port`.
+    let ports_part = if let Some(rest) = addr.strip_prefix('[') {
+        let (ip, tail) = rest.split_once("]:")?;
+        if ip.is_empty() || !ip.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return None;
+        }
+        tail.to_string()
+    } else {
+        addr.to_string()
+    };
+    let parts: Vec<&str> = ports_part.split(':').collect();
+    let bracketed = addr.starts_with('[');
+    match parts.as_slice() {
+        [container] => whole_port(container),
+        [host, container] => {
+            // host-port:container-port, or (unbracketed) host-ip:container-port.
+            let host_ok = whole_port(host).is_some()
+                || (!bracketed
+                    && !host.is_empty()
+                    && host.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+            if host_ok { whole_port(container) } else { None }
+        }
+        [ip, host, container] if !bracketed => {
+            let ip_ok = !ip.is_empty() && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            let host_ok = host.is_empty() || whole_port(host).is_some();
+            if ip_ok && host_ok {
+                whole_port(container)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn own_ports(svc: &Yaml) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     let after_last_colon = |v: &str| whole_port(v.rsplit(':').next().unwrap_or(""));
-    for key in ["ports", "expose"] {
-        for item in yaml_words(&svc[key]) {
-            // `8080`, `8080:80`, `127.0.0.1:8080:80/tcp`: every colon-separated part that
-            // is a whole number (the host part of an address is not one).
-            let item = item.split('/').next().unwrap_or("").to_string();
-            out.extend(item.split(':').filter_map(whole_port));
+    for item in yaml_words(&svc["ports"]) {
+        out.extend(container_port_of(&item));
+    }
+    for item in yaml_words(&svc["expose"]) {
+        let (port, proto) = match item.split_once('/') {
+            Some((a, p)) => (a.to_string(), Some(p.to_string())),
+            None => (item.clone(), None),
+        };
+        if proto.is_none_or(|p| matches!(p.as_str(), "tcp" | "udp" | "sctp")) {
+            out.extend(whole_port(&port));
         }
     }
     for word in yaml_words(&svc["command"]) {
@@ -1043,10 +1108,28 @@ fn own_ports(svc: &Yaml) -> BTreeSet<u64> {
     out
 }
 
+/// The ports another service's `command` names for `svc`: only the value of a flag in
+/// `CROSS_SERVICE_FLAGS`, exactly `<svc>:<port>`. Never an environment value, a label or
+/// any other scalar.
+fn cross_ports(other: &Yaml, svc: &str) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for word in yaml_words(&other["command"]) {
+        for flag in CROSS_SERVICE_FLAGS {
+            if let Some(port) = word
+                .strip_prefix(flag)
+                .and_then(|v| v.strip_prefix(svc))
+                .and_then(|v| v.strip_prefix(':'))
+            {
+                out.extend(whole_port(port));
+            }
+        }
+    }
+    out
+}
+
 /// A port whose source is the lab file must be named in a port-bearing place of that
-/// service's own definition (`own_ports`), or as a whole `<service>:<port>` value (the
-/// whole scalar, or the value of a `--flag=`, with nothing before the service name) in
-/// another lab service's.
+/// service's own definition (`own_ports`), or as the `<service>:<port>` value of a
+/// reviewed cross-service flag (`cross_ports`) in another lab service's command.
 fn check_lab_ports(
     entries: &BTreeMap<String, Table>,
     services: &BTreeMap<String, Yaml>,
@@ -1060,17 +1143,12 @@ fn check_lab_ports(
                 continue;
             }
             let port = u64::try_from(p["port"].as_integer().unwrap()).ok();
-            let cross =
-                Regex::new(&format!(r"^(?:[^=]*=)?{}:([0-9]+)$", regex::escape(svc))).unwrap();
             let found = services
                 .get(svc)
                 .is_some_and(|y| own_ports(y).iter().any(|own| Some(*own) == port))
-                || services.values().any(|y| {
-                    let mut all = Vec::new();
-                    yaml_strings(y, &mut all);
-                    all.iter()
-                        .any(|t| cross.captures(t).is_some_and(|c| whole_port(&c[1]) == port))
-                });
+                || services
+                    .values()
+                    .any(|y| cross_ports(y, svc).iter().any(|c| Some(*c) == port));
             if !found {
                 return Err(format!(
                     "{id}: a port the entry takes from {LAB_FILE} is not in it for `{svc}`"
@@ -4192,6 +4270,10 @@ fn errors_never_quote_untrusted_values() {
 /// the judge must call that instead.
 fn recorded_reply(file: &str, envelope: &str, field: &str) -> Option<Untrusted<String>> {
     let path = root().join("fixtures/lab-recorded/replies").join(file);
+    assert!(
+        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()),
+        "a recorded reply is not a regular file"
+    );
     let text = fs::read_to_string(path).expect("could not read a recorded reply");
     let mut v = parse_json(&text, "a recorded reply").unwrap_or_else(|why| panic!("{why}"));
     for part in format!("{envelope}{field}").split('.') {
@@ -6197,6 +6279,32 @@ fn request_matches_compares_every_field() {
             "version.call.argv",
             rec_req("cli", None, None, "lightning-cli"),
         ),
+        // Round 14 (Codex M2): a field the form does not have must be absent.
+        (
+            "bitcoin-core",
+            "version.call.accept",
+            rec_req("rpc", Some(18443), Some("text/html"), "getnetworkinfo"),
+        ),
+        (
+            "lnd",
+            "version.call.accept",
+            rec_req(
+                "grpc",
+                Some(10009),
+                Some("application/json"),
+                "verrpc.Versioner/GetVersion",
+            ),
+        ),
+        (
+            "core-lightning",
+            "version.call.accept",
+            rec_req("cli", None, Some("text/html"), "lightning-cli getinfo"),
+        ),
+        (
+            "core-lightning",
+            "version.endpoint_port",
+            rec_req("cli", Some(3010), None, "lightning-cli getinfo"),
+        ),
     ];
     for (slug, at, rec) in cases.drain(..) {
         let Err(e) = check(slug, &rec) else {
@@ -6480,6 +6588,101 @@ fn the_lab_port_judge_reads_only_port_fields() {
 }
 
 #[test]
+fn lab_ports_come_only_from_the_compose_grammar() {
+    // Round 14 (Codex M3, Opus LOW 3, NIT 1, NIT 2): a port is evidence only from a reviewed
+    // grammar. Only the container port of a `ports:` item counts; another service's port
+    // comes only from a reviewed flag, never an environment value; no leading zero.
+    let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
+    let ports_of = |item: &str| own_ports(&yaml(&format!("ports:\n  - \"{item}\"\n")));
+    let v6 = ports_of("[fd00:12::1]:18080:8080");
+    assert!(v6.contains(&8080) && !v6.contains(&12) && !v6.contains(&18080));
+    let mapped = ports_of("18444:18443");
+    assert!(mapped.contains(&18443) && !mapped.contains(&18444));
+    let with_ip = ports_of("127.0.0.1:18444:18443/tcp");
+    assert!(with_ip.contains(&18443) && !with_ip.contains(&18444));
+    assert!(ports_of("18443").contains(&18443));
+    // Not the grammar: no evidence at all.
+    for bad in [
+        "bitcoind:18443",
+        "18444:18443/ftp",
+        "1:2:3:4",
+        "[fd00::1]18443",
+        "a:b:18443",
+    ] {
+        assert!(
+            ports_of(bad).is_empty(),
+            "an item outside the grammar counted"
+        );
+    }
+    // A leading zero is not a port.
+    assert!(whole_port("018443").is_none() && whole_port("18443") == Some(18443));
+    assert!(ports_of("018443").is_empty());
+    // `expose:` items.
+    assert!(own_ports(&yaml("expose:\n  - 9735\n  - \"8080/tcp\"\n")).len() == 2);
+    // Cross-service evidence: a reviewed flag counts, an environment value does not.
+    let services: BTreeMap<String, Yaml> = BTreeMap::from([
+        (
+            "other".to_string(),
+            yaml(
+                "environment:\n  - NOTE=bitcoind:50\nlabels:\n  - org.x=bitcoind:51\ncommand:\n  - --bitcoind.rpchost=bitcoind:18443\n  - --note=bitcoind:52\n",
+            ),
+        ),
+        ("bitcoind".to_string(), yaml("command:\n  - -dbcache=50\n")),
+    ]);
+    let found = |port: i64| {
+        let mut only = BTreeMap::from([(
+            "bitcoin-core".to_string(),
+            entries().remove("bitcoin-core").unwrap(),
+        )]);
+        let list = only
+            .get_mut("bitcoin-core")
+            .unwrap()
+            .get_mut("recognize")
+            .unwrap()
+            .get_mut("ports")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        list.truncate(1);
+        list[0]
+            .as_table_mut()
+            .unwrap()
+            .insert("port".into(), Value::Integer(port));
+        check_lab_ports(&only, &services).is_ok()
+    };
+    assert!(found(18443), "the reviewed flag did not certify its port");
+    for port in [50, 51, 52] {
+        assert!(!found(port), "a non-flag value certified {port}");
+    }
+    // Every shipped lab-sourced port still passes.
+    check_lab_ports(&entries(), &lab_texts()).unwrap();
+}
+
+#[test]
+fn the_reply_inventory_refuses_symlinks() {
+    // Codex catalog r13 LOW: a symlinked reply file or service folder is refused.
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("gd-replies-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("svc")).unwrap();
+    fs::write(dir.join("svc/a.json"), "{}").unwrap();
+    assert!(reply_files_in(&dir).unwrap() == vec!["svc/a.json".to_string()]);
+    symlink(dir.join("svc/a.json"), dir.join("svc/b.json")).unwrap();
+    assert!(
+        reply_files_in(&dir).is_err(),
+        "a symlinked reply file passed"
+    );
+    fs::remove_file(dir.join("svc/b.json")).unwrap();
+    symlink(dir.join("svc"), dir.join("other")).unwrap();
+    assert!(
+        reply_files_in(&dir).is_err(),
+        "a symlinked service folder passed"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(reply_files_in(&root().join("fixtures/lab-recorded/replies")).is_ok());
+}
+
+#[test]
 fn recorded_reply_has_one_caller() {
     // Codex catalog r12 M3: every read of a recorded reply passes `recorded_reply_for`, which
     // compares the request first. The needle is built in two pieces so this test's own text
@@ -6554,52 +6757,165 @@ fn a_probe_read_through_the_helper_is_refused_for_an_unrecorded_path() {
 }
 
 // The lines `lab/up.sh` writes as `# request`, read from its text: for every `record <svc>
-// <name>` the request of the nearest preceding top-level `call` (or `btc_rpc <method>`).
-fn up_sh_requests(up: &str) -> Result<Vec<String>, String> {
-    let url = Regex::new(r"https?://[a-z]+:([0-9]{1,5})(/[A-Za-z0-9/._-]*)").unwrap();
-    let accept = Regex::new(r"-H 'Accept: ([^']+)'").unwrap();
-    let rpc_body = Regex::new(r#""method":"([a-z]+)""#).unwrap();
-    let derive = |line: &str, n: usize, rpc: Option<&str>| -> Result<String, String> {
-        let c = url
-            .captures(line)
-            .ok_or(format!("up.sh line {n}: a call with no URL"))?;
-        let accept = accept
-            .captures(line)
-            .map_or("-", |a| a.get(1).unwrap().as_str());
-        if let Some(m) = rpc {
-            return Ok(format!("rpc {} {accept} {m}", &c[1]));
+// <name>` the request of the nearest preceding `call` (or `btc_rpc <method>`). Only the
+// reviewed grammar of `call` is read; anything else is a failure, by line number only.
+
+/// The words of a `call` line up to its first redirect: single- and double-quoted
+/// words are kept with their quotes off. A line with an unbalanced quote is refused.
+fn shell_words(line: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
         }
-        if let Some(m) = rpc_body.captures(line) {
-            return Ok(format!("rpc {} {accept} {}", &c[1], &m[1]));
+        match chars.peek() {
+            None | Some('<') | Some('>') => return Some(out),
+            _ => {}
         }
-        let method = if line.contains("--data") {
-            "POST"
-        } else {
-            "GET"
-        };
-        Ok(format!("http {} {accept} {method} {}", &c[1], &c[2]))
+        let mut word = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == '<' || c == '>' {
+                break;
+            }
+            chars.next();
+            match c {
+                '\'' => loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        x => word.push(x),
+                    }
+                },
+                '"' => loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        x => word.push(x),
+                    }
+                },
+                x => word.push(x),
+            }
+        }
+        out.push(word);
+    }
+}
+
+/// The request line of one `call`, from its arguments, by the grammar `call` enforces:
+/// `-H 'Content-Type: application/json'`, `-H 'Accept: <token>'`, `-H @-`, `--data <body>`,
+/// `--insecure`, `--pinnedpubkey <pin>` and exactly one URL. `rpc_method` is the caller's
+/// method for the `btc_rpc` wrapper, whose body must hold `$1` in the method slot.
+fn call_request(line: &str, n: usize, rpc_method: Option<&str>) -> Result<String, String> {
+    let bad = |why: &str| format!("up.sh line {n}: {why}");
+    let words = shell_words(line).ok_or(bad("a call line with an unbalanced quote"))?;
+    let url_re = Regex::new(r"^https?://[a-z]+:([0-9]{1,5})(/[A-Za-z0-9/._-]*)$").unwrap();
+    let accept_re = Regex::new(r"^Accept: ([A-Za-z0-9.+/-]+)$").unwrap();
+    let rpc_re =
+        Regex::new(r#"^\{"jsonrpc":"1\.0","id":"gd","method":"([a-z]+)","params":\[\]\}$"#)
+            .unwrap();
+    let (mut url, mut accept, mut body) = (None, None, None);
+    let mut it = words.iter().skip(1); // the word `call`
+    while let Some(w) = it.next() {
+        match w.as_str() {
+            "-H" => match it.next().map(String::as_str) {
+                Some("Content-Type: application/json" | "@-") => {}
+                Some(h) if accept_re.is_match(h) && accept.is_none() => {
+                    accept = Some(accept_re.captures(h).unwrap()[1].to_string());
+                }
+                _ => return Err(bad("a call header outside the reviewed set")),
+            },
+            "--data" if body.is_none() => {
+                body = Some(it.next().ok_or(bad("--data with no body"))?.clone());
+            }
+            "--insecure" => {}
+            "--pinnedpubkey" => match it.next().map(String::as_str) {
+                Some("$LND_PIN" | "$CLN_PIN") => {}
+                _ => return Err(bad("a pin outside the reviewed set")),
+            },
+            u if url.is_none() && url_re.is_match(u) => url = Some(u.to_string()),
+            _ => return Err(bad("a call argument outside the reviewed set")),
+        }
+    }
+    let url = url.ok_or(bad("a call with no URL"))?;
+    let c = url_re.captures(&url).unwrap();
+    let accept = accept.unwrap_or("-".into());
+    let body = match (body, rpc_method) {
+        (Some(b), Some(m)) => {
+            // The wrapper's body must put `$1` in the method slot, and nowhere else.
+            let want = r#"{"jsonrpc":"1.0","id":"gd","method":"$1","params":[]}"#;
+            if b != want || !Regex::new("^[a-z]+$").unwrap().is_match(m) {
+                return Err(bad("the btc_rpc body does not put $1 in the method slot"));
+            }
+            Some(b.replace("$1", m))
+        }
+        (b, _) => b,
     };
-    // The one call inside `btc_rpc`: its URL, with the method the caller gives.
-    let wrapper = up
-        .lines()
-        .skip_while(|l| !l.starts_with("btc_rpc() {"))
-        .nth(1)
+    if let Some(b) = &body
+        && let Some(m) = rpc_re.captures(b)
+    {
+        return Ok(format!("rpc {} {accept} {}", &c[1], &m[1]));
+    }
+    if rpc_method.is_some() {
+        return Err(bad("the btc_rpc call is not a JSON-RPC call"));
+    }
+    let method = if body.is_some() { "POST" } else { "GET" };
+    Ok(format!("http {} {accept} {method} {}", &c[1], &c[2]))
+}
+
+fn up_sh_requests(up: &str) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = up.lines().collect();
+    // The wrapper: `btc_rpc() {` at column 0 up to the `}` at column 0.
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with("btc_rpc() {"))
         .ok_or("up.sh has no btc_rpc wrapper".to_string())?;
+    let end = lines[start..]
+        .iter()
+        .position(|l| *l == "}")
+        .map(|e| start + e)
+        .ok_or("the btc_rpc wrapper is not closed".to_string())?;
+    let wrapper_calls: Vec<usize> = (start + 1..end)
+        .filter(|&i| lines[i].trim_start().starts_with("call "))
+        .collect();
+    if wrapper_calls.len() != 1 || !lines[wrapper_calls[0]].starts_with("  call ") {
+        return Err("the btc_rpc wrapper must hold exactly one call".into());
+    }
+    let wrapper = wrapper_calls[0];
+    let at_command =
+        Regex::new(r"(?:[;&|({]|\bthen|\bdo|\belse)\s*(?:call|record|btc_rpc)\s").unwrap();
     let mut last: Option<String> = None;
     let mut out: Vec<String> = Vec::new();
-    for (i, line) in up.lines().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         let n = i + 1;
+        let t = line.trim_start();
+        if t.starts_with('#') || (start < i && i < end && i != wrapper) {
+            continue;
+        }
+        if i == wrapper {
+            continue; // read through `btc_rpc <method>` below
+        }
         if line.starts_with("call ") {
-            last = Some(derive(line, n, None)?);
+            last = Some(call_request(line, n, None)?);
         } else if let Some(m) = line.strip_prefix("btc_rpc ") {
-            last = Some(derive(wrapper, n, Some(m.trim()))?);
+            last = Some(call_request(lines[wrapper], wrapper + 1, Some(m.trim()))?);
         } else if let Some(rest) = line.strip_prefix("record ") {
-            let mut w = rest.split(' ');
-            let (svc, name) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+            let w: Vec<&str> = rest.split(' ').collect();
+            if w.len() != 2 {
+                return Err(format!(
+                    "up.sh line {n}: a record takes a service and a name only"
+                ));
+            }
             let req = last.take().ok_or(format!(
                 "up.sh line {n}: a record with no request before it"
             ))?;
-            out.push(format!("{svc}/{name}.json {req}"));
+            out.push(format!("{}/{}.json {req}", w[0], w[1]));
+        } else if t.starts_with("call ")
+            || t.starts_with("record ")
+            || t.starts_with("btc_rpc ")
+            || at_command.is_match(line)
+        {
+            return Err(format!(
+                "up.sh line {n}: a call or record that is not at column 0"
+            ));
         }
     }
     // The manifest lists services in id order and, within a service, in the order up.sh
@@ -6648,20 +6964,35 @@ fn check_up_sh_requests(up: &str, manifest: &str, files: &[String]) -> Result<()
 }
 
 fn recorded_reply_files() -> Vec<String> {
-    let dir = root().join("fixtures/lab-recorded/replies");
+    reply_files_in(&root().join("fixtures/lab-recorded/replies"))
+        .unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// The recorded reply files under `dir` as `service/file` names: regular files in real
+/// service folders only. A symlinked service folder or reply file, or anything that is
+/// not a regular file, is refused (never followed).
+fn reply_files_in(dir: &Path) -> Result<Vec<String>, String> {
+    let kind = |p: &Path| fs::symlink_metadata(p).map(|m| m.file_type());
     let mut out = Vec::new();
-    for svc in fs::read_dir(&dir).expect("the replies directory") {
-        let svc = svc.unwrap().path();
-        for f in fs::read_dir(&svc).expect("a service directory") {
+    for svc in fs::read_dir(dir).map_err(|_| "the replies directory cannot be read")? {
+        let svc = svc.map_err(|_| "a service folder cannot be read")?.path();
+        if !kind(&svc).is_ok_and(|t| t.is_dir()) {
+            return Err("a recorded reply service entry is not a real folder".into());
+        }
+        for f in fs::read_dir(&svc).map_err(|_| "a service folder cannot be read")? {
+            let f = f.map_err(|_| "a reply file cannot be read")?.path();
+            if !kind(&f).is_ok_and(|t| t.is_file()) {
+                return Err("a recorded reply is not a regular file".into());
+            }
             out.push(format!(
                 "{}/{}",
-                svc.file_name().unwrap().to_str().unwrap(),
-                f.unwrap().file_name().to_str().unwrap()
+                svc.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                f.file_name().and_then(|n| n.to_str()).unwrap_or("?")
             ));
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 #[test]
@@ -6700,7 +7031,7 @@ fn up_sh_request_lines_match_its_calls() {
         ),
         (
             "a dropped record",
-            edit("record strfry nip11 \"$HTTP_BODY\"\n", ""),
+            edit("record strfry nip11\n", ""),
             manifest.clone(),
         ),
         (
@@ -6711,6 +7042,60 @@ fn up_sh_request_lines_match_its_calls() {
         (
             "a changed accept",
             edit("-H 'Accept: application/nostr+json' ", ""),
+            manifest.clone(),
+        ),
+        // Round 14 (Codex M1, Opus LOW 1): the grammar is enforced on the text.
+        (
+            "a -X method",
+            edit(
+                "call http://nutshell:3338/v1/info </dev/null",
+                "call -X POST http://nutshell:3338/v1/info </dev/null",
+            ),
+            manifest.clone(),
+        ),
+        (
+            "--data-raw",
+            edit(
+                "call http://nutshell:3338/v1/info </dev/null",
+                "call --data-raw x http://nutshell:3338/v1/info </dev/null",
+            ),
+            manifest.clone(),
+        ),
+        (
+            "a --header",
+            edit(
+                "call http://nutshell:3338/v1/info </dev/null",
+                "call --header 'Accept: x' http://nutshell:3338/v1/info </dev/null",
+            ),
+            manifest.clone(),
+        ),
+        (
+            "an indented call",
+            edit(
+                "call http://nutshell:3338/v1/info </dev/null",
+                "  call http://nutshell:3338/v1/info </dev/null",
+            ),
+            manifest.clone(),
+        ),
+        (
+            "a call after a condition",
+            edit(
+                "call http://nutshell:3338/v1/info </dev/null",
+                "true && call http://nutshell:3338/v1/info </dev/null",
+            ),
+            manifest.clone(),
+        ),
+        (
+            "a btc_rpc body with a fixed method",
+            edit(r#"\"method\":\"$1\""#, r#"\"method\":\"getnetworkinfo\""#),
+            manifest.clone(),
+        ),
+        (
+            "a record with a body argument",
+            edit(
+                "record strfry nip11\n",
+                "record strfry nip11 \"$HTTP_BODY\"\n",
+            ),
             manifest.clone(),
         ),
     ];

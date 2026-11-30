@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use regex::Regex;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The compose project name.
@@ -1956,6 +1957,10 @@ fn up_sh_problems(up: &str) -> Vec<String> {
             continue;
         }
         let n = n + 1;
+        // The argument grammar of `call` names the flags it accepts; it sends nothing.
+        if t.starts_with("--pinnedpubkey)") || t.starts_with("http://* | https://*)") {
+            continue;
+        }
         let shell_only = t.starts_with("[[")
             || t.starts_with("for ")
             || t.starts_with("REPLY_SECRETS=(")
@@ -2102,24 +2107,26 @@ fn is_public_id(key: &str, s: &str) -> bool {
 /// Everything in a recorded reply (JSON text) that must never be committed:
 /// a canary, a macaroon-shaped hex run (64 or more digits), a rune-shaped word
 /// (40 or more of A-Z a-z 0-9 _ - + / =) unless it has the exact shape of a public identifier under its key, and any
-/// public IPv4 or IPv6 address.
+/// public IPv4 or IPv6 address. A problem names the string's index and a fixed reason, never a key or a value.
 fn reply_problems(text: &str) -> Vec<String> {
-    fn walk(v: &serde_json::Value, key: &str, out: &mut Vec<String>) {
+    fn walk(v: &serde_json::Value, key: &str, n: &mut usize, out: &mut Vec<String>) {
         match v {
-            serde_json::Value::String(s) => check_string(s, key, out),
-            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, key, out)),
+            serde_json::Value::String(s) => check_string(s, key, n, out),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, key, n, out)),
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
-                    check_string(k, "(a key)", out);
-                    walk(x, k, out);
+                    check_string(k, "(a key)", n, out);
+                    walk(x, k, n, out);
                 }
             }
             _ => {}
         }
     }
-    fn check_string(s: &str, key: &str, out: &mut Vec<String>) {
+    fn check_string(s: &str, key: &str, n: &mut usize, out: &mut Vec<String>) {
+        *n += 1;
+        let n = *n;
         if s.contains(CANARY) {
-            out.push(format!("{key}: a {CANARY} value"));
+            out.push(format!("field {n}: a canary value"));
         }
         let known = is_public_id(key, s);
         let hexrun = s
@@ -2128,7 +2135,7 @@ fn reply_problems(text: &str) -> Vec<String> {
             .max()
             .unwrap_or(0);
         if hexrun >= 64 && !known {
-            out.push(format!("{key}: a hex run of {hexrun}, macaroon-shaped"));
+            out.push(format!("field {n}: a macaroon-shaped hex run"));
         }
         let wordrun = s
             .split(|c: char| !(c.is_ascii_alphanumeric() || "_-+/=".contains(c)))
@@ -2136,9 +2143,7 @@ fn reply_problems(text: &str) -> Vec<String> {
             .max()
             .unwrap_or(0);
         if wordrun >= 40 && !known {
-            out.push(format!(
-                "{key}: a word of {wordrun} characters, rune-shaped"
-            ));
+            out.push(format!("field {n}: a rune-shaped word"));
         }
         // Candidate addresses: runs of digits and dots, runs of hex digits and colons.
         let v4_tokens = s.split(|c: char| !(c.is_ascii_digit() || c == '.'));
@@ -2151,7 +2156,7 @@ fn reply_problems(text: &str) -> Vec<String> {
                     || a.is_documentation()
                     || a.is_link_local())
                 {
-                    out.push(format!("{key}: a public IPv4 address"));
+                    out.push(format!("field {n}: a public IPv4 address"));
                 }
             } else if tok.matches(':').count() >= 2
                 && let Ok(a) = tok.parse::<std::net::Ipv6Addr>()
@@ -2160,15 +2165,15 @@ fn reply_problems(text: &str) -> Vec<String> {
                 let ula = first & 0xfe00 == 0xfc00;
                 let doc = first == 0x2001 && a.segments()[1] == 0x0db8;
                 if !(a.is_loopback() || a.is_unspecified() || ula || doc) {
-                    out.push(format!("{key}: a public IPv6 address"));
+                    out.push(format!("field {n}: a public IPv6 address"));
                 }
             }
         }
     }
     let mut out = Vec::new();
     match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) => walk(&v, "(top)", &mut out),
-        Err(e) => out.push(format!("not JSON: {e}")),
+        Ok(v) => walk(&v, "(top)", &mut 0, &mut out),
+        Err(_) => out.push("the reply is not JSON".to_string()),
     }
     out
 }
@@ -2218,6 +2223,20 @@ fn the_reply_checker_catches_planted_leaks() {
     ] {
         assert!(!reply_problems(&doc).is_empty(), "{what} was not caught");
     }
+    // Codex catalog r13 M6: a problem names the string's index and a fixed reason, never a
+    // key or a value from the reply.
+    let planted = "{\"operator-private-17\":\"gdlabcanary-example\"}";
+    let problems = reply_problems(planted);
+    assert!(
+        !problems.is_empty(),
+        "the planted key and value were not caught"
+    );
+    for p in &problems {
+        assert!(
+            !p.contains("operator-private-17") && !p.contains("gdlabcanary-example"),
+            "a reply problem printed reply text"
+        );
+    }
     for doc in [
         format!("{{\"id\":\"02{hex64}\",\"bestblockhash\":\"{hex64}\"}}"),
         "{\"binding\":[{\"address\":\"0.0.0.0\"},{\"a\":\"172.29.208.4\"},{\"a\":\"::1\"}]}"
@@ -2233,85 +2252,462 @@ fn the_reply_checker_catches_planted_leaks() {
     }
 }
 
-/// Problems with the `fail "..."` messages in `up.sh` text: a message goes to the
-/// terminal, so it names the service and the failed check in fixed text and
-/// interpolates no value read from a service reply. Only these variables may appear:
-/// names the script itself fixed (`svc`, `name`, `what`, `tool`, `1`), counts and
-/// numbers it computed (`n`, `c`, `rc`), the HTTP status (a checked three-digit
-/// number) and the expected-version label read from the pinned compose file (`want`).
-fn up_sh_fail_message_problems(up: &str) -> Vec<String> {
-    const ALLOWED: [&str; 9] = ["svc", "name", "what", "tool", "1", "n", "c", "rc", "want"];
+/// A statement in `up.sh` that writes to the terminal or to `manifest.toml`.
+struct Output {
+    /// 1-based line of the command word.
+    line: usize,
+    /// Every shell variable named anywhere in its words (quoted or not).
+    vars: Vec<String>,
+    /// A command substitution other than the clock, or a backtick, in its words.
+    substitution: bool,
+    /// Written to the manifest (the `entry` function and the `{ ... } > manifest.toml` block).
+    manifest: bool,
+    /// A redirect that is neither a reviewed file nor a terminal stream.
+    odd_redirect: bool,
+    /// Whether it ends up on the terminal (false: piped, or into a reviewed file).
+    terminal: bool,
+}
+
+/// Where a shell statement's arguments end, and where its output goes.
+enum Sink {
+    Terminal,
+    Piped,
+    File,
+    OddFile,
+}
+
+/// The words of the statement whose command word ends at `from` in `text`, read to the
+/// first unquoted control operator (a backslash-newline continues the line). Returns
+/// the raw text of every word, quotes kept, and where the output goes.
+fn statement_words(text: &str, from: usize) -> (Vec<String>, Sink) {
+    let b: Vec<char> = text[from..].chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut sink = Sink::Terminal;
+    // Skip a double-quoted span, with `$(...)` nested in it, from the opening quote.
+    fn dq(b: &[char], mut i: usize, w: &mut String) -> usize {
+        w.push(b[i]);
+        i += 1;
+        while i < b.len() && b[i] != '"' {
+            if b[i] == '\\' && i + 1 < b.len() {
+                w.push(b[i]);
+                i += 1;
+            } else if b[i] == '$' && i + 1 < b.len() && b[i + 1] == '(' {
+                let mut depth = 0;
+                while i < b.len() {
+                    w.push(b[i]);
+                    match b[i] {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        '"' => {
+                            i = dq(b, i, w);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            w.push(b[i]);
+            i += 1;
+        }
+        if i < b.len() {
+            w.push(b[i]);
+            i += 1;
+        }
+        i
+    }
+    'outer: while i < b.len() {
+        match b[i] {
+            '\\' if b.get(i + 1) == Some(&'\n') => {
+                i += 2;
+                continue;
+            }
+            ' ' | '\t' => {
+                i += 1;
+                continue;
+            }
+            '\n' | ';' | '&' | ')' | '}' | '#' | '<' => break,
+            '|' => {
+                if b.get(i + 1) != Some(&'|') {
+                    sink = Sink::Piped;
+                }
+                break;
+            }
+            '>' => {
+                let mut j = i + 1;
+                if b.get(j) == Some(&'>') {
+                    j += 1;
+                }
+                while b.get(j).is_some_and(|c| *c == ' ') {
+                    j += 1;
+                }
+                let target: String = b[j..]
+                    .iter()
+                    .take_while(|c| !c.is_whitespace() && **c != ';' && **c != ')')
+                    .collect();
+                sink = if target.starts_with("&1") || target.starts_with("&2") {
+                    Sink::Terminal
+                } else if target == "/dev/null"
+                    || target == "\"$3\""
+                    || target.starts_with("\"$DATA/")
+                    || target.starts_with("\"$REPLIES/")
+                {
+                    Sink::File
+                } else {
+                    Sink::OddFile
+                };
+                break;
+            }
+            _ => {}
+        }
+        let mut w = String::new();
+        while i < b.len() {
+            let c = b[i];
+            if c.is_whitespace() || matches!(c, ';' | '|' | '>' | '<' | ')' | '}') {
+                break;
+            }
+            if c == '\\' {
+                if b.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                    continue 'outer;
+                }
+                w.push(c);
+                i += 1;
+                if i < b.len() {
+                    w.push(b[i]);
+                    i += 1;
+                }
+            } else if c == '\'' {
+                w.push(c);
+                i += 1;
+                while i < b.len() && b[i] != '\'' {
+                    w.push(b[i]);
+                    i += 1;
+                }
+                if i < b.len() {
+                    w.push(b[i]);
+                    i += 1;
+                }
+            } else if c == '"' {
+                i = dq(&b, i, &mut w);
+            } else {
+                w.push(c);
+                i += 1;
+            }
+        }
+        if !w.is_empty() {
+            words.push(w);
+        }
+    }
+    (words, sink)
+}
+
+/// Every terminal-writing or manifest-writing statement in `up.sh` text: `fail`,
+/// `refuse`, `step`, `echo`, `printf` (and `entry`, which prints a manifest block), single-
+/// or double-quoted, with their arguments. A statement piped on, captured in `$(...)` or
+/// `<(...)`, or redirected into a reviewed file under `$DATA`/`$REPLIES` is not on the
+/// terminal. The bodies of `fail`, `step` and `refuse` (which print the caller's text,
+/// checked at every call) and of the functions that only ever run inside `$(...)` are
+/// not statements to read; `up_sh_output_problems` checks those functions are only
+/// called that way.
+fn up_sh_outputs(up: &str) -> Vec<Output> {
+    let lines: Vec<&str> = up.lines().collect();
+    let mut skip = vec![false; lines.len() + 1];
+    let mut manifest = vec![false; lines.len() + 1];
+    let mut file_group = vec![false; lines.len() + 1];
+    let mut open: Vec<usize> = Vec::new();
+    let mut in_func: Option<(&str, bool)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        let opens = l.find("() {").filter(|&k| {
+            !l[..k].contains(' ') && (l[k + 4..].is_empty() || l[k + 4..].starts_with(" #"))
+        });
+        if let Some(name) = opens.map(|k| &l[..k]) {
+            let captured = ["plain", "hexrand", "secret", "rpcauth", "pin_of", "fail"];
+            in_func = Some((name, captured.contains(&name)));
+        }
+        if let Some((name, skipped)) = in_func {
+            if skipped {
+                skip[i] = true;
+            }
+            if name == "entry" {
+                manifest[i] = true;
+            }
+            if *l == "}" {
+                in_func = None;
+            }
+        }
+        if l.starts_with("step() {") || l.starts_with("refuse() {") {
+            skip[i] = true;
+        }
+        if t == "{" {
+            open.push(i);
+        } else if l.starts_with('}')
+            && let Some(o) = open.pop()
+        {
+            let target = l[1..].trim();
+            for j in o..=i {
+                if target == "> \"$DATA/manifest.toml\"" {
+                    manifest[j] = true;
+                } else if target.starts_with("> \"$DATA/") {
+                    file_group[j] = true;
+                }
+            }
+        }
+    }
+    let command = Regex::new(
+        r"(?m)(?:^[ \t]*|[;&|({][ \t]*|\bthen[ \t]+|\bdo[ \t]+|\belse[ \t]+)(fail|refuse|step|echo|printf|entry)[ \t]",
+    )
+    .unwrap();
+    let var = Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9*@#?])").unwrap();
+    let clock = Regex::new(r"\$\(date \+%s\)|\$\(\(|\)\)").unwrap();
+    let mut out = Vec::new();
+    for c in command.captures_iter(up) {
+        let whole = c.get(0).unwrap();
+        let word = c.get(1).unwrap();
+        let line = up[..word.start()].matches('\n').count();
+        // `$(printf ...)` and `<(printf ...)` are captured, not printed.
+        let lead = &up[whole.start()..word.start()];
+        if lead.trim_start().starts_with('(') && whole.start() > 0 {
+            let before = up.as_bytes()[whole.start() - 1];
+            if before == b'$' || before == b'<' {
+                continue;
+            }
+        }
+        let before_paren = up[..whole.start() + lead.find('(').unwrap_or(0)]
+            .chars()
+            .last();
+        if lead.contains('(') && matches!(before_paren, Some('$' | '<')) {
+            continue;
+        }
+        if skip[line] || lines[line].trim_start().starts_with('#') {
+            continue;
+        }
+        let (words, sink) = statement_words(up, word.end());
+        let text = words.join(" ");
+        let text_nc = clock.replace_all(&text, "");
+        let vars = var.captures_iter(&text).map(|v| v[1].to_string()).collect();
+        out.push(Output {
+            line: line + 1,
+            vars,
+            substitution: text_nc.contains("$(") || text.contains('`'),
+            manifest: manifest[line],
+            odd_redirect: matches!(sink, Sink::OddFile),
+            terminal: !file_group[line] && matches!(sink, Sink::Terminal) && !manifest[line],
+        });
+    }
+    out
+}
+
+/// Problems with what `up.sh` writes to the terminal or to `manifest.toml`: a value read
+/// from a service reaches either only after it is proven equal to a trusted literal or
+/// matched against a strict shape; everything else is fixed text. Only reviewed
+/// variables may appear in a message or a manifest line: names the script itself fixed
+/// (`svc`, `name`, `what`, `tool`, `1`, loop variables over fixed lists), counts and
+/// numbers it computed, the HTTP status (a checked three-digit number), the expected-
+/// version label, the lab's own constants, the five `*_VER` values (proven equal to the
+/// pinned image's label in step 9) and `$HEIGHT` (a strict shape, checked before the
+/// summary). A manifest line may also name `$LAB_ARCH`, `$LAB_STORAGE`, `$LAB_EXPOSURE`
+/// and the `*_RAW` texts (each already checked by `plain` and compared by
+/// `two_backends`); `$BTC_CHAIN` may not appear in it: the chain line is the literal.
+/// A problem names the line number only.
+fn up_sh_output_problems(up: &str) -> Vec<String> {
+    const TERMINAL: [&str; 25] = [
+        "bad",
+        "svc",
+        "name",
+        "what",
+        "tool",
+        "1",
+        "n",
+        "c",
+        "rc",
+        "want",
+        "HTTP_STATUS",
+        "LND_REFUSED_STATUS",
+        "CLN_REFUSED_STATUS",
+        "ELAPSED",
+        "MAX_SECONDS",
+        "CHANNEL_SATS",
+        "BTC_VER",
+        "LND_VER",
+        "CLN_VER",
+        "STRFRY_VER",
+        "NUT_VER",
+        "HEIGHT",
+        "LAB_ARCH",
+        "LAB_STORAGE",
+        "LAB_EXPOSURE",
+    ];
+    const MANIFEST_EXTRA: [&str; 7] = ["2", "3", "4", "img", "lid", "line", "LAB_ARCH"];
     let mut problems = Vec::new();
-    let var = |rest: &str| -> String {
-        let rest = rest.trim_start_matches('{');
-        rest.chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect()
-    };
-    let mut at = 0;
-    let mut index = 0;
-    while let Some(i) = up[at..].find("fail \"") {
-        let start = at + i + "fail \"".len();
-        let mut end = start;
-        let bytes = up.as_bytes();
-        while end < bytes.len() && bytes[end] != b'"' {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
+    let outputs = up_sh_outputs(up);
+    let mut fails = 0;
+    let mut printfs = 0;
+    for o in &outputs {
+        let at = o.line;
+        if o.substitution {
+            problems.push(format!(
+                "line {at}: a command substitution in what is written"
+            ));
         }
-        let msg = &up[start..end.min(up.len())];
-        index += 1;
-        if msg.contains("$(") || msg.contains('`') {
-            problems.push(format!("fail message {index}: a command substitution"));
+        if o.odd_redirect {
+            problems.push(format!("line {at}: a redirect that is not a reviewed file"));
         }
-        for (d, _) in msg.match_indices('$') {
-            let name = var(&msg[d + 1..]);
-            let reply = name.ends_with("_RAW")
-                || name.ends_with("_VER")
-                || matches!(name.as_str(), "got" | "HTTP_BODY" | "HTTP_AUTH");
-            if reply {
-                problems.push(format!("fail message {index}: a value read from a service"));
-            } else if name != "HTTP_STATUS" && !ALLOWED.contains(&name.as_str()) {
+        if !o.terminal && !o.manifest {
+            continue;
+        }
+        for name in &o.vars {
+            let ok = if o.manifest {
+                (TERMINAL.contains(&name.as_str())
+                    && !matches!(name.as_str(), "HTTP_STATUS" | "HEIGHT"))
+                    || name.ends_with("_RAW")
+                    || MANIFEST_EXTRA.contains(&name.as_str())
+            } else {
+                TERMINAL.contains(&name.as_str())
+            };
+            if !ok {
                 problems.push(format!(
-                    "fail message {index}: a variable that is not allowed"
+                    "line {at}: a variable that is not allowed in {}",
+                    if o.manifest {
+                        "the manifest"
+                    } else {
+                        "a message"
+                    }
                 ));
             }
         }
-        at = end.min(up.len());
+        if o.terminal {
+            fails += 1;
+            printfs += usize::from(o.vars.iter().any(|v| v == "HEIGHT"));
+        }
     }
-    if index < 50 {
-        problems.push(format!("only {index} fail messages were found"));
+    if fails < 70 {
+        problems.push(format!("only {fails} terminal statements were found"));
+    }
+    // `$HEIGHT` is shape-checked before the summary prints it.
+    let check = up.find("[[ $HEIGHT =~ ^[0-9]{1,9}$ ]] || fail \"");
+    let first_use = outputs
+        .iter()
+        .find(|o| o.terminal && o.vars.iter().any(|v| v == "HEIGHT"))
+        .map(|o| o.line);
+    match (check, first_use) {
+        (Some(c), Some(l)) if up[..c].matches('\n').count() + 1 < l => {}
+        _ => problems.push("the block height is printed without a shape check before it".into()),
+    }
+    if printfs == 0 {
+        problems.push("the health summary prints no height".into());
+    }
+    // The chain: checked at collection time, and the manifest holds the literal.
+    if !up.contains("[ \"$BTC_CHAIN\" = regtest ] || fail \"") {
+        problems.push("the chain is not required to be regtest where it is read".into());
+    }
+    // Functions whose own output is read only through `$(...)`.
+    for name in ["plain", "hexrand", "secret", "rpcauth", "pin_of"] {
+        let call = Regex::new(&format!(
+            r"(?:^[ \t]*|[;&|({{][ \t]*|\bthen[ \t]+|\bdo[ \t]+)({name})\b[ \t)]"
+        ))
+        .unwrap();
+        for (i, l) in up.lines().enumerate() {
+            if l.trim_start().starts_with('#') {
+                continue;
+            }
+            for m in call.captures_iter(l) {
+                let whole = m.get(0).unwrap();
+                let op = &l[whole.start()..m.get(1).unwrap().start()];
+                let captured = op.contains('(') && l[..whole.start()].ends_with(['$', '<']);
+                if !captured {
+                    problems.push(format!(
+                        "line {}: a capture-only function called bare",
+                        i + 1
+                    ));
+                }
+            }
+        }
     }
     problems
 }
 
-/// No `fail` message in `up.sh` prints a value the lab read from a service.
+/// No terminal message and no manifest line in `up.sh` holds a value the lab read from
+/// a service that has not been checked.
 #[test]
-fn up_sh_fail_messages_print_no_service_value() {
+fn up_sh_prints_and_records_only_checked_values() {
     let up = read("lab/up.sh");
-    let problems = up_sh_fail_message_problems(&up);
+    let problems = up_sh_output_problems(&up);
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
-    // Negative controls: the old messages, put back, are each caught.
-    for (from, to) in [
+    // Negative controls: each edit, put in memory, is caught.
+    for (what, from, to) in [
         (
+            "the old LND REST message",
             "fail \"LND's REST versioner does not report the pinned image's version\"",
             "fail \"LND's REST versioner says '$LND_REST_VER', not the pinned image's version\"",
         ),
         (
+            "the old clnrest message",
             "fail \"clnrest does not report the pinned image's version\"",
             "fail \"clnrest says '$CLN_REST_VER', not the pinned image's version\"",
         ),
         (
+            "the old version-mismatch message",
             "fail \"$svc does not report the version its pinned image is labelled with\"",
             "fail \"$svc reports version '$got' but its pinned image is labelled '$want'\"",
         ),
         (
+            "a body in a message",
             "fail \"bitcoind $1 over HTTP returned an error\"",
             "fail \"bitcoind $1 returned $HTTP_BODY\"",
         ),
+        (
+            "a body in a step",
+            "step \"mined 101 blocks\"",
+            "step \"mined 101 blocks, said $HTTP_BODY\"",
+        ),
+        (
+            "a single-quoted message",
+            "fail \"could not read LND's expected version\"",
+            "fail 'could not read $LND_REST_RAW'",
+        ),
+        (
+            "the height check removed",
+            "[[ $HEIGHT =~ ^[0-9]{1,9}$ ]] || fail \"bitcoind gave an unexpected block height\"\n",
+            "",
+        ),
+        (
+            "an echo of a raw value",
+            "echo \"  manifest: lab/.data/manifest.toml",
+            "echo \"  $STRFRY_RAW manifest: lab/.data/manifest.toml",
+        ),
+        (
+            "the chain variable in the manifest",
+            "printf 'chain = \"regtest\"\\n'",
+            "printf 'chain = \"%s\"\\n' \"$BTC_CHAIN\"",
+        ),
+        (
+            "the chain check removed",
+            "[ \"$BTC_CHAIN\" = regtest ] || fail \"bitcoind does not report the regtest chain\"\n",
+            "",
+        ),
+        (
+            "a raw value piped to the terminal in a printf",
+            "printf '  %-9s %-20s %s\\n' cln \"$CLN_VER\" \"CHANNELD_NORMAL\"",
+            "printf '  %-9s %-20s %s\\n' cln \"$CLN_RAW\" \"CHANNELD_NORMAL\"",
+        ),
     ] {
-        assert!(up.contains(from), "up.sh lacks the message to edit");
         assert!(
-            !up_sh_fail_message_problems(&up.replacen(from, to, 1)).is_empty(),
-            "a message with a service value was not caught"
+            up.matches(from).count() == 1,
+            "up.sh lacks a unique target for: {what}"
+        );
+        assert!(
+            !up_sh_output_problems(&up.replacen(from, to, 1)).is_empty(),
+            "not caught: {what}"
         );
     }
 }

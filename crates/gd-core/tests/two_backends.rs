@@ -1178,7 +1178,9 @@ fn every_broken_manifest_is_refused() {
 fn up_sh_still_writes_this_format() {
     let up = read(UP_SH);
     for line in [
-        r#"printf 'chain = "%s"\n' "$BTC_CHAIN""#,
+        // Round 14: the manifest holds the literal; `$BTC_CHAIN` is checked equal to it.
+        r#"printf 'chain = "regtest"\n'"#,
+        r#"[ "$BTC_CHAIN" = regtest ] || fail "#,
         r#"printf 'format = 1\nplatform = "docker"\nsource = "lab"\nrecorder = "lab/up.sh format 1"\n'"#,
         r#"[[service]]\nid = "%s"\nversion = "%s"\n"#,
         r#"> "$DATA/manifest.toml""#,
