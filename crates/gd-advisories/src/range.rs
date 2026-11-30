@@ -468,6 +468,15 @@ fn eval_range<S: VersionScheme + ?Sized>(
     let mut steps: Vec<Step<S::Version>> = Vec::new();
     let mut limits: Vec<S::Version> = Vec::new();
     let mut unbounded = false;
+    // A SEMVER range's events are always strict SemVer, whatever scheme reads
+    // the installed value; ECOSYSTEM events use the scheme's own reading.
+    let boundary = |s: &str| {
+        if matches!(range.kind, RangeKind::Semver) {
+            scheme.parse_semver_boundary(s)
+        } else {
+            scheme.parse(s)
+        }
+    };
     for (index, event) in range.events.iter().enumerate() {
         match event {
             Event::Introduced(v) => match v.expose_untrusted().trim_ascii() {
@@ -476,7 +485,7 @@ fn eval_range<S: VersionScheme + ?Sized>(
                     kind: Kind::Introduced,
                     index,
                 }),
-                s => match scheme.parse(s) {
+                s => match boundary(s) {
                     Ok(v) => steps.push(Step {
                         coordinate: Coordinate::At(v),
                         kind: Kind::Introduced,
@@ -495,7 +504,7 @@ fn eval_range<S: VersionScheme + ?Sized>(
                 };
                 match v.expose_untrusted().trim_ascii() {
                     "0" => keep_smallest(&mut problem, UnknownReason::MalformedRange, at(index)),
-                    s => match scheme.parse(s) {
+                    s => match boundary(s) {
                         Ok(v) => steps.push(Step {
                             coordinate: Coordinate::At(v),
                             kind,
@@ -512,7 +521,7 @@ fn eval_range<S: VersionScheme + ?Sized>(
             Event::Limit(v) => match v.expose_untrusted().trim_ascii() {
                 "*" => unbounded = true,
                 "0" => keep_smallest(&mut problem, UnknownReason::MalformedRange, at(index)),
-                s => match scheme.parse(s) {
+                s => match boundary(s) {
                     Ok(v) => limits.push(v),
                     Err(_) => {
                         keep_smallest(&mut problem, UnknownReason::UnparseableLimit, at(index));

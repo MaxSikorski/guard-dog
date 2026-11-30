@@ -275,6 +275,11 @@ impl VersionScheme for GoTag {
         read(raw.strip_prefix('v').unwrap_or(raw), raw)
     }
 
+    /// A SEMVER range's events are strict SemVer: no `v` prefix.
+    fn parse_semver_boundary(&self, raw: &str) -> Result<SemVerVersion, VersionError> {
+        SemVer.parse(raw)
+    }
+
     /// An installed Go value carries no build metadata except Go's own
     /// `+incompatible` (only from major 2 up; on major 0 or 1 it is refused like
     /// any other metadata): a canonical Go module version has none, and any other

@@ -309,6 +309,7 @@ fn dual_check(
         entry_index,
         installed,
     );
+    // The picker below and the trait rule (SEMVER events are strict SemVer) agree.
     let b = evaluate_entry_with(
         &GoTag,
         &|k: &RangeKind| -> &dyn VersionScheme<Version = SemVerVersion> {

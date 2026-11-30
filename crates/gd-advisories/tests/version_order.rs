@@ -1018,7 +1018,7 @@ fn catalog_version(text: &str, product: &str) -> Result<CatalogVersion, String> 
                 })
         };
         let (v, raw) = (field("version")?, field("raw")?);
-        if v.contains('\n') || raw.contains('\n') {
+        if v.contains(['\r', '\n']) || raw.contains(['\r', '\n']) {
             return Err(format!(
                 "{product} catalog example #{n} raw or version is multiline"
             ));
@@ -1075,28 +1075,44 @@ fn catalog_names_and_examples_parse_in_their_schemes() {
         lnd_cat.examples.len() == LND_EXAMPLES,
         "LND catalog example count changed"
     );
-    assert!(
-        lnd_catalog_check(&lnd_toml).is_ok_and(|n| n == LND_EXAMPLES),
-        "LND catalog check failed"
-    );
+    match lnd_catalog_check(&lnd_toml) {
+        Ok(n) => assert!(n == LND_EXAMPLES, "LND catalog example count changed"),
+        Err(message) => panic!("LND catalog check failed: {message}"),
+    }
 }
 
 #[test]
 fn real_toml_parsing_catches_a_quoted_key_multiline_raw_and_a_commented_decoy() {
     // A quoted "raw" key holding a multiline value.
     let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\n\"raw\" = \"\"\"0.21.6-beta\nscheme = \"operator-private-marker\"\n\"\"\"\n";
+    let multiline = "lnd catalog example #0 raw or version is multiline";
     assert!(
-        catalog_version(text, "lnd").is_err(),
-        "quoted-key multiline raw refused"
+        catalog_version(text, "lnd").err().as_deref() == Some(multiline),
+        "quoted-key multiline raw refused with the fixed text"
     );
-    assert!(lnd_catalog_check(text).is_err());
-    // A comment holding a triple quote cannot hide a second example whose
+    assert!(lnd_catalog_check(text).err().as_deref() == Some(multiline));
+    // Comments holding a triple quote cannot hide a second example whose
     // raw is not a version.
-    let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"0.21.6-beta\"\n# note \"\"\"\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"invalid\"\n";
+    let text = "[version]\nscheme = \"semver-beta\"\n\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"0.21.6-beta\"\n# note = \"\"\"\n[[version.examples]]\nversion = \"0.21.6-beta\"\nraw = \"invalid\"\n# \"\"\"\n";
     let cat = catalog_version(text, "lnd").unwrap();
     assert!(cat.examples.len() == 2, "the second example is seen");
     assert!(cat.examples[1].1 == "invalid", "the second raw is read");
-    assert!(lnd_catalog_check(text).is_err(), "invalid raw refused");
+    assert!(
+        lnd_catalog_check(text).err().as_deref()
+            == Some("lnd catalog example #1 raw does not parse"),
+        "invalid raw refused with the raw-parse error"
+    );
+}
+
+#[test]
+fn catalog_example_with_a_carriage_return_is_refused() {
+    // A TOML escaped CR decodes to a real carriage return.
+    let text = "[version]\nscheme = \"bitcoin-core\"\n\n[[version.examples]]\nversion = \"32.1\"\nraw = \"/Satoshi:32.1.0/\\rsecond\"\n";
+    assert!(
+        catalog_version(text, "bitcoin-core").err().as_deref()
+            == Some("bitcoin-core catalog example #0 raw or version is multiline"),
+        "escaped CR refused with the fixed multiline error"
+    );
 }
 
 struct Pair {
@@ -2286,17 +2302,40 @@ fn go_tag_refuses_installed_build_metadata_except_incompatible() {
             json!([]),
         )
     };
-    assert!(matches!(
-        evaluate_entry(&GoTag, &inc("v2.0.1"), 0, Some("v2.0.0+incompatible")),
-        VersionEvidence::InRange(_)
-    ));
+    // A SEMVER range's events are always strict SemVer: a `v` boundary is
+    // unreadable even when the installed value is a Go tag.
+    for bad in ["v2.0.0", "v2.0.1"] {
+        let e = evaluate_entry(&GoTag, &inc(bad), 0, Some("v2.0.0+incompatible"));
+        assert_eq!(reason(&e), UnknownReason::UnparseableBoundary, "{bad}");
+    }
     assert_eq!(
-        evaluate_entry(&GoTag, &inc("v2.0.0"), 0, Some("v2.0.0+incompatible")),
+        evaluate_entry(&GoTag, &inc("2.0.0"), 0, Some("v2.0.0+incompatible")),
         VersionEvidence::OutOfRange
     );
+    assert!(matches!(
+        evaluate_entry(&GoTag, &inc("2.0.1"), 0, Some("v2.0.0+incompatible")),
+        VersionEvidence::InRange(_)
+    ));
     // Strict SemVer and boundaries keep ordinary metadata rules.
     assert!(SemVer.candidate("1.2.3+dirty").is_ok());
     assert!(GoTag.parse("v1.2.3+build5").is_ok());
+}
+
+#[test]
+fn a_go_ecosystem_range_still_reads_v_boundaries_through_go_tag() {
+    let adv = entry(
+        "Go",
+        "github.com/example/project",
+        range(
+            "ECOSYSTEM",
+            json!([{"introduced": "0"}, {"fixed": "v2.0.0"}]),
+        ),
+        json!([]),
+    );
+    assert!(matches!(
+        evaluate_entry(&GoTag, &adv, 0, Some("v1.9.0")),
+        VersionEvidence::InRange(_)
+    ));
 }
 
 #[test]

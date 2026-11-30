@@ -83,6 +83,13 @@ pub trait VersionScheme {
     /// Reads one version string.
     fn parse(&self, raw: &str) -> Result<Self::Version, VersionError>;
 
+    /// Reads one event boundary of a `SEMVER` range. A SEMVER range's events are
+    /// always read as strict SemVer, whatever scheme reads the installed value;
+    /// a scheme whose `parse` is looser must override this.
+    fn parse_semver_boundary(&self, raw: &str) -> Result<Self::Version, VersionError> {
+        self.parse(raw)
+    }
+
     /// Reads the installed version.
     fn candidate(&self, raw: &str) -> Result<Candidate<Self::Version>, VersionError> {
         self.parse(raw).map(Candidate::Exact)
