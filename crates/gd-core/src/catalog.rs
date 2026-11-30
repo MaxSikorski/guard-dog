@@ -420,7 +420,7 @@ fn is_version_token(s: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Pattern {
     re: Regex,
-    /// The majors a plain version (`1.2`, `28.1.0`) may have when this pattern
+    /// The majors a plain version (`7`, `1.2`, `28.1.0`) may have when this pattern
     /// reads one. `Some` for every loaded entry outside `PLAIN_VERSION_OK` (an
     /// empty set means no bare plain reply is read), `None` only for those
     /// exceptions and for patterns built outside the loader.
@@ -433,6 +433,15 @@ fn is_bare_numeric(text: &str) -> bool {
         && text
             .split('.')
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The first run of a numeric token, saturating at `u64::MAX`.
+fn numeric_major(token: &str) -> Option<u64> {
+    if !is_bare_numeric(token) {
+        return None;
+    }
+    let first = token.split('.').next()?;
+    Some(first.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 /// Is this first path segment a registry host? It holds `.` or `:`, or is
@@ -525,24 +534,18 @@ impl Pattern {
         };
         match caps.name("version").map(|m| m.as_str()) {
             Some(v) if is_version_token(v) => {
-                // A plain version must have a major the entry permits, however the
-                // regex is spelled.
-                // A reply is bare when the version group is the whole reply: an
-                // empty set then refuses it, and leaves prefixed replies alone.
-                // "Bare" is decided from the whole reply (`^\d+(\.\d+)*$`), never
-                // from the capture: a regex may drop a leading component.
-                let bare = is_bare_numeric(text);
-                let major = if bare {
-                    plain_major(text)
-                } else {
-                    plain_major(v)
+                // A bare reply is decided from the whole reply; its capture must be the whole reply and its major must be permitted.
+                let Some(set) = &self.majors else {
+                    return ReplyMatch::Read(v);
                 };
-                match (&self.majors, major) {
-                    (Some(set), Some(m)) if !set.contains(&m) && (bare || !set.is_empty()) => {
-                        ReplyMatch::Unreadable(Unreadable::NotAVersion)
+                if let Some(m) = numeric_major(text) {
+                    if v != text || !set.contains(&m) {
+                        return ReplyMatch::Unreadable(Unreadable::NotAVersion);
                     }
-                    _ => ReplyMatch::Read(v),
+                } else if !set.is_empty() && numeric_major(v).is_some_and(|m| !set.contains(&m)) {
+                    return ReplyMatch::Unreadable(Unreadable::NotAVersion);
                 }
+                ReplyMatch::Read(v)
             }
             _ => ReplyMatch::Unreadable(Unreadable::BadToken),
         }
@@ -1799,7 +1802,7 @@ fn internal_host(host: &str) -> bool {
         || host.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// The path of an https URL: empty, or `("/" segment)+` with one optional
+/// The path of an https URL: empty, `/` alone (a site root), or `("/" segment)+` with one optional
 /// trailing `/`. A segment is `[A-Za-z0-9._~-]+`, never `.` or `..`, and never
 /// empty, so no backslash, `:`, `;`, `@`, `+`, `//` and the like.
 fn url_path_ok(path: &str) -> bool {
@@ -1952,7 +1955,7 @@ fn trust_segment(s: &str) -> bool {
 }
 
 /// `<ref>`: one segment of `[A-Za-z0-9._-]{1,64}`, shaped like a branch or tag
-/// name. Not `.`, not `refs`, `pull` or `HEAD` (any case: pull-request and
+/// name accepted by Git for one component. No `..`, no `refs`, `pull` or `HEAD` (any case: pull-request and
 /// fork-reachable refs), and not all hex of 4 or more characters (an abbreviated
 /// commit, which GitHub also serves from any fork).
 fn trust_ref(s: &str) -> bool {
@@ -1960,6 +1963,7 @@ fn trust_ref(s: &str) -> bool {
     s.len() <= 64
         && !s.starts_with(['.', '-'])
         && !s.ends_with('.')
+        && !s.contains("..")
         && !s.to_ascii_lowercase().ends_with(".lock")
         && !all_hex
         && !["refs", "pull", "head"]
@@ -2561,6 +2565,7 @@ pub fn normalise_image(image: &str) -> String {
 
 fn check_image_pattern(img: &str) -> R<()> {
     let body = img.strip_suffix('*').unwrap_or(img);
+    let sample = img.ends_with('*').then(|| format!("{body}a"));
     if !body.chars().all(|c| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '/' | ':' | '-')
     }) {
@@ -2576,6 +2581,7 @@ fn check_image_pattern(img: &str) -> R<()> {
         || img.contains(['@', ' '])
         || tail_has_colon
         || normalise_image(img) != img
+        || !image_reference_ok(sample.as_deref().unwrap_or(img))
     {
         return Err(
             "image must be in normalised form docker.io/namespace/repo, no tag or digest, `*` only at the end"
@@ -3567,6 +3573,50 @@ mod tests {
 
     fn reply(s: &str) -> Untrusted<String> {
         Untrusted::new(s.to_string())
+    }
+
+    #[test]
+    fn a_digits_only_reply_is_held_to_the_permitted_majors() {
+        let refused = ReplyMatch::Unreadable(Unreadable::NotAVersion);
+        let mut p = Pattern::new_version(r"^v?(?P<version>26\.06\.9|7)$").unwrap();
+        p.majors = Some(BTreeSet::new());
+        assert_eq!(p.version(&reply("7")), refused);
+        assert_eq!(p.version(&reply("26.06.9")), refused);
+        assert_eq!(p.version(&reply("v7")), ReplyMatch::Read("7"));
+        p.majors = Some(BTreeSet::from([7]));
+        assert_eq!(p.version(&reply("7")), ReplyMatch::Read("7"));
+
+        let mut q = Pattern::new_version(r"^(?:v|7)(?P<version>\d{3,})$").unwrap();
+        q.majors = Some(BTreeSet::new());
+        assert_eq!(q.version(&reply("71234")), refused);
+        q.majors = Some(BTreeSet::from([7]));
+        assert_eq!(q.version(&reply("71234")), refused);
+        q.majors = Some(BTreeSet::new());
+        assert_eq!(q.version(&reply("v1234")), ReplyMatch::Read("1234"));
+
+        let mut r = Pattern::new_version(r"^v(?P<version>\d+)$").unwrap();
+        r.majors = Some(BTreeSet::from([26]));
+        assert_eq!(r.version(&reply("v7")), refused);
+        assert_eq!(r.version(&reply("v26")), ReplyMatch::Read("26"));
+
+        let mut s = Pattern::new_version(r"^(?P<version>\d+)$").unwrap();
+        s.majors = Some(BTreeSet::new());
+        assert_eq!(s.version(&reply("99999999999999999999")), refused);
+
+        assert_eq!(numeric_major("7"), Some(7));
+        assert_eq!(numeric_major("28.1"), Some(28));
+        for token in ["", "7.", ".7", "v7", "7a"] {
+            assert_eq!(numeric_major(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn url_path_root_is_allowed() {
+        assert!(url_path_ok(""));
+        assert!(url_path_ok("/"));
+        assert!(url_path_ok("/a/"));
+        assert!(!url_path_ok("//"));
+        assert!(!url_path_ok("/a//b"));
     }
 
     #[test]

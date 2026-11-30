@@ -7,9 +7,8 @@
 //! not anyone runs the tests. The fixed message of the build error never shows
 //! file text; the line number is reported when an entry is loaded (the catalog test).
 //!
-//! Four scans run over the text. The *line view* is the file as written. The
-//! *continuation view* joins a line ending in `\` to the next, as TOML does for a
-//! multi-line string. The seed rule W2 also runs over the whole text, with
+//! The *raw view* is the file as written. The *decoded view* reads strings as
+//! TOML does. The whole-text seed rule W2 runs on both views, with
 //! whitespace, newlines, `\`, quotes, brackets, braces, `:`, `,` and `;` as
 //! separators. The *comment stream* is everything after the first `#` on each line, all
 //! lines joined in file order, so a secret split across several comment lines
@@ -397,37 +396,183 @@ const fn seed_stream(v: &[u8]) -> usize {
     NONE
 }
 
-/// The continuation view: `t` with every line-ending `\` (only blanks after it,
-/// then a newline) removed together with the newline and all whitespace that
-/// follows, which is how TOML joins a multi-line string. Writes it to `c` and
-/// returns its length, and the byte of `t` that view byte `target` came from
-/// (`NONE` when `target` is out of range).
-const fn build_view(t: &[u8], c: &mut [u8], target: usize) -> (usize, usize) {
+#[derive(Clone, Copy)]
+enum StringState {
+    Normal,
+    Comment,
+    Basic,
+    MlBasic,
+    Literal,
+    MlLiteral,
+}
+
+const fn hex_value(t: &[u8], start: usize, count: usize) -> Option<u32> {
+    let mut value = 0;
+    let mut i = 0;
+    while i < count {
+        let digit = match at(t, start + i) {
+            Some(b @ b'0'..=b'9') => b - b'0',
+            Some(b @ b'a'..=b'f') => b - b'a' + 10,
+            Some(b @ b'A'..=b'F') => b - b'A' + 10,
+            _ => return None,
+        };
+        value = (value << 4) | digit as u32;
+        i += 1;
+    }
+    Some(value)
+}
+
+const fn push_utf8(out: &mut [u8], mut n: usize, cp: u32) -> usize {
+    if cp <= 0x7f {
+        set(out, n, cp as u8);
+        return n + 1;
+    }
+    let mut shift = if cp <= 0x7ff {
+        6
+    } else if cp <= 0xffff {
+        12
+    } else {
+        18
+    };
+    let lead = if shift == 6 {
+        0xc0
+    } else if shift == 12 {
+        0xe0
+    } else {
+        0xf0
+    };
+    set(out, n, lead | (cp >> shift) as u8);
+    while shift > 0 {
+        shift -= 6;
+        n += 1;
+        set(out, n, 0x80 | ((cp >> shift) & 0x3f) as u8);
+    }
+    n + 1
+}
+
+/// The code point and source width of a valid basic-string escape.
+const fn basic_escape(t: &[u8], i: usize) -> Option<(u32, usize)> {
+    let Some(e) = at(t, i + 1) else { return None };
+    let cp = match e {
+        b'b' => 0x08,
+        b't' => 0x09,
+        b'n' => 0x0a,
+        b'f' => 0x0c,
+        b'r' => 0x0d,
+        b'e' => 0x1b,
+        b'"' | b'\\' => e as u32,
+        b'u' | b'U' | b'x' => {
+            let count = match e {
+                b'u' => 4,
+                b'U' => 8,
+                _ => 2,
+            };
+            return match hex_value(t, i + 2, count) {
+                Some(cp) if cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) => Some((cp, count + 2)),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    Some((cp, 2))
+}
+
+/// The input byte after a multiline continuation, if there is one.
+const fn continuation_end(t: &[u8], i: usize) -> Option<usize> {
+    let mut k = i + 1;
+    while matches!(at(t, k), Some(b' ' | b'\t' | b'\r')) {
+        k += 1;
+    }
+    if !matches!(at(t, k), Some(b'\n')) {
+        return None;
+    }
+    k += 1;
+    while matches!(at(t, k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        k += 1;
+    }
+    Some(k)
+}
+
+/// Writes the decoded view and returns its length and the input byte that
+/// produced view byte `target` (`NONE` when out of range). All bytes of a decoded
+/// escape map to its backslash.
+const fn build_decoded(t: &[u8], out: &mut [u8], target: usize) -> (usize, usize) {
+    use StringState::{Basic, Comment, Literal, MlBasic, MlLiteral, Normal};
+
     let mut i = 0;
     let mut n = 0;
     let mut orig = NONE;
-    while i < t.len() {
-        let Some(b) = at(t, i) else { break };
-        if b == b'\\' {
-            let mut k = i + 1;
-            while matches!(at(t, k), Some(b' ' | b'\t' | b'\r')) {
-                k += 1;
+    let mut state = Normal;
+    while let Some(b) = at(t, i) {
+        if b == b'\\' && matches!(state, Basic | MlBasic) {
+            if matches!(state, MlBasic)
+                && let Some(end) = continuation_end(t, i)
+            {
+                i = end;
+                continue;
             }
-            if matches!(at(t, k), Some(b'\n')) {
-                k += 1;
-                while matches!(at(t, k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    k += 1;
+            if let Some((cp, width)) = basic_escape(t, i) {
+                let end = push_utf8(out, n, cp);
+                if n <= target && target < end {
+                    orig = i;
                 }
-                i = k;
+                n = end;
+                i += width;
                 continue;
             }
         }
-        set(c, n, b);
-        if n == target {
-            orig = i;
+
+        let mut width = 1;
+        let mut drop_newline = false;
+        match state {
+            Normal if b == b'#' => state = Comment,
+            Normal if matches!(b, b'"' | b'\'') => {
+                let multiline = matches!(at(t, i + 1), Some(q) if q == b)
+                    && matches!(at(t, i + 2), Some(q) if q == b);
+                state = match (b, multiline) {
+                    (b'"', true) => MlBasic,
+                    (b'"', false) => Basic,
+                    (_, true) => MlLiteral,
+                    (_, false) => Literal,
+                };
+                if multiline {
+                    width = 3;
+                    drop_newline = true;
+                }
+            }
+            Comment if b == b'\n' => state = Normal,
+            Basic if matches!(b, b'"' | b'\n') => state = Normal,
+            Literal if matches!(b, b'\'' | b'\n') => state = Normal,
+            MlBasic | MlLiteral
+                if (matches!(state, MlBasic) && b == b'"')
+                    || (matches!(state, MlLiteral) && b == b'\'') =>
+            {
+                while width < 5 && matches!(at(t, i + width), Some(q) if q == b) {
+                    width += 1;
+                }
+                if width >= 3 {
+                    state = Normal;
+                }
+            }
+            _ => {}
         }
-        n += 1;
-        i += 1;
+
+        let end = i + width;
+        while i < end {
+            set(out, n, b);
+            if n == target {
+                orig = i;
+            }
+            n += 1;
+            i += 1;
+        }
+        if drop_newline {
+            if matches!(at(t, i), Some(b'\n')) {
+                i += 1;
+            } else if matches!(at(t, i), Some(b'\r')) && matches!(at(t, i + 1), Some(b'\n')) {
+                i += 2;
+            }
+        }
     }
     (n, orig)
 }
@@ -542,6 +687,7 @@ const fn earliest(best: usize, line: usize) -> usize {
 
 /// The 1-based line of the first credential-shaped text in `text`, or 0 when none.
 /// A `const fn`, so `catalog_files.rs` runs it at compile time on every embedded file.
+/// At run time it uses three 32 KiB buffers on the stack (96 KiB).
 #[must_use]
 pub const fn credential_line(text: &str) -> usize {
     let t = text.as_bytes();
@@ -559,13 +705,17 @@ pub const fn credential_line(text: &str) -> usize {
     if end != NONE {
         best = earliest(best, line_of(t, end));
     }
-    // The continuation view: a value joined by line-ending backslashes.
+    // The decoded view.
     let mut c = [0u8; MAX_SCAN_BYTES];
-    let (lc, _) = build_view(t, &mut c, NONE);
-    let end = scan_tokens(head(&c, lc), 64);
+    let (lc, _) = build_decoded(t, &mut c, NONE);
+    let decoded = head(&c, lc);
+    let end = min(
+        min(control_byte(decoded), scan_tokens(decoded, 64)),
+        min(seed_words(decoded), seed_stream(decoded)),
+    );
     if end != NONE {
-        let (_, orig) = build_view(t, &mut c, end);
-        best = earliest(best, line_of(t, if orig == NONE { 0 } else { orig }));
+        let (_, orig) = build_decoded(t, &mut c, end);
+        best = earliest(best, line_of(t, orig));
     }
     // The comment stream, with and without JOIN bytes.
     let mut a = [0u8; MAX_SCAN_BYTES];
@@ -580,4 +730,41 @@ pub const fn credential_line(text: &str) -> usize {
         best = earliest(best, stream_line(t, end, 1));
     }
     best
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_decoded_view_matches_the_toml_crate() {
+        let mut out = [0; MAX_SCAN_BYTES];
+        for (n, (literal, d)) in [
+            ("\"plain\"", "\""),
+            (r#""a\"b\\c""#, "\""),
+            (r#""\u0061\U00000062\x63\t\e""#, "\""),
+            ("\"\"\"\nline1\\\n   line2\"\"\"", "\"\"\""),
+            ("\"\"\"a\\\\\nb\"\"\"", "\"\"\""),
+            ("'lit\\d'", "'"),
+            ("'''\nml\\\nlit'''", "'''"),
+            ("\"\"\"x\"\"\"\"\"", "\"\"\""),
+            ("'''y''''", "'''"),
+            ("\"caf\\u00e9\"", "\""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc = format!("v = {literal}\n");
+            let parsed = toml::from_str::<toml::Table>(&doc)
+                .unwrap_or_else(|_| panic!("TOML rejected case {n}"));
+            let value = parsed.get("v").and_then(toml::Value::as_str).unwrap();
+            let expected = format!("v = {d}{value}{d}\n");
+            let (len, _) = build_decoded(doc.as_bytes(), &mut out, NONE);
+            assert!(
+                head(&out, len) == expected.as_bytes(),
+                "decoded view differs for case {n}"
+            );
+        }
+    }
 }

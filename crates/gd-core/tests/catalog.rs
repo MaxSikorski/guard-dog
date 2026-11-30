@@ -36,7 +36,7 @@ use gd_core::catalog::{
 };
 use regex::Regex;
 use toml::{Table, Value};
-use yaml_rust2::YamlLoader;
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// Judge B products with no catalog entry yet. Exact: the test fails when this
 /// differs from the real gap in either direction, so it only shrinks by editing
@@ -87,28 +87,42 @@ fn root() -> PathBuf {
 }
 
 fn read(rel: &str) -> String {
-    fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    fs::read_to_string(root().join(rel)).unwrap_or_else(|_| panic!("could not read {rel}"))
 }
 
 /// Every `catalog/*.toml`, sorted by file name: (id from the file name, text).
 fn entry_files() -> Vec<(String, String)> {
     let dir = root().join("catalog");
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files = Vec::new();
     for item in fs::read_dir(&dir).expect("catalog/ exists") {
         let path = item.unwrap().path();
         assert!(
             !path.is_dir(),
-            "catalog/ is one flat folder, found a folder: {path:?}"
+            "catalog/ is one flat folder, found a folder"
         );
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         if let Some(stem) = name.strip_suffix(".toml") {
-            files.push((stem.to_string(), fs::read_to_string(&path).unwrap()));
+            files.push((stem.to_string(), path));
         } else {
             assert!(name == "README.md", "unexpected file in catalog/");
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        files
+            .iter()
+            .map(|(stem, _)| stem.as_str())
+            .eq(catalog::embedded_files().iter().map(|(name, _)| *name)),
+        "catalog/ differs from the embedded file list in catalog_files.rs"
+    );
     files
+        .into_iter()
+        .map(|(stem, path)| {
+            let text = fs::read_to_string(path)
+                .unwrap_or_else(|_| panic!("{stem}: could not read catalog entry"));
+            (stem, text)
+        })
+        .collect()
 }
 
 fn entries() -> BTreeMap<String, Table> {
@@ -156,12 +170,24 @@ fn strings<'a>(t: &'a Table, k: &str, ctx: &str) -> Result<Vec<&'a str>, String>
     }
 }
 
+fn parse_table(text: &str, label: &str) -> Result<Table, String> {
+    toml::from_str(text).map_err(|_| format!("{label}: not valid TOML"))
+}
+
+fn parse_json(text: &str, label: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(text).map_err(|_| format!("{label}: not valid JSON"))
+}
+
+fn parse_yaml(text: &str, label: &str) -> Result<Vec<Yaml>, String> {
+    YamlLoader::load_from_str(text).map_err(|_| format!("{label}: not valid YAML"))
+}
+
 /// Every per-file rule: the loader's, then the ones that need the repo on
 /// disk. Returns the parsed table.
 fn validate(stem: &str, text: &str) -> Result<Table, String> {
     let entry = catalog::load(stem, text).map_err(|e| e.to_string())?;
     check_files(&entry).map_err(|e| format!("{stem}: {e}"))?;
-    toml::from_str(text).map_err(|_| format!("{stem}: not valid TOML"))
+    parse_table(text, stem)
 }
 
 /// The trusted inventory: every regular file under `fixtures/` and `advisories/`,
@@ -278,7 +304,7 @@ fn advisory_has_version(
 ) -> Result<(), String> {
     let not_json = || format!("{field} (item {index}): the advisory file is not valid JSON");
     let text = fs::read_to_string(path).map_err(|_| not_json())?;
-    let doc: serde_json::Value = serde_json::from_str(&text).map_err(|_| not_json())?;
+    let doc = parse_json(&text, "an advisory file").map_err(|_| not_json())?;
     let affected = doc.get("affected").and_then(|a| a.as_array());
     for a in affected.into_iter().flatten() {
         let pkg = a.get("package");
@@ -450,33 +476,43 @@ fn check_negative(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Result
     Ok(())
 }
 
-/// (service name, catalog id, image repo) for every service in `lab/compose.yml`.
+/// (service name, catalog id, image reference) for every service in `lab/compose.yml`.
 fn lab_services() -> Vec<(String, String, String)> {
-    let docs = YamlLoader::load_from_str(&read(LAB_FILE)).unwrap();
-    let services = docs[0]["services"].as_hash().expect("services");
+    lab_services_from(&read(LAB_FILE)).unwrap_or_else(|why| panic!("{why}"))
+}
+
+fn lab_services_from(text: &str) -> Result<Vec<(String, String, String)>, String> {
+    let docs = parse_yaml(text, LAB_FILE)?;
+    let services = docs
+        .first()
+        .and_then(|doc| doc["services"].as_hash())
+        .ok_or_else(|| format!("{LAB_FILE}: services must be a mapping"))?;
     services
         .iter()
+        .enumerate()
         // Tool services (probe, scanner) have a compose profile and are not lab products.
-        .filter(|(_, svc)| svc["profiles"].is_badvalue())
-        .map(|(name, svc)| {
-            (
-                name.as_str().unwrap().to_string(),
-                svc["labels"]["org.guard-dog.lab.id"]
-                    .as_str()
-                    .expect("lab id label")
-                    .to_string(),
-                normalise_image(svc["image"].as_str().expect("image")),
-            )
+        .filter(|(_, (_, svc))| svc["profiles"].is_badvalue())
+        .map(|(n, (name, svc))| {
+            let name = name
+                .as_str()
+                .ok_or_else(|| format!("{LAB_FILE}: lab item {n} has no name"))?;
+            let id = svc["labels"]["org.guard-dog.lab.id"]
+                .as_str()
+                .ok_or_else(|| format!("{LAB_FILE}: lab item {n} has no lab id label"))?;
+            let image = svc["image"]
+                .as_str()
+                .ok_or_else(|| format!("{LAB_FILE}: lab item {n} has no image"))?;
+            Ok((name.to_string(), id.to_string(), image.to_string()))
         })
         .collect()
 }
 
 /// Each lab service's whole definition as text, for finding ports in it.
 fn lab_texts() -> BTreeMap<String, String> {
-    let docs = YamlLoader::load_from_str(&read(LAB_FILE)).unwrap();
-    docs[0]["services"]
-        .as_hash()
-        .expect("services")
+    let docs = parse_yaml(&read(LAB_FILE), LAB_FILE).unwrap_or_else(|why| panic!("{why}"));
+    docs.first()
+        .and_then(|doc| doc["services"].as_hash())
+        .expect("lab services must be a mapping")
         .iter()
         .filter(|(_, s)| s["profiles"].is_badvalue())
         .map(|(n, s)| (n.as_str().unwrap().to_string(), format!("{s:?}")))
@@ -503,8 +539,7 @@ fn check_lab(
         let entry = entries
             .get(id)
             .ok_or(format!("lab item {n} has no catalog entry"))?;
-        // The production matcher decides, on the lab's own image reference, for a
-        // container: no prefix test of the judge's own.
+        // The production matcher decides on the lab file's image reference exactly as written.
         let loaded = loaded_entry(id, entry)?;
         let key = EndpointKey::for_container("docker", &u("lab")).unwrap();
         if !matches!(loaded.identify_image(&key, &u(repo)), ReplyMatch::Read(_)) {
@@ -554,24 +589,42 @@ fn check_lab_ports(
 type Product = (BTreeSet<String>, BTreeSet<String>);
 
 fn judge_b_products() -> BTreeMap<String, Product> {
-    let t: Table = toml::from_str(&read("fixtures/expected-matches.toml")).unwrap();
-    let set = |x: &Table, k: &str| -> BTreeSet<String> {
-        x[k].as_array()
-            .unwrap()
+    judge_b_products_from(&read("fixtures/expected-matches.toml"))
+        .unwrap_or_else(|why| panic!("{why}"))
+}
+
+fn judge_b_products_from(text: &str) -> Result<BTreeMap<String, Product>, String> {
+    const LABEL: &str = "fixtures/expected-matches.toml";
+    let t = parse_table(text, LABEL)?;
+    let set = |p: &Table, n: usize, k: &str| -> Result<BTreeSet<String>, String> {
+        p.get(k)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{LABEL}: product {n}.{k} must be a list"))?
             .iter()
-            .map(|s| s.as_str().unwrap().to_string())
+            .map(|s| {
+                s.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{LABEL}: product {n}.{k} must hold strings"))
+            })
             .collect()
     };
-    t["product"]
-        .as_array()
-        .unwrap()
+    t.get("product")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{LABEL}: product must be a list"))?
         .iter()
-        .map(|p| {
-            let p = p.as_table().unwrap();
-            (
-                p["id"].as_str().unwrap().to_string(),
-                (set(p, "aliases"), set(p, "packages")),
-            )
+        .enumerate()
+        .map(|(n, p)| {
+            let p = p
+                .as_table()
+                .ok_or_else(|| format!("{LABEL}: product {n} must be a table"))?;
+            let id = p
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{LABEL}: product {n}.id must be a string"))?;
+            Ok((
+                id.to_string(),
+                (set(p, n, "aliases")?, set(p, n, "packages")?),
+            ))
         })
         .collect()
 }
@@ -795,7 +848,10 @@ fn catalog_images_and_ports_do_not_overlap() {
         .map(|(k, _)| *k)
         .collect();
     let allowed: BTreeSet<(u16, &str)> = SHARED_PORTS.iter().map(|(p, pr, _)| (*p, *pr)).collect();
-    assert_eq!(shared, allowed, "SHARED_PORTS must equal the shared ports");
+    assert!(
+        shared == allowed,
+        "SHARED_PORTS must equal the shared recognize.ports"
+    );
 }
 
 #[test]
@@ -813,8 +869,8 @@ fn catalog_calls_are_read_only() {
         .iter()
         .map(|(f, d)| (f.to_string(), d.to_string()))
         .collect();
-    assert_eq!(
-        used, listed,
+    assert!(
+        used == listed,
         "READ_ONLY_CALLS must equal the calls the entries use"
     );
 }
@@ -826,7 +882,11 @@ fn urls_are_https_and_on_the_upstream() {
     // style, and the feeds, policies and keys the loader accepted are all https.
     let cat = all_loaded().unwrap();
     for e in cat.entries() {
-        assert!(e.upstream().repo.starts_with("https://"), "{}", e.id());
+        let id = e.id();
+        assert!(
+            e.upstream().repo.starts_with("https://"),
+            "{id}: upstream.repo is not https"
+        );
         let urls = e
             .upstream()
             .security_policy
@@ -835,7 +895,7 @@ fn urls_are_https_and_on_the_upstream() {
             .chain(&e.signing().keys_url)
             .chain(e.advisories().feeds.iter().map(|f| &f.url));
         for u in urls {
-            assert!(u.starts_with("https://"), "{}: {u}", e.id());
+            assert!(u.starts_with("https://"), "{id}: a URL is not https");
         }
     }
 }
@@ -845,7 +905,10 @@ fn catalog_holds_no_secret_shapes() {
     // Already part of validate; run the scan on the raw files again so a
     // failure names this test, and prove the scan lets the allowed shapes by.
     for (stem, text) in entry_files() {
-        catalog::scan_secret_shapes(&text).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        assert!(
+            catalog::scan_secret_shapes(&text).is_ok(),
+            "{stem}: secret scan failed"
+        );
     }
     catalog::scan_secret_shapes(
         "a = \"documentation address 192.0.2.7, 2001:db8::1 and 2001:db8:abcd::5; TLS 1.3 at 12:30:45\"\n[signing]\nkeys = [{ fingerprint = \"0123456789abcdef0123456789abcdef01234567\" }]",
@@ -888,12 +951,12 @@ fn text_of(stem: &str) -> String {
 fn refused(stem: &str, text: &str, expect: &str) {
     match validate(stem, text) {
         Ok(_) => panic!("a broken entry was accepted; expected an error with `{expect}`"),
-        Err(e) => assert!(e.contains(expect), "wrong refusal: {e} (wanted `{expect}`)"),
+        Err(e) => assert!(e.contains(expect), "wrong refusal (wanted `{expect}`)"),
     }
 }
 
 fn replaced(text: &str, from: &str, to: &str) -> String {
-    assert!(text.contains(from), "mutation target `{from}` is gone");
+    assert!(text.contains(from), "mutation target is gone");
     text.replacen(from, to, 1)
 }
 
@@ -1472,13 +1535,14 @@ fn advisory_examples_are_refused_when_unbacked() {
     // The version is not in the advisory, or the example is not the bare value.
     // A refusal names the field and the item, never the version or the advisory's path.
     let unbacked = |from: &str, to: &str, leaked: &[&str]| {
-        let e = validate("alby-hub", &replaced(&alby, from, to)).unwrap_err();
+        let e = validate("alby-hub", &replaced(&alby, from, to))
+            .expect_err("alby-hub: unbacked advisory example accepted");
         assert!(
             e.contains("version.examples.source (item 0): the advisory does not list this version"),
-            "{e}"
+            "alby-hub: wrong refusal for an unbacked advisory example"
         );
         for l in leaked {
-            assert!(!e.contains(l), "{e}");
+            assert!(!e.contains(l), "alby-hub: advisory example text leaked");
         }
     };
     unbacked(
@@ -1863,7 +1927,7 @@ fn load_refused(stem: &str, from: &str, to: &str, want: &str) {
         Ok(_) => panic!("a broken catalog was accepted; expected an error with `{want}`"),
         Err(e) => assert!(
             e.to_string().contains(want),
-            "wrong refusal: {e} (wanted `{want}`)"
+            "wrong refusal (wanted `{want}`)"
         ),
     }
 }
@@ -1981,7 +2045,10 @@ fn embedded_file_list_is_exactly_the_catalog_folder() {
     let listed = catalog::embedded_files();
     let names: Vec<&str> = listed.iter().map(|(n, _)| *n).collect();
     let disk_names: Vec<&str> = on_disk.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, disk_names, "catalog_files.rs differs from catalog/");
+    assert!(
+        names == disk_names,
+        "catalog_files.rs differs from catalog/"
+    );
     for ((n, text), (_, disk)) in listed.iter().zip(&on_disk) {
         // A bool, so neither text is ever printed.
         assert!(text == disk, "{n}: the embedded text is stale");
@@ -2304,24 +2371,35 @@ fn version_call_exposes_what_the_scanner_needs() {
     let lnd = cat.get("lnd").unwrap();
     let v = lnd.version_call();
     assert_eq!(v.source(), catalog::Source::Grpc);
-    assert_eq!(v.endpoint_port(), Some(10009));
-    assert_eq!(v.call().field(), "version");
-    assert_eq!(
-        v.call().call().map(catalog::Call::kind),
-        Some(&catalog::CallKind::Grpc {
-            method: "verrpc.Versioner/GetVersion".into()
-        })
+    assert!(
+        v.endpoint_port() == Some(10009),
+        "lnd: version.call.port differs"
     );
-    assert_eq!(v.tls().unwrap().server_name, "localhost");
+    assert!(
+        v.call().field() == "version",
+        "lnd: version.call.field differs"
+    );
+    assert!(
+        v.call().call().map(catalog::Call::kind)
+            == Some(&catalog::CallKind::Grpc {
+                method: "verrpc.Versioner/GetVersion".into()
+            }),
+        "lnd: version.call kind or method differs"
+    );
+    assert!(
+        v.tls().unwrap().server_name == "localhost",
+        "lnd: version.tls.server_name differs"
+    );
     assert_eq!(lnd.scheme(), catalog::Scheme::SemverBeta);
-    assert_eq!(lnd.display_name(), "LND");
+    assert!(lnd.display_name() == "LND", "lnd: display name differs");
     let fry = cat.get("strfry").unwrap().version_call();
-    assert_eq!(
-        fry.call().call().map(catalog::Call::kind),
-        Some(&catalog::CallKind::Http {
-            path: "/".into(),
-            accept: Some("application/nostr+json".into())
-        })
+    assert!(
+        fry.call().call().map(catalog::Call::kind)
+            == Some(&catalog::CallKind::Http {
+                path: "/".into(),
+                accept: Some("application/nostr+json".into())
+            }),
+        "strfry: version.call kind, path or accept differs"
     );
 }
 
@@ -2508,10 +2586,11 @@ fn hardening_cases_are_refused() {
         &replaced(&lnd, "[review]\n", &map("a\\nb")),
         "platform_map.note",
     );
-    refused(
-        "lnd",
-        &replaced(&lnd, "[review]\n", &map("a\\u001bb")),
-        "platform_map.note",
+    // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
+    assert!(
+        validate("lnd", &replaced(&lnd, "[review]\n", &map("a\\u001bb")))
+            .is_err_and(|e| e == "lnd: line 77 has a secret shape"),
+        "wrong refusal (wanted `lnd: line 77 has a secret shape`)"
     );
     validate("lnd", &replaced(&lnd, "[review]\n", &map("a plain note"))).unwrap();
 
@@ -2531,7 +2610,9 @@ fn hardening_cases_are_refused() {
 
 /// The loader's error for an entry text, as the whole message a user would see.
 fn load_error(stem: &str, text: &str) -> String {
-    catalog::load(stem, text).unwrap_err().to_string()
+    catalog::load(stem, text)
+        .expect_err("catalog load accepted an invalid entry")
+        .to_string()
 }
 
 #[test]
@@ -2547,8 +2628,14 @@ fn errors_name_the_field_and_never_echo_values() {
             "release_feed = \"https://alice:t0kenvalue\u{40}github.com/lightningnetwork/lnd/releases.atom\"",
         ),
     );
-    assert!(!e.contains("t0kenvalue") && !e.contains("alice"), "{e}");
-    assert!(e.contains("upstream.release_feed"), "{e}");
+    assert!(
+        !e.contains("t0kenvalue") && !e.contains("alice"),
+        "URL user info leaked"
+    );
+    assert!(
+        e.contains("upstream.release_feed"),
+        "wrong refusal for URL user info"
+    );
     // An example's raw text holding an xprv-shaped value: caught by the scan first,
     // naming only the field path.
     let xprv = format!("xprv{}", "Abcdefghjkmnpqrstuvwx");
@@ -2556,15 +2643,24 @@ fn errors_name_the_field_and_never_echo_values() {
         "lnd",
         &replaced(&lnd, "raw = \"0.21.6-beta\"", &format!("raw = \"{xprv}\"")),
     );
-    assert!(!e.contains(&xprv) && !e.contains("Abcdefghjkm"), "{e}");
-    assert!(e.contains("version.examples[0].raw"), "{e}");
+    assert!(
+        !e.contains(&xprv) && !e.contains("Abcdefghjkm"),
+        "a key-shaped value leaked"
+    );
+    assert!(
+        e.contains("version.examples[0].raw"),
+        "wrong refusal for a key-shaped value"
+    );
     // A raw that is not secret-shaped but does not read: no raw text either.
     let e = load_error(
         "lnd",
         &replaced(&lnd, "raw = \"0.21.6-beta\"", "raw = \"zq-9.9.9-beta\""),
     );
-    assert!(!e.contains("zq-9.9.9"), "{e}");
-    assert!(e.contains("version.examples[0].raw"), "{e}");
+    assert!(!e.contains("zq-9.9.9"), "a reply leaked");
+    assert!(
+        e.contains("version.examples[0].raw"),
+        "wrong refusal for an unreadable reply"
+    );
     // A bad pattern: its text is not in the message.
     let e = load_error(
         "lnd",
@@ -2574,14 +2670,20 @@ fn errors_name_the_field_and_never_echo_values() {
             "regex = '(?P<version>toppatterntext)'",
         ),
     );
-    assert!(!e.contains("toppatterntext"), "{e}");
+    assert!(!e.contains("toppatterntext"), "a pattern leaked");
     // Invalid TOML around a secret: toml's own message would quote the text.
     let e = load_error("lnd", &format!("name = \"{xprv}\" oops\n"));
-    assert!(!e.contains(&xprv), "{e}");
+    assert!(
+        !e.contains(&xprv),
+        "malformed TOML leaked a key-shaped value"
+    );
     let e = catalog::scan_secret_shapes(&format!("name = \"{xprv}\" oops\n"))
         .unwrap_err()
         .to_string();
-    assert!(!e.contains(&xprv), "{e}");
+    assert!(
+        !e.contains(&xprv),
+        "the secret scan leaked a key-shaped value"
+    );
     // A quoted key cannot imitate the fingerprint path to borrow its 40-hex exemption.
     let fp = "0123456789abcdef0123456789abcdef01234567";
     let sneaky = format!("[signing]\n\"keys[0].fingerprint\" = \"{fp}\"\n");
@@ -2944,8 +3046,14 @@ fn example_raw_is_untrusted_and_probes_need_a_pattern() {
     let lnd = cat.get("lnd").unwrap();
     let ex = &lnd.version_call().examples()[0];
     // Debug never shows the reply, and the text comes out only through an escaping call.
-    assert_eq!(format!("{:?}", ex.raw), "Untrusted(<hidden>)");
-    assert_eq!(ex.raw.escape_for_terminal(), "0.21.6-beta");
+    assert!(
+        format!("{:?}", ex.raw) == "Untrusted(<hidden>)",
+        "lnd: version.examples[0].raw appeared in Debug"
+    );
+    assert!(
+        ex.raw.escape_for_terminal() == "0.21.6-beta",
+        "lnd: escaped version.examples[0].raw differs"
+    );
     // A probe with no pattern is refused at load.
     let text = text_of("lnd");
     refused(
@@ -2959,7 +3067,10 @@ fn example_raw_is_untrusted_and_probes_need_a_pattern() {
     );
     // The probe's pattern three-way result.
     let probe = &lnd.recognize().probes[0];
-    assert_eq!(probe.field(), "state");
+    assert!(
+        probe.field() == "state",
+        "lnd: recognize.probes[0].field differs"
+    );
     assert_eq!(probe.matches(&u("SERVER_ACTIVE")), ReplyMatch::Read(()));
     assert_eq!(probe.matches(&u("nope")), ReplyMatch::NoMatch);
     assert_eq!(
@@ -3116,7 +3227,15 @@ fn trust_roots_are_on_a_reviewed_forge_in_a_fixed_shape() {
     }
 
     // Codex r4 LOW 2: a git ref that git itself would not accept is not a trust root.
-    for bad in ["release.lock", ".hidden", "-x", "v1.", "RELEASE.LOCK"] {
+    for bad in [
+        "release.lock",
+        ".hidden",
+        "-x",
+        "v1.",
+        "RELEASE.LOCK",
+        "release..next",
+        "a..b",
+    ] {
         let url = format!("https://github.com/lightningnetwork/lnd/blob/{bad}/SECURITY.md");
         let policy = replaced(&lnd, feed, &format!("{feed}\nsecurity_policy = \"{url}\""));
         refused(
@@ -3183,34 +3302,48 @@ fn errors_never_quote_untrusted_values() {
         let shown = err.to_string();
         let debug = format!("{err:?}");
         for text in [&shown, &debug] {
-            assert!(!text.to_lowercase().contains("qzxmark"), "{text}");
-            assert!(!text.contains('\u{1b}'), "{text:?}");
-            assert!(text.contains(label), "{text} (wanted `{label}`)");
+            assert!(
+                !text.to_lowercase().contains("qzxmark"),
+                "a marker leaked (wanted `{label}`)"
+            );
+            assert!(
+                !text.contains('\u{1b}'),
+                "a control byte leaked (wanted `{label}`)"
+            );
+            assert!(text.contains(label), "wrong refusal (wanted `{label}`)");
         }
     };
     let lnd = text_of("lnd");
     let cln = text_of("core-lightning");
     let nutshell = text_of("nutshell");
-    check(catalog::load("QZXMARK\u{1b}", &lnd).unwrap_err(), "<entry>");
-    let load = |stem: &str, text: &str| catalog::load(stem, text).unwrap_err();
-    check(
-        load(
-            "lnd",
-            &replaced(&lnd, "id = \"lnd\"", "id = \"QZXMARK\\u001b[31m\""),
-        ),
-        "entry.id",
+    let load = |stem: &str, text: &str| {
+        catalog::load(stem, text).expect_err("catalog load accepted a marker case")
+    };
+    check(load("QZXMARK\u{1b}", &lnd), "<entry>");
+    // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
+    let err = load(
+        "lnd",
+        &replaced(&lnd, "id = \"lnd\"", "id = \"QZXMARK\\u001b[31m\""),
     );
-    check(
-        load(
-            "lnd",
-            &replaced(
-                &lnd,
-                "aliases = []",
-                "aliases = []\nbundles = [\"QZXMARK\\u001b\"]",
-            ),
-        ),
-        "entry.bundles[0]",
+    assert!(
+        err.message() == "line 3 has a secret shape",
+        "wrong refusal (wanted `line 3 has a secret shape`)"
     );
+    check(err, "line 3 has a secret shape");
+    // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
+    let err = load(
+        "lnd",
+        &replaced(
+            &lnd,
+            "aliases = []",
+            "aliases = []\nbundles = [\"QZXMARK\\u001b\"]",
+        ),
+    );
+    assert!(
+        err.message() == "line 7 has a secret shape",
+        "wrong refusal (wanted `line 7 has a secret shape`)"
+    );
+    check(err, "line 7 has a secret shape");
     let argv = "argv = [\"lightning-cli\", \"getinfo\"]";
     for (to, label) in [
         ("[\"QZXMARK/x\", \"getinfo\"]", "version.call.argv[0]"),
@@ -3225,17 +3358,20 @@ fn errors_never_quote_untrusted_values() {
             label,
         );
     }
-    check(
-        load(
-            "nutshell",
-            &replaced(
-                &nutshell,
-                "path = \"/v1/info\"",
-                "path = \"/QZXMARK\\u001b\"",
-            ),
+    // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
+    let err = load(
+        "nutshell",
+        &replaced(
+            &nutshell,
+            "path = \"/v1/info\"",
+            "path = \"/QZXMARK\\u001b\"",
         ),
-        "recognize.probes.path",
     );
+    assert!(
+        err.message() == "line 29 has a secret shape",
+        "wrong refusal (wanted `line 29 has a secret shape`)"
+    );
+    check(err, "line 29 has a secret shape");
     check(
         load(
             "lnd",
@@ -3247,13 +3383,16 @@ fn errors_never_quote_untrusted_values() {
         ),
         "recognize.probes.method",
     );
-    check(
-        load(
-            "lnd",
-            &replaced(&lnd, "field = \"state\"", "field = \"QZXMARK\\u001b\""),
-        ),
-        "recognize.probes.field",
+    // the secret scan runs first, so an escaped control byte is refused as a credential-shaped line before field validation
+    let err = load(
+        "lnd",
+        &replaced(&lnd, "field = \"state\"", "field = \"QZXMARK\\u001b\""),
     );
+    assert!(
+        err.message() == "line 38 has a secret shape",
+        "wrong refusal (wanted `line 38 has a secret shape`)"
+    );
+    check(err, "line 38 has a secret shape");
     let one = replaced(
         &synthetic("one-svc"),
         "images = [\"docker.io/o/one-svc\"]",
@@ -3309,8 +3448,9 @@ fn errors_never_quote_untrusted_values() {
 /// the bitcoind JSON-RPC files, nothing for the others). `None` when the reply has no
 /// such string field.
 fn recorded_reply(file: &str, envelope: &str, field: &str) -> Option<Untrusted<String>> {
-    let mut v: serde_json::Value =
-        serde_json::from_str(&read(&format!("fixtures/lab-recorded/replies/{file}"))).unwrap();
+    let path = root().join("fixtures/lab-recorded/replies").join(file);
+    let text = fs::read_to_string(path).expect("could not read a recorded reply");
+    let mut v = parse_json(&text, "a recorded reply").unwrap_or_else(|why| panic!("{why}"));
     for part in format!("{envelope}{field}").split('.') {
         v = v.get_mut(part)?.take();
     }
@@ -3380,7 +3520,10 @@ fn probes_read_the_recorded_replies() {
     // A catalog field the recorded reply does not have fails the lookup.
     let changed = replaced(&text_of("lnd"), "field = \"state\"", "field = \"status\"");
     let lnd_changed = catalog::load("lnd", &changed).unwrap();
-    assert_eq!(lnd_changed.identity_probes()[0].field(), "status");
+    assert!(
+        lnd_changed.identity_probes()[0].field() == "status",
+        "lnd: recognize.probes[0].field differs"
+    );
     assert!(
         recorded_reply(
             "lnd/state.json",
@@ -3466,7 +3609,10 @@ fn reviewed_url_exceptions_are_each_needed() {
                 .any(|r| owner_of(r) == *owner),
             "{id}: no related repo is owned by {owner}"
         );
-        assert_ne!(owner_of(&e.upstream().repo), *owner, "{id}");
+        assert!(
+            owner_of(&e.upstream().repo) != *owner,
+            "{id}: upstream.repo owner matches the exception"
+        );
     }
 }
 
@@ -3713,9 +3859,9 @@ fn a_secret_in_a_comment_is_refused() {
     let e = load_error("lnd", &in_comment);
     assert!(
         e.contains(&format!("line {} has a secret shape", lines + 1)),
-        "{e}"
+        "wrong source line for a comment token"
     );
-    assert!(!e.contains(&token[..8]), "{e}");
+    assert!(!e.contains(&token[..8]), "a comment token leaked");
     // A trailing comment on a value line, and a comment above the first line.
     refused(
         "lnd",
@@ -3728,10 +3874,16 @@ fn a_secret_in_a_comment_is_refused() {
         "line 1 has a secret shape",
     );
     let e = catalog::scan_secret_shapes(&in_comment)
-        .unwrap_err()
+        .expect_err("secret scan accepted a comment token")
         .to_string();
-    assert!(e.contains("has a secret shape"), "{e}");
-    assert!(!format!("{e:?}").contains(&token), "{e}");
+    assert!(
+        e.contains("has a secret shape"),
+        "wrong refusal for a comment token"
+    );
+    assert!(
+        !format!("{e:?}").contains(&token),
+        "the comment token leaked"
+    );
     // The same for a 40-hex string in a comment (a fingerprint is only allowed as a value).
     refused(
         "lnd",
@@ -3740,9 +3892,12 @@ fn a_secret_in_a_comment_is_refused() {
     );
     // A catalog of files refuses it too, naming the file's slug.
     let err = catalog::load_all(&[("lnd", &in_comment)])
-        .unwrap_err()
+        .expect_err("lnd: catalog load accepted a comment token")
         .to_string();
-    assert!(err.contains("lnd") && err.contains("secret shape"), "{err}");
+    assert!(
+        err.contains("lnd") && err.contains("secret shape"),
+        "lnd: wrong refusal for a comment token"
+    );
     // Plain comments are fine.
     validate(
         "lnd",
@@ -3755,7 +3910,10 @@ fn a_secret_in_a_comment_is_refused() {
 fn embedded_files_pass_the_raw_secret_scan() {
     // The text compiled into the binary is the raw file, comments included.
     for (id, text) in catalog::embedded_files() {
-        catalog::scan_secret_shapes(text).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(
+            catalog::scan_secret_shapes(text).is_ok(),
+            "{id}: secret scan failed"
+        );
     }
 }
 
@@ -3925,8 +4083,11 @@ fn credential_line_finds_every_shape() {
         let text = format!("format = 1\nid = \"x\"\n{sample}\n");
         assert_eq!(catalog::raw_credential_line(&text), 3, "{rule}");
         let in_comment = format!("{lnd}\n# {sample}\n");
-        let e = catalog::load("lnd", &in_comment).unwrap_err().to_string();
-        assert!(e.contains("has a secret shape"), "{rule}: {e}");
+        let e = catalog::load("lnd", &in_comment)
+            .err()
+            .unwrap_or_else(|| panic!("{rule}: catalog load accepted a comment token"))
+            .to_string();
+        assert!(e.contains("has a secret shape"), "{rule}: wrong refusal");
     }
     // The 40-hex comment rule needs a comment, and a 40-hex value is not a hit.
     assert_eq!(
@@ -3963,11 +4124,12 @@ fn credential_line_finds_every_shape() {
         4
     );
     // The split cases are refused by the loader too.
-    for text in [grid, spread] {
+    for (label, text) in [("grid", grid), ("spread", spread)] {
         let e = catalog::load("lnd", &format!("{lnd}{text}"))
-            .unwrap_err()
+            .err()
+            .unwrap_or_else(|| panic!("{label}: catalog load accepted a comment seed"))
             .to_string();
-        assert!(e.contains("has a secret shape"), "{e}");
+        assert!(e.contains("has a secret shape"), "{label}: wrong refusal");
     }
 
     // Clean text is clean: every embedded file, and plain comments.
@@ -4004,8 +4166,11 @@ fn a_seed_over_the_lines_of_a_string_is_refused() {
     );
     let text = replaced(&lnd, "licence = \"MIT\"", &multi);
     let e = load_error("lnd", &text);
-    assert!(e.contains("has a secret shape"), "{e}");
-    assert!(!e.contains("abandon"), "{e}");
+    assert!(
+        e.contains("has a secret shape"),
+        "wrong refusal for a multiline seed"
+    );
+    assert!(!e.contains("abandon"), "a seed word leaked");
 }
 
 #[test]
@@ -4109,7 +4274,10 @@ fn urls_follow_one_https_grammar() {
             &format!("release_feed = \"https://github.com/lightningnetwork/lnd{bad}\""),
         );
         let e = load_error("lnd", &text);
-        assert!(e.contains("upstream.release_feed"), "{bad}: {e}");
+        assert!(
+            e.contains("upstream.release_feed"),
+            "{bad}: wrong refusal for upstream.release_feed"
+        );
     }
     let slash = replaced(
         &lnd,
@@ -4218,7 +4386,8 @@ fn errors_carry_only_slug_field_and_index() {
     let marker = "qzxmark";
     let mut checked = 0usize;
     for stem in ["lnd", "core-lightning", "strfry", "bitcoin-core"] {
-        let table: Table = toml::from_str(&text_of(stem)).unwrap();
+        let table =
+            parse_table(&text_of(stem), stem).unwrap_or_else(|_| panic!("{stem}: not valid TOML"));
         let mut leaves = Vec::new();
         string_leaves(&Value::Table(table.clone()), &mut Vec::new(), &mut leaves);
         assert!(!leaves.is_empty());
@@ -4245,7 +4414,7 @@ fn errors_carry_only_slug_field_and_index() {
                     for shown in [e.to_string(), format!("{e:?}")] {
                         assert!(
                             !shown.to_lowercase().contains(marker),
-                            "{stem}: a value leaked: {shown}"
+                            "{stem}: a value leaked"
                         );
                     }
                 }
@@ -4283,18 +4452,24 @@ fn errors_carry_only_slug_field_and_index() {
         ),
     ] {
         let pairs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
-        let e = catalog::load_all(&pairs).unwrap_err();
+        let e = catalog::load_all(&pairs).expect_err("catalog load accepted a marker");
         for shown in [e.to_string(), format!("{e:?}")] {
-            assert!(!shown.to_lowercase().contains(marker), "{shown}");
+            assert!(
+                !shown.to_lowercase().contains(marker),
+                "a marker leaked (wanted {names})"
+            );
         }
-        assert!(e.to_string().contains(names), "{e}");
+        assert!(
+            e.to_string().contains(names),
+            "wrong refusal (wanted {names})"
+        );
     }
 }
 
 #[test]
 fn judge_messages_never_print_reply_text() {
     // Codex r4 MED 8: the judge's own failures name entries and indexes, never reply text.
-    let mut lnd: Table = toml::from_str(&text_of("lnd")).unwrap();
+    let mut lnd = parse_table(&text_of("lnd"), "lnd").expect("lnd: not valid TOML");
     lnd.get_mut("version")
         .unwrap()
         .as_table_mut()
@@ -4311,10 +4486,13 @@ fn judge_messages_never_print_reply_text() {
         version: "x".into(),
     }];
     let e = check_negative(&entries, &rec).unwrap_err();
-    assert!(e.contains("lnd") && e.contains("recording 0"), "{e}");
+    assert!(
+        e.contains("lnd") && e.contains("recording 0"),
+        "lnd: refusal must name recording 0"
+    );
     assert!(
         !e.contains("qzxmark") && e.contains("another service"),
-        "{e}"
+        "lnd: wrong refusal for a cross-entry reply"
     );
 }
 
@@ -4361,7 +4539,10 @@ fn seeds_in_arrays_and_split_values_are_refused() {
             .err()
             .map(ToString::to_string)
             .unwrap_or_default();
-        assert!(shown.contains("has a secret shape"), "{what}: {shown}");
+        assert!(
+            shown.contains("has a secret shape"),
+            "{what}: wrong refusal"
+        );
         assert!(!shown.contains("abandon"), "{what}: a word leaked");
     }
     // A plain wrapped sentence or an ordinary continuation is still fine.
@@ -4370,6 +4551,118 @@ fn seeds_in_arrays_and_split_values_are_refused() {
         "# note: the list is [\"a\", \"b\"] and {x: y}\n",
     ] {
         assert_eq!(catalog::raw_credential_line(clean), 0, "{clean}");
+    }
+}
+
+#[test]
+fn the_compile_guard_reads_toml_strings_as_toml_does() {
+    let hex = format!(
+        "format = 1\nnote = \"{}\\u0061{}\"\n",
+        "0".repeat(32),
+        "0".repeat(31)
+    );
+    let lnd = text_of("lnd");
+    for (label, text, expected) in [
+        (
+            "continuation",
+            "format = 1\nlicence = \"\"\"abandon ability able about above ab\\\nsent absorb abstract absurd abuse access accident\"\"\"\n",
+            3,
+        ),
+        (
+            "indented continuation",
+            "format = 1\nlicence = \"\"\"abandon ability able about above ab\\\n      sent absorb abstract absurd abuse access accident\"\"\"\n",
+            3,
+        ),
+        (
+            "CRLF continuation",
+            "format = 1\r\nlicence = \"\"\"abandon ability able about above ab\\  \r\n  sent absorb abstract absurd abuse access accident\"\"\"\r\n",
+            3,
+        ),
+        (
+            "blank line in continuation",
+            "format = 1\nlicence = \"\"\"abandon ability able about above ab\\\n\n   sent absorb abstract absurd abuse access accident\"\"\"\n",
+            4,
+        ),
+        (
+            "four-digit escape",
+            "format = 1\nnote = \"abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+        (
+            "eight-digit escape",
+            "format = 1\nnote = \"abandon ability able about above ab\\U00000073ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+        (
+            "two-digit escape",
+            "format = 1\nnote = \"abandon ability able about above ab\\x73ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+        (
+            "multiline escape",
+            "format = 1\nnote = \"\"\"abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\"\"\n",
+            2,
+        ),
+        ("hex run with escape", hex.as_str(), 2),
+        (
+            "hash in a string",
+            "format = 1\nnote = \"# abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+        (
+            "escaped quotes",
+            "format = 1\nnote = \"say \\\"hi\\\" abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+        (
+            "comment",
+            "format = 1\nnote = \"\\u0041\" # abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\n",
+            0,
+        ),
+        (
+            "literal escape",
+            "format = 1\nre = 'abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident'\n",
+            0,
+        ),
+        (
+            "literal continuation",
+            "format = 1\nre = '''abandon ability able about above ab\\\nsent absorb abstract absurd abuse access accident'''\n",
+            0,
+        ),
+        (
+            "escaped backslash",
+            "format = 1\nlicence = \"\"\"abandon ability able about above ab\\\\\nsent absorb abstract absurd abuse access accident\"\"\"\n",
+            0,
+        ),
+        ("escape control", "format = 1\nnote = \"a\\eb\"\n", 2),
+        ("backspace control", "format = 1\nnote = \"a\\bb\"\n", 2),
+        ("tab and newline", "format = 1\nnote = \"a\\tb\\nc\"\n", 0),
+        (
+            "invalid escapes",
+            "format = 1\nnote = \"\\u12 \\uD800 \\U00110000 \\xZZ \\q caf\\u00e9\"\n",
+            0,
+        ),
+        (
+            "four closing quotes",
+            "format = 1\nlicence = \"\"\"x\"\"\"\"\nnote = \"abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            3,
+        ),
+        (
+            "literal delimiters inside basic string",
+            "format = 1\nnote = \"''' abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            2,
+        ),
+    ] {
+        assert_eq!(catalog::raw_credential_line(text), expected, "{label}");
+        if expected != 0 {
+            let (_, tail) = text.split_once('\n').unwrap();
+            let err = catalog::load("lnd", &format!("{lnd}{tail}"))
+                .err()
+                .unwrap_or_else(|| panic!("{label}: catalog load accepted a secret shape"))
+                .to_string();
+            assert!(err.contains("has a secret shape"), "{label}: wrong refusal");
+            assert!(!err.contains("abandon"), "{label}: a word leaked");
+        }
     }
 }
 
@@ -4403,6 +4696,144 @@ fn a_partial_capture_cannot_make_a_bare_reply_readable() {
         re.version(&u("v26.06.9")),
         ReplyMatch::Read("26.06.9")
     ));
+}
+
+#[test]
+fn a_digits_only_reply_cannot_skip_the_permitted_majors() {
+    let cln = text_of("core-lightning");
+    let shipped_regex = r"regex = '^v(?P<version>\d+\.\d+(?:\.\d+)?(?:rc\d+)?(?:-\d+-g[0-9a-f]{7,})?(?:-modded)?)$'";
+    let text = replaced(
+        &cln,
+        shipped_regex,
+        r"regex = '^v?(?P<version>26\.06\.9|7)$'",
+    );
+    let entry = catalog::load("core-lightning", &text).unwrap();
+    let proof = match entry.identify_image(&ck(), &u("elementsproject/lightningd:v26.06.9")) {
+        ReplyMatch::Read(proof) => proof,
+        _ => panic!("the image did not identify Core Lightning"),
+    };
+    for bare in ["7", "26.06.9"] {
+        assert!(
+            !matches!(proof.read_version(&ck(), &u(bare)), VersionMatch::Read(_)),
+            "a bare reply was read: {bare}"
+        );
+    }
+    assert!(proof.read_version(&ck(), &u("v26.06.9")) == VersionMatch::Read("26.06.9"));
+    assert!(proof.read_version(&ck(), &u("v7")) == VersionMatch::Read("7"));
+}
+
+#[test]
+fn image_patterns_follow_the_runtime_grammar() {
+    for images in [
+        r#"images = ["docker.io/elementsproject//lightningd"]"#,
+        r#"images = ["docker.io/elementsproject//*"]"#,
+    ] {
+        load_refused(
+            "core-lightning",
+            r#"images = ["docker.io/elementsproject/lightningd"]"#,
+            images,
+            "image must be in normalised form",
+        );
+    }
+    let lnd = text_of("lnd");
+    catalog::load(
+        "lnd",
+        &replaced(
+            &lnd,
+            r#"images = ["docker.io/lightninglabs/lnd"]"#,
+            r#"images = ["docker.io/lightninglabs/lnd-*"]"#,
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_lab_judge_starts_from_the_compose_text() {
+    let text = read(LAB_FILE);
+    let entries = entries();
+    assert!(check_lab(&entries, &lab_services_from(&text).unwrap()).is_ok());
+    let mut lines = text
+        .lines()
+        .filter(|line| line.trim().starts_with("image: lightninglabs/lnd@"));
+    let line = lines.next().expect("the LND image line is missing");
+    assert!(
+        lines.next().is_none(),
+        "there is more than one LND image line"
+    );
+    for (label, image) in [
+        (
+            "short digest",
+            "    image: lightninglabs/lnd@sha256:00".to_string(),
+        ),
+        (
+            "upper-case path",
+            line.replace("lightninglabs/lnd", "LightningLabs/lnd"),
+        ),
+    ] {
+        let edited = text.replacen(line, &image, 1);
+        let err = check_lab(&entries, &lab_services_from(&edited).unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("{label}: the lab judge accepted an invalid image"));
+        assert!(err.contains("recognize.images"), "{label}: wrong refusal");
+        assert!(
+            !err.contains("sha256") && !err.contains("lightninglabs"),
+            "{label}: image text leaked"
+        );
+    }
+}
+
+#[test]
+fn judge_parsers_never_print_their_input() {
+    let source = read("crates/gd-core/tests/catalog.rs");
+    for (needle, expected) in [
+        (concat!("from_", "str"), 3),
+        (concat!("YamlLoader::load_from_", "str("), 1),
+        (concat!("parse::<", "Table>"), 0),
+        (concat!("parse::<", "toml"), 0),
+        (concat!("parse::<", "serde_json"), 0),
+    ] {
+        assert_eq!(source.matches(needle).count(), expected, "{needle}");
+    }
+    for helper in ["parse_table", "parse_json", "parse_yaml"] {
+        let signature = format!("fn {helper}(");
+        let (_, body) = source
+            .split_once(&signature)
+            .expect("a parser helper is missing");
+        let (body, _) = body
+            .split_once("\n}")
+            .expect("a parser helper body is missing");
+        assert!(
+            body.contains(concat!("map_err(", "|_|")),
+            "{helper}: parser errors must be redacted"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_toml_file_is_never_printed() {
+    let bad = format!("{}\n# qzxmark\n[unterminated\n", text_of("lnd"));
+    assert!(
+        matches!(parse_table(&bad, "lnd"), Err(m) if m == "lnd: not valid TOML"),
+        "wrong TOML refusal"
+    );
+    let err = validate("lnd", &bad).expect_err("validate accepted malformed TOML");
+    assert!(
+        !err.contains("qzxmark") && !err.contains("unterminated"),
+        "validate leaked TOML text"
+    );
+
+    let bad = format!(
+        "{}\n# qzxmark\n[unterminated\n",
+        read("fixtures/expected-matches.toml")
+    );
+    assert!(
+        matches!(judge_b_products_from(&bad), Err(m) if m == "fixtures/expected-matches.toml: not valid TOML"),
+        "wrong Judge B refusal"
+    );
+
+    let err = lab_services_from("services:\n  a: [\n# qzxmark\n")
+        .expect_err("the lab judge accepted malformed YAML");
+    assert!(!err.contains("qzxmark"), "the lab judge leaked YAML text");
 }
 
 #[test]
@@ -4455,20 +4886,27 @@ fn numeric_values_never_appear_in_errors() {
         "[version]\n",
         &format!("{}{}[version]\n", port("a"), port("b")),
     );
-    let e = catalog::load("strfry", &twice).unwrap_err();
+    let e = catalog::load("strfry", &twice).expect_err("strfry: duplicate port was accepted");
     for s in shown(&e) {
-        assert!(!s.contains(marker), "a port leaked: {s}");
+        assert!(!s.contains(marker), "strfry: a duplicate port leaked");
     }
-    assert!(e.to_string().contains("list the same port"), "{e}");
+    assert!(
+        e.to_string().contains("list the same port"),
+        "strfry: wrong refusal for a duplicate port"
+    );
     // The same port in two entries, and in more entries than one port may carry.
     let nut = text_of("nutshell");
     let a = replaced(&fry, "[version]\n", &format!("{}[version]\n", port("a")));
     let b = replaced(&nut, "[version]\n", &format!("{}[version]\n", port("b")));
-    let e = catalog::load_all(&[("strfry", &a), ("nutshell", &b)]).unwrap_err();
+    let e = catalog::load_all(&[("strfry", &a), ("nutshell", &b)])
+        .expect_err("shared port was accepted");
     for s in shown(&e) {
-        assert!(!s.contains(marker), "a port leaked: {s}");
+        assert!(!s.contains(marker), "a shared port leaked");
     }
-    assert!(e.to_string().contains("recognize.ports"), "{e}");
+    assert!(
+        e.to_string().contains("recognize.ports"),
+        "wrong refusal for a shared port"
+    );
     // A one-major regex that is not pinned as written: the major is derived, not printed.
     let tapd = text_of("tapd");
     let rx = "regex = '^(?P<version>0\\.\\d+\\.\\d+)$'";
@@ -4479,11 +4917,14 @@ fn numeric_values_never_appear_in_errors() {
         "regex = '^(?P<version>(?:45678)\\.\\d+\\.\\d+)$'",
     );
     let t = replaced(&t, ex, "raw = \"45678.5.1\"\nversion = \"45678.5.1\"");
-    let e = catalog::load("tapd", &t).unwrap_err();
+    let e = catalog::load("tapd", &t).expect_err("tapd: unpinned major was accepted");
     for s in shown(&e) {
-        assert!(!s.contains(marker), "a major leaked: {s}");
+        assert!(!s.contains(marker), "tapd: a major leaked");
     }
-    assert!(e.to_string().contains("must pin that major"), "{e}");
+    assert!(
+        e.to_string().contains("must pin that major"),
+        "tapd: wrong refusal for an unpinned major"
+    );
 }
 
 #[test]
@@ -4507,8 +4948,11 @@ fn the_lab_judge_uses_the_production_image_matcher() {
     let at = deeper.iter().position(|(_, id, _)| id == "lnd").unwrap();
     deeper[at].2 = "docker.io/lightninglabs/lnd-test/other".into();
     let e = check_lab(&good, &deeper).unwrap_err();
-    assert!(e.contains("matches none of recognize.images"), "{e}");
-    assert!(!e.contains("lightninglabs"), "{e}");
+    assert!(
+        e.contains("matches none of recognize.images"),
+        "lnd: wrong refusal for a deeper image path"
+    );
+    assert!(!e.contains("lightninglabs"), "lnd: image text leaked");
     // One level, as the wildcard allows, is identified.
     deeper[at].2 = "docker.io/lightninglabs/lnd-test".into();
     check_lab(&good, &deeper).unwrap();
