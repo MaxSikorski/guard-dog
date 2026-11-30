@@ -677,11 +677,27 @@ enum KeyKind {
 
 impl EndpointKey {
     /// The key of a network endpoint (host as the scanner dialled it, and port).
+    /// Each part is normalised by its own grammar: a DNS name is ASCII-lowercased, an IP
+    /// literal is stored in its canonical form, and an IPv6 zone id (after `%`, an
+    /// interface name) is kept byte for byte, case included. A bracketed host is unwrapped.
     #[must_use]
     pub fn new(host: &str, port: u16) -> Self {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let host = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            format!("ip:{ip}")
+        } else if let Some((addr, zone)) = host.split_once('%')
+            && let Ok(ip) = addr.parse::<std::net::Ipv6Addr>()
+        {
+            format!("ip:{ip}%{zone}")
+        } else {
+            format!("dns:{}", host.to_ascii_lowercase())
+        };
         Self {
             kind: KeyKind::Endpoint,
-            id: format!("ep:{}:{port}", host.to_ascii_lowercase()),
+            id: format!("ep:{host}:{port}"),
         }
     }
 
@@ -3855,14 +3871,20 @@ mod tests {
         })
     }
 
-    /// The loader's secret scan for the generated note: its whole-text guard and
-    /// the shared seed, long-hex and key-block scans on the decoded value.
-    /// IP and onion regex checks and entry validation are outside this comparison.
-    fn loader_refuses(text: &str, note: &str) -> bool {
-        credential_line(text) != 0
-            || has_seed_run(note.as_bytes())
-            || has_long_hex(note.as_bytes())
-            || has_key_block(note.as_bytes())
+    /// Does the production loader path (`scanned`, which [`load`] runs before it validates an
+    /// entry) refuse this text for one of the shared rules: seed words, long hex or a key
+    /// block? Its message names the rule when the decoded-value scan finds it, or is the
+    /// raw-text guard's own line message. IP, onion and other regex checks are outside
+    /// this comparison. Nothing here rebuilds the scan.
+    fn loader_refuses(text: &str) -> bool {
+        let Err(e) = scanned(text) else {
+            return false;
+        };
+        let raw = credential_line(text);
+        e.contains(SEED_SHAPE)
+            || e.contains("long hex")
+            || e.contains("private key block")
+            || (raw != 0 && e == format!("line {raw} has a secret shape"))
     }
 
     #[test]
@@ -3890,11 +3912,19 @@ mod tests {
                         prop_assert!(false, "generated seed TOML did not parse");
                         return Ok(());
                     };
-                    let note = parsed.get("note").and_then(Value::as_str).unwrap();
+                    prop_assert!(parsed.get("note").is_some(), "generated seed has no note");
+                    let detected = credential_line(text) != 0;
                     prop_assert!(
-                        (credential_line(text) != 0) == loader_refuses(text, note),
+                        detected == loader_refuses(text),
                         "seed build and loader disagree"
                     );
+                    if !negative {
+                        prop_assert!(detected, "the seed guard missed a spelling of the fixture");
+                        prop_assert!(
+                            loader_refuses(text),
+                            "the loader accepted a spelling of the fixture"
+                        );
+                    }
                     Ok(())
                 });
             assert!(
@@ -3908,6 +3938,12 @@ mod tests {
     fn long_hex_is_one_function_for_build_and_load() {
         let digits = "0123456789abcdef".repeat(4);
         let (left, right) = digits.split_at(25);
+        // The named case: the loader path itself refuses a plain 64-hex note, saying why.
+        let plain = Container::Basic.document(&digits);
+        assert!(
+            matches!(scanned(&plain), Err(e) if e.contains("long hex")),
+            "the loader did not refuse a plain 64-hex note as long hex"
+        );
         let control = Container::Basic.document(&format!("{left} {right}"));
         assert!(
             credential_line(&control) == 0 && scanned(&control).is_ok(),
@@ -3922,11 +3958,19 @@ mod tests {
                         prop_assert!(false, "generated long-hex TOML did not parse");
                         return Ok(());
                     };
-                    let note = parsed.get("note").and_then(Value::as_str).unwrap();
+                    prop_assert!(parsed.get("note").is_some(), "generated hex has no note");
+                    let detected = credential_line(text) != 0;
                     prop_assert!(
-                        (credential_line(text) != 0) == loader_refuses(text, note),
+                        detected == loader_refuses(text),
                         "hex build and loader disagree"
                     );
+                    if !negative {
+                        prop_assert!(detected, "the hex guard missed a 64-hex spelling");
+                        prop_assert!(
+                            loader_refuses(text),
+                            "the loader accepted a 64-hex spelling"
+                        );
+                    }
                     Ok(())
                 });
             assert!(

@@ -87,6 +87,15 @@ const RECORDED_PROBES: [(&str, &str, &str); 4] = [
     ("strfry", "strfry/nip11.json", ""),
 ];
 
+/// Where each lab service's recorded version reply lives: (entry id, file, envelope).
+const RECORDED_VERSIONS: [(&str, &str, &str); 5] = [
+    ("bitcoin-core", "bitcoind/getnetworkinfo.json", "result."),
+    ("core-lightning", "cln/getinfo.json", ""),
+    ("lnd", "lnd/versioner-version.json", ""),
+    ("nutshell", "nutshell/info.json", ""),
+    ("strfry", "strfry/nip11.json", ""),
+];
+
 const LAB_FILE: &str = "lab/compose.yml";
 
 fn root() -> PathBuf {
@@ -486,7 +495,24 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                 ));
             }
         };
-        if proof.read_version(&key, &u(&r.raw)) != VersionMatch::Read(r.version.as_str()) {
+        // The version reply comes from the recorded file, read at the field the loaded entry
+        // names; the manifest's `raw` is only compared with it, never read as the reply.
+        let field = e.version_call().call().field();
+        let (_, vfile, venvelope) = RECORDED_VERSIONS
+            .iter()
+            .find(|(owner, _, _)| *owner == id)
+            .ok_or(format!(
+                "recording {n} ({id}): no recorded version reply file"
+            ))?;
+        let reply = recorded_reply(vfile, venvelope, field).ok_or(format!(
+            "{id}: recording {n}: the recorded reply has no string field `{field}`"
+        ))?;
+        if reply.expose_untrusted() != &r.raw {
+            return Err(format!(
+                "{id}: recording {n}: the recorded reply's field `{field}` differs from the manifest's reported value"
+            ));
+        }
+        if proof.read_version(&key, &reply) != VersionMatch::Read(r.version.as_str()) {
             // Never the reply or the versions: only the service and the id.
             return Err(format!(
                 "{id}: the loaded entry on the recording {n} reply does not give the version the lab recorded"
@@ -825,6 +851,38 @@ fn version_regexes_read_the_lab_recordings() {
 }
 
 #[test]
+fn the_recording_judge_reads_the_named_field() {
+    // Codex catalog r9 MEDIUM 2: the judge reads the recorded reply at the entry's own
+    // `[version.call].field`; a field that is not in the reply cannot be certified.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let good = entries();
+    assert!(
+        check_recordings(&good, &rec).is_ok(),
+        "the shipped entry was refused"
+    );
+    let mut bad = good;
+    bad.get_mut("core-lightning")
+        .unwrap()
+        .get_mut("version")
+        .unwrap()
+        .get_mut("call")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("field".into(), Value::String("missing".into()));
+    let n = rec.iter().position(|r| r.service == "cln").unwrap();
+    let Err(e) = check_recordings(&bad, &rec) else {
+        panic!("the judge certified a version field that is not in the reply");
+    };
+    assert!(
+        e == format!(
+            "core-lightning: recording {n}: the recorded reply has no string field `missing`"
+        ),
+        "wrong refusal for a missing field"
+    );
+}
+
+#[test]
 fn the_recordings_judge_asks_the_loaded_entry() {
     let good = entries();
     let manifest = read("fixtures/lab-recorded/manifest.toml");
@@ -846,7 +904,6 @@ fn the_recordings_judge_asks_the_loaded_entry() {
             Value::String(r"^v?(?P<version>26\.06\.9|7)$".into()),
         );
     let n = rec.iter().position(|r| r.service == "cln").unwrap();
-    rec[n].raw = "7".into();
     rec[n].version = "7".into();
     let Err(e) = check_recordings(&changed, &rec) else {
         panic!("judge accepted a reply the loaded entry refuses");
@@ -2185,6 +2242,45 @@ fn ck() -> EndpointKey {
 /// The key of the one endpoint the tests observe.
 fn ep() -> EndpointKey {
     EndpointKey::new("host-a.test", 7777)
+}
+
+#[test]
+fn endpoint_keys_keep_ipv6_zone_ids_exact() {
+    // Codex catalog r9 MEDIUM 1: a zone id (an interface name) is case-sensitive.
+    let key = |h: &str| EndpointKey::new(h, 7777);
+    assert!(
+        key("fe80::1%labA") != key("fe80::1%laba"),
+        "zone ids were case folded"
+    );
+    assert!(
+        key("[fe80::1%labA]") != key("[fe80::1%laba]"),
+        "bracketed zone ids were case folded"
+    );
+    // Controls: the address and a DNS name fold, the zone does not.
+    assert!(key("FE80::1%labA") == key("fe80::1%labA"));
+    assert!(key("[FE80::1%labA]") == key("fe80::1%labA"));
+    assert!(EndpointKey::new("Example.COM", 443) == EndpointKey::new("example.com", 443));
+    assert!(EndpointKey::new("example.com", 443) != EndpointKey::new("example.com", 444));
+    // IPv4-mapped IPv6: today's behaviour, pinned so it cannot drift.
+    assert!(key("::FFFF:127.0.0.1") == key("::ffff:127.0.0.1"));
+    assert!(key("::ffff:127.0.0.1") != key("127.0.0.1"));
+    // The reported scenario: a strfry proof made for the `labA` endpoint does not read
+    // a reply from the `laba` endpoint.
+    let cat = catalog::embedded().unwrap();
+    let fry = cat.get("strfry").unwrap();
+    let a = key("fe80::1%labA");
+    let b = key("fe80::1%laba");
+    let ReplyMatch::Read(proof) =
+        fry.identify_endpoint(&a, &[u("git+https://github.com/hoytech/strfry.git")])
+    else {
+        panic!("strfry was not identified");
+    };
+    assert!(proof.read_version(&a, &u("1.1.2")).read().is_some());
+    assert!(
+        proof.read_version(&b, &u("1.1.2"))
+            == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "a proof for one zone read a reply from another"
+    );
 }
 
 /// The proof of identity for an entry, from its probe reply; panics when it is not `Read`.
@@ -3566,6 +3662,9 @@ fn errors_never_quote_untrusted_values() {
 /// catalog entry; this adapter only knows the protocol's own envelope (`result.` for
 /// the bitcoind JSON-RPC files, nothing for the others). `None` when the reply has no
 /// such string field.
+///
+/// The judge's only field extractor until the scanner's production extractor exists; then
+/// the judge must call that instead.
 fn recorded_reply(file: &str, envelope: &str, field: &str) -> Option<Untrusted<String>> {
     let path = root().join("fixtures/lab-recorded/replies").join(file);
     let text = fs::read_to_string(path).expect("could not read a recorded reply");
