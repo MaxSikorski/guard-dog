@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 use gd_core::Untrusted;
 use gd_core::catalog::{
     self, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS, Pattern,
-    READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Unreadable, VersionMatch,
-    normalise_image,
+    READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source, Unreadable,
+    VersionMatch, normalise_image,
 };
 use regex::Regex;
 use toml::{Table, Value};
@@ -80,6 +80,13 @@ const LAB_SERVICES: [(&str, &str); 5] = [
     ("nutshell", "nutshell"),
 ];
 
+const RECORDED_PROBES: [(&str, &str, &str); 4] = [
+    ("bitcoin-core", "bitcoind/getnetworkinfo.json", "result."),
+    ("lnd", "lnd/state.json", ""),
+    ("nutshell", "nutshell/info.json", ""),
+    ("strfry", "strfry/nip11.json", ""),
+];
+
 const LAB_FILE: &str = "lab/compose.yml";
 
 fn root() -> PathBuf {
@@ -94,7 +101,7 @@ fn read(rel: &str) -> String {
 fn catalog_inventory(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let metadata = fs::symlink_metadata(dir).map_err(|_| "could not inspect catalog/")?;
     if !metadata.is_dir() {
-        return Err("catalog/ holds something that is not a regular file".into());
+        return Err("catalog/ is not a real folder".into());
     }
     let mut files = Vec::new();
     for item in fs::read_dir(dir).map_err(|_| "could not list catalog/")? {
@@ -415,14 +422,15 @@ fn lab_id(service: &str) -> Option<&'static str> {
         .map(|(_, id)| *id)
 }
 
-/// Every recorded reply has a mapped lab service, an entry, and a regex that
-/// gives the recorded version; every lab service has a recording (no silent skip).
+/// Every recorded reply has a mapped lab service and a loaded entry that
+/// identifies it and reads the recorded version. Every lab service has a recording.
 fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Result<(), String> {
     for (svc, _) in LAB_SERVICES {
         if !rec.iter().any(|r| r.service == svc) {
             return Err(format!("lab service `{svc}` has no recorded reply"));
         }
     }
+    let lab = lab_services();
     // Manifest text is never printed: only the recording's index and trusted slugs.
     for (n, r) in rec.iter().enumerate() {
         let id =
@@ -435,12 +443,53 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
         let entry = entries
             .get(id)
             .ok_or(format!("recorded service `{id}` has no catalog entry"))?;
-        let re = version_regex(table(entry, "version", id)?)?;
-        let got = extract(&re, &r.raw);
-        if got.as_deref() != Some(r.version.as_str()) {
+        let e = loaded_entry(id, entry)?;
+        let (proof, key) = match e.version_call().source() {
+            Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
+                let missing = || {
+                    format!(
+                        "recording {n} ({id}): the recorded probe reply does not identify the entry"
+                    )
+                };
+                let (_, file, envelope) = RECORDED_PROBES
+                    .iter()
+                    .find(|(owner, _, _)| *owner == id)
+                    .ok_or_else(missing)?;
+                let replies = e
+                    .identity_probes()
+                    .iter()
+                    .map(|probe| recorded_reply(file, envelope, probe.field()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(missing)?;
+                let key = ep();
+                let ReplyMatch::Read(proof) = e.identify_endpoint(&key, &replies) else {
+                    return Err(missing());
+                };
+                (proof, key)
+            }
+            Source::ImageLabel | Source::Cli => {
+                let missing =
+                    || format!("recording {n} ({id}): the lab image does not identify the entry");
+                let (_, _, image) = lab
+                    .iter()
+                    .find(|(svc, _, _)| *svc == r.service)
+                    .ok_or_else(missing)?;
+                let key = ck();
+                let ReplyMatch::Read(proof) = e.identify_image(&key, &u(image)) else {
+                    return Err(missing());
+                };
+                (proof, key)
+            }
+            Source::PlatformManifest => {
+                return Err(format!(
+                    "recording {n} ({id}): no lab evidence for this version source"
+                ));
+            }
+        };
+        if proof.read_version(&key, &u(&r.raw)) != VersionMatch::Read(r.version.as_str()) {
             // Never the reply or the versions: only the service and the id.
             return Err(format!(
-                "{id}: the regex on the recording {n} reply does not give the version the lab recorded"
+                "{id}: the loaded entry on the recording {n} reply does not give the version the lab recorded"
             ));
         }
     }
@@ -450,6 +499,9 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
 /// No entry's version regex or probe pattern may match another entry's recorded or real
 /// example reply. Advisory-derived examples (`source_kind = "advisory"`) are left out: they
 /// were never sent by a product, so only recorded replies count as the other side.
+/// Rebuilding a pattern without permitted majors can only over-report: it matches
+/// a superset of what the loaded entry reads. Loaded entries expose version reads
+/// through identity proofs, with no public pattern accessor.
 fn check_negative(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Result<(), String> {
     let mut raws: Vec<(String, String)> =
         rec.iter().map(|r| (r.id.clone(), r.raw.clone())).collect();
@@ -773,6 +825,41 @@ fn version_regexes_read_the_lab_recordings() {
 }
 
 #[test]
+fn the_recordings_judge_asks_the_loaded_entry() {
+    let good = entries();
+    let manifest = read("fixtures/lab-recorded/manifest.toml");
+    let mut rec = recordings(&manifest);
+    assert!(
+        check_recordings(&good, &rec).is_ok(),
+        "judge refused the recorded lab"
+    );
+    let mut changed = good;
+    changed
+        .get_mut("core-lightning")
+        .unwrap()
+        .get_mut("version")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "regex".into(),
+            Value::String(r"^v?(?P<version>26\.06\.9|7)$".into()),
+        );
+    let n = rec.iter().position(|r| r.service == "cln").unwrap();
+    rec[n].raw = "7".into();
+    rec[n].version = "7".into();
+    let Err(e) = check_recordings(&changed, &rec) else {
+        panic!("judge accepted a reply the loaded entry refuses");
+    };
+    assert!(
+        e == format!(
+            "core-lightning: the loaded entry on the recording {n} reply does not give the version the lab recorded"
+        ),
+        "core-lightning: wrong refusal for recording {n}"
+    );
+}
+
+#[test]
 fn version_regexes_do_not_match_other_services_replies() {
     let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
     check_negative(&entries(), &rec).unwrap();
@@ -783,9 +870,21 @@ fn version_regexes_read_other_forms_of_the_same_product() {
     // Forms with no recorded reply yet (the entries say so in `todo`). These are
     // written here, not recorded: they pin that the regexes are not too narrow
     // and that look-alikes (a fork, a modded build) are not read as the product.
-    let all = entries();
-    let core = version_regex(all["bitcoin-core"]["version"].as_table().unwrap()).unwrap();
-    for (raw, want) in [
+    let all = catalog::embedded().unwrap();
+    let core = all.get("bitcoin-core").unwrap();
+    let key = ep();
+    let ReplyMatch::Read(core) = core.identify_endpoint(
+        &key,
+        &[recorded_reply(
+            "bitcoind/getnetworkinfo.json",
+            "result.",
+            core.identity_probes()[0].field(),
+        )
+        .unwrap()],
+    ) else {
+        panic!("bitcoin-core: recorded reply did not identify the product");
+    };
+    for (n, (raw, want)) in [
         ("/Satoshi:32.1.0/", Some("32.1")),
         ("/Satoshi:28.1.0/", Some("28.1")),
         ("/Satoshi:0.21.1/", Some("0.21.1")),
@@ -793,11 +892,22 @@ fn version_regexes_read_other_forms_of_the_same_product() {
         ("/Satoshi:0.21.0rc1/", None),
         ("/Satoshi:28.1.0/Knots:20250305/", None),
         ("/Satoshi:28.1.0/Satoshi:1/", None),
-    ] {
-        assert_eq!(extract(&core, raw).as_deref(), want, "core {raw}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            core.read_version(&key, &u(raw)).read() == want,
+            "bitcoin-core: wrong read for case {n}"
+        );
     }
-    let cln = version_regex(all["core-lightning"]["version"].as_table().unwrap()).unwrap();
-    for (raw, want) in [
+    let cln = all.get("core-lightning").unwrap();
+    let key = ck();
+    let ReplyMatch::Read(cln) = cln.identify_image(&key, &u("elementsproject/lightningd:v26.06.9"))
+    else {
+        panic!("core-lightning: lab image did not identify the product");
+    };
+    for (n, (raw, want)) in [
         ("v26.06.9", Some("26.06.9")),
         ("v24.11", Some("24.11")),
         ("v24.11.1", Some("24.11.1")),
@@ -809,8 +919,14 @@ fn version_regexes_read_other_forms_of_the_same_product() {
             "v24.08.2-12-gabcdef0-modded",
             Some("24.08.2-12-gabcdef0-modded"),
         ),
-    ] {
-        assert_eq!(extract(&cln, raw).as_deref(), want, "cln {raw}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            cln.read_version(&key, &u(raw)).read() == want,
+            "core-lightning: wrong read for case {n}"
+        );
     }
 }
 
@@ -1690,8 +1806,9 @@ fn broken_cross_checks_are_refused() {
     let Err(e) = check_recordings(&bad, &rec) else {
         panic!("the judge accepted a different recorded version");
     };
+    // r9: the loaded entry refuses a regex that misreads its own example first
     assert!(
-        e.contains("does not give the version the lab recorded") && !e.contains("32.1"),
+        e == "bitcoin-core: the entry does not load" && !e.contains("32.1"),
         "bitcoin-core: wrong or unredacted error for a different recorded version"
     );
 
@@ -3467,38 +3584,14 @@ fn probes_read_the_recorded_replies() {
     // which the probe calls today (K1 moves the probe to REST).
     let cat = catalog::embedded().unwrap();
     let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
-    // (id, probe reply file, version reply file, envelope, expected version)
-    let cases = [
-        (
-            "lnd",
-            "lnd/state.json",
-            "lnd/versioner-version.json",
-            "",
-            "0.21.6-beta",
-        ),
-        (
-            "strfry",
-            "strfry/nip11.json",
-            "strfry/nip11.json",
-            "",
-            "1.1.2-148-g4cd3cf6",
-        ),
-        (
-            "nutshell",
-            "nutshell/info.json",
-            "nutshell/info.json",
-            "",
-            "0.21.0",
-        ),
-        (
-            "bitcoin-core",
-            "bitcoind/getnetworkinfo.json",
-            "bitcoind/getnetworkinfo.json",
-            "result.",
-            "32.1",
-        ),
-    ];
-    for (id, probe_file, version_file, envelope, expected) in &cases {
+    for (id, probe_file, envelope) in RECORDED_PROBES {
+        let (version_file, expected) = match id {
+            "bitcoin-core" => (probe_file, "32.1"),
+            "lnd" => ("lnd/versioner-version.json", "0.21.6-beta"),
+            "nutshell" => (probe_file, "0.21.0"),
+            "strfry" => (probe_file, "1.1.2-148-g4cd3cf6"),
+            _ => panic!("unexpected recorded probe"),
+        };
         let e = cat.get(id).unwrap();
         let missing = format!("{id}: the recorded reply has no field named by the catalog");
         let probe_field = e.identity_probes()[0].field();
@@ -3513,9 +3606,9 @@ fn probes_read_the_recorded_replies() {
             proof.read_version(&ep(), &version_reply) == VersionMatch::Read(expected),
             "{id}: the recorded version reply did not give the expected version"
         );
-        let manifest = rec.iter().find(|r| r.id == *id).unwrap();
+        let manifest = rec.iter().find(|r| r.id == id).unwrap();
         assert!(
-            manifest.version == *expected,
+            manifest.version == expected,
             "{id}: the manifest version differs from the expected one"
         );
     }
@@ -4021,6 +4114,162 @@ const WORDS: [&str; 12] = [
     "abuse", "access", "accident",
 ];
 
+const TRAILING_PERIOD_SEED: &str = "format = 1\nsummary = \"abandon ability able about above absent  absorb abstract absurd abuse access accident.\"\n";
+
+#[test]
+fn the_seed_rule_reads_runs_the_way_the_loader_did() {
+    let phrase = WORDS.join(" ");
+    let note = |s: &str| format!("format = 1\nnote = \"{s}\"\n");
+    let title = WORDS.map(|w| format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..]));
+    let numbered = WORDS
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let punctuation = if i % 2 == 0 { ')' } else { '.' };
+            format!("{}{punctuation} {w}", i + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut dotted = WORDS;
+    dotted[5] = "absent.";
+    let mut broken = WORDS;
+    broken[4] = "x.y.z";
+    for (label, text, line) in [
+        ("trailing period", TRAILING_PERIOD_SEED.to_string(), 2),
+        ("equals", note(&format!("seed={phrase}")), 2),
+        ("leading period", note(&format!("x.{phrase}")), 2),
+        ("parentheses", note(&format!("({phrase})")), 2),
+        ("trailing suffix", note(&format!("{phrase}.x")), 2),
+        ("title case", note(&title.join(" ")), 2),
+        ("uppercase", note(&phrase.to_ascii_uppercase()), 2),
+        ("numbering", note(&numbered), 2),
+        ("raw whitespace", note(&WORDS.join("  \t\u{3000}")), 2),
+        ("escaped newline", note(&WORDS.join(r"\n")), 2),
+        ("continuation", "format = 1\nnote = \"\"\"abandon ability able about above absent \\\n    absorb abstract absurd abuse access accident.\"\"\"\n".to_string(), 3),
+        ("leading hyphen", note(&format!("x-{phrase}")), 0),
+        ("trailing hyphen", note(&format!("{phrase}-x")), 0),
+        ("period after first word", note(&format!("abandon. {}", WORDS[1..].join(" "))), 0),
+        ("period after sixth word", note(&dotted.join(" ")), 0),
+        ("broken word", note(&broken.join(" ")), 0),
+        ("prose", note("Read the docs. Then check every field against the vendor release notes before merging"), 0),
+        ("umbrelos", "format = 1\ntodo = [\"confirm the project's own one-liner\", \"money: true because umbrelOS hosts the apps that hold the keys. Its advisory\"]\n".to_string(), 0),
+    ] {
+        assert_eq!(catalog::raw_credential_line(&text), line, "wrong seed guard line for {label}");
+        let result = catalog::scan_secret_shapes(&text);
+        if line == 0 {
+            assert!(result.is_ok(), "seed loader refused {label}");
+        } else {
+            assert!(matches!(result, Err(e) if e.to_string().contains("seed-phrase-like words")), "wrong seed refusal for {label}");
+        }
+    }
+}
+
+#[test]
+fn a_key_block_header_may_be_split_by_any_whitespace() {
+    const K: &str = "-----";
+    for (i, (text, line)) in [
+        (
+            format!("format = 1\nnote = \"\"\"{K}BEGIN RSA\nPRIVATE KEY\"\"\"\n"),
+            3,
+        ),
+        (
+            format!("format = 1\nnote = \"{K}BEGIN OPENSSH PRIVATE\\u00A0KEY\"\n"),
+            2,
+        ),
+        (
+            format!("format = 1\nnote = \"{K}BEGIN\tEC PRIVATE  KEY\"\n"),
+            2,
+        ),
+        (format!("format = 1\nnote = \"{K}BEGIN PUBLIC KEY\"\n"), 0),
+        (
+            format!("format = 1\nnote = \"{K}BEGIN RSA PRIVATEKEY\"\n"),
+            0,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            catalog::raw_credential_line(&text),
+            line,
+            "wrong key block guard line for case {i}"
+        );
+        let result = catalog::scan_secret_shapes(&text);
+        if line == 0 {
+            assert!(result.is_ok(), "key block loader refused case {i}");
+        } else {
+            assert!(
+                matches!(result, Err(e) if e.to_string().contains("private key block")),
+                "wrong key block refusal for case {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_caller_supplied_name_never_reaches_an_error() {
+    let lnd = text_of("lnd");
+    let copy = |name: &str| replaced(&lnd, "id = \"lnd\"", &format!("id = \"{name}\""));
+    let quiet_copy = |name: &str| {
+        replaced(
+            &copy(name),
+            "feeds = [{ kind = \"atom\", url = \"https://security.lightning.engineering/feed.xml\" }]",
+            "feeds = []",
+        )
+    };
+    let name = "a".repeat(40);
+    let Err(e) = catalog::load(&name, &copy(&name)) else {
+        panic!("accepted a caller name with a secret shape");
+    };
+    assert!(
+        !e.to_string().contains(&name),
+        "Display leaked the caller name"
+    );
+    assert!(
+        !format!("{e:?}").contains(&name),
+        "Debug leaked the caller name"
+    );
+    assert!(
+        e.to_string().starts_with("<entry>: "),
+        "wrong redacted entry prefix"
+    );
+
+    let tapd = text_of("tapd");
+    let t = replaced(&tapd, "id = \"tapd\"", "id = \"zz-new\"");
+    let Err(e) = catalog::load_all(&[("zz-new", &t), ("zz-new", &t)]) else {
+        panic!("accepted a duplicate caller name");
+    };
+    assert!(
+        e.to_string() == "<entry>: the file is listed twice",
+        "wrong duplicate entry error"
+    );
+    assert!(
+        !format!("{e:?}").contains("zz-new"),
+        "Debug leaked the duplicate name"
+    );
+
+    let Err(e) = catalog::load_all(&[("lnd", &lnd), ("zz-copy", &quiet_copy("zz-copy"))]) else {
+        panic!("accepted a duplicate display name");
+    };
+    assert!(
+        e.to_string() == "display name of `<entry>` is the same as `lnd`'s (compared without case)",
+        "wrong duplicate display name error"
+    );
+    let debug = format!("{e:?}");
+    assert!(
+        !debug.contains("zz-copy") && debug.contains("lnd"),
+        "wrong names in Debug"
+    );
+
+    let Err(e) = catalog::load_all(&[("lnd", &lnd), ("lnd", &lnd)]) else {
+        panic!("accepted a duplicate inventory name");
+    };
+    assert!(
+        e.to_string() == "lnd: the file is listed twice",
+        "wrong inventory duplicate error"
+    );
+}
+
 #[test]
 fn credential_line_splits_words_on_unicode_whitespace() {
     for (i, (separator, expected)) in [
@@ -4107,10 +4356,10 @@ fn credential_samples() -> Vec<(&'static str, String)> {
         ("T12 onion", format!("k = \"abc{}\"", ".onion")),
         ("T12 onion upper", format!("k = \"abc{}\"", ".ONION")),
         ("T13 rune", format!("k = \"{}\"", "xY7".repeat(14))),
-        ("W1 seed", format!("k = \"{words}\"")),
-        ("W2 seed in a comment", format!("# {}", WORDS.join(", "))),
+        ("S seed", format!("k = \"{words}\"")),
+        ("S seed in a comment", format!("# {}", WORDS.join(", "))),
         (
-            "W2 JSON seed array",
+            "S JSON seed array",
             format!(
                 "x = '{{\"cipher_seed_mnemonic\":[{}]}}'",
                 WORDS.map(|w| format!("\"{w}\"")).join(",")
@@ -4817,19 +5066,30 @@ fn catalog_examples_use_the_final_version_pattern() {
 fn catalog_inventory_refuses_symlinks() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("catalog-inventory-{}", std::process::id()));
+    let link = dir.with_file_name(format!("catalog-inventory-{}-link", std::process::id()));
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).expect("could not create catalog test directory");
-    fs::copy(
-        root().join("catalog/core-lightning.toml"),
-        dir.join("core-lightning.toml"),
-    )
-    .expect("could not copy catalog test file");
-    std::os::unix::fs::symlink("core-lightning.toml", dir.join("linked.toml"))
+    fs::write(dir.join("plain.toml"), "format = 1\n").expect("could not write catalog test file");
+    let plain = catalog_inventory(&dir);
+    std::os::unix::fs::symlink("plain.toml", dir.join("linked.toml"))
         .expect("could not create catalog test symlink");
     let result = catalog_inventory(&dir);
-    fs::remove_dir_all(&dir).expect("could not clean up catalog test directory");
+    std::os::unix::fs::symlink(&dir, &link).expect("could not create catalog folder symlink");
+    let linked_dir = catalog_inventory(&link);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        matches!(plain, Ok(items) if items.len() == 1 && items[0].0 == "plain"),
+        "catalog inventory did not list the regular file"
+    );
     assert!(
         matches!(result, Err(e) if e == "catalog/ holds something that is not a regular file"),
         "catalog inventory did not refuse the symlink"
+    );
+    assert!(
+        matches!(linked_dir, Err(e) if e == "catalog/ is not a real folder"),
+        "catalog inventory gave the wrong error for a folder symlink"
     );
 }
 

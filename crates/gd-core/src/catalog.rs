@@ -25,7 +25,7 @@ use toml::{Table, Value};
 
 use crate::Untrusted;
 use crate::catalog_files::FILES;
-use crate::catalog_scan::credential_line;
+use crate::catalog_scan::{credential_line, has_key_block, has_long_hex, has_seed_run};
 
 /// The 1-based line of the first credential-shaped text in `text` (comments
 /// included, a secret split across comment lines too), or 0 when there is none.
@@ -172,12 +172,19 @@ pub const MAX_REPLY: usize = 256;
 
 // ---------- errors ----------
 
+fn shown(name: &str) -> &str {
+    if FILES.iter().any(|(id, _)| *id == name) {
+        name
+    } else {
+        "<entry>"
+    }
+}
+
 /// Why an entry, or the catalog as a whole, was refused.
 ///
 /// One redaction rule: the `Display` and `Debug` of every loader error carry
-/// only the file slug, entry ids taken from validated file names, field paths
-/// built from `KNOWN_KEYS`, item indexes, line numbers and fixed text; never a
-/// value from an entry.
+/// only inventory ids (`<entry>` for any other name), field paths built from
+/// `KNOWN_KEYS`, item indexes, line numbers and fixed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogError {
     entry: Option<String>,
@@ -187,8 +194,7 @@ pub struct CatalogError {
 impl CatalogError {
     fn entry(name: &str, message: String) -> Self {
         Self {
-            // `name` comes from the caller: only a slug is ever shown.
-            entry: Some(if is_slug(name) { name } else { "<entry>" }.to_string()),
+            entry: Some(shown(name).to_string()),
             message,
         }
     }
@@ -1679,13 +1685,20 @@ fn port_number(n: i64) -> Option<u16> {
 
 // ---------- fixed regexes ----------
 
+const SEED_SHAPE: &str = "12 or more seed-phrase-like words";
+
+enum Shape<T> {
+    Regex(T),
+    Shared(fn(&[u8]) -> bool),
+}
+
 /// Regexes the loader itself uses, compiled once. A failure to compile one is
 /// reported as an error, never a panic.
 struct Fixed {
     inline_flags: Regex,
     host_like: Regex,
     forty_hex: Regex,
-    shapes: Vec<(&'static str, Regex)>,
+    shapes: Vec<(&'static str, Shape<Regex>)>,
 }
 
 static FIXED: LazyLock<Result<Fixed, String>> = LazyLock::new(|| {
@@ -1697,36 +1710,38 @@ fn fixed() -> R<&'static Fixed> {
 }
 
 fn build_fixed() -> Result<Fixed, regex::Error> {
-    let shapes: [(&'static str, &str); 15] = [
+    use Shape::{Regex as Pattern, Shared};
+    let shapes: [(&'static str, Shape<&str>); 15] = [
         (
             "extended key (xpub/xprv family)",
-            r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}",
+            Pattern(r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}"),
         ),
-        ("nsec", r"nsec1[02-9ac-hj-np-z]{20,}"),
-        (
-            "12 or more seed-phrase-like words",
-            r"\b[a-z]{3,8}(?: [a-z]{3,8}){11,}\b",
-        ),
-        ("long hex (macaroon, key or hash)", r"[0-9a-fA-F]{64,}"),
-        ("base64 macaroon", r"Ag[EF][A-Za-z0-9+/_=-]{30,}"),
-        ("onion address", r"(?i)\.onion\b"),
-        ("private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY"),
-        ("Lightning invoice", r"\bln(?:bc|tb|bcrt)[0-9]"),
-        ("Cashu token", r"\bcashu[AB][A-Za-z0-9_-]{10,}"),
+        ("nsec", Pattern(r"nsec1[02-9ac-hj-np-z]{20,}")),
+        (SEED_SHAPE, Shared(has_seed_run)),
+        ("long hex (macaroon, key or hash)", Shared(has_long_hex)),
+        ("base64 macaroon", Pattern(r"Ag[EF][A-Za-z0-9+/_=-]{30,}")),
+        ("onion address", Pattern(r"(?i)\.onion\b")),
+        ("private key block", Shared(has_key_block)),
+        ("Lightning invoice", Pattern(r"\bln(?:bc|tb|bcrt)[0-9]")),
+        ("Cashu token", Pattern(r"\bcashu[AB][A-Za-z0-9_-]{10,}")),
         (
             "GitHub token",
-            r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}",
+            Pattern(r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"),
         ),
-        ("AWS access key", r"\bAKIA[0-9A-Z]{16}\b"),
-        ("API key (sk-)", r"\bsk-[A-Za-z0-9_-]{20,}"),
-        ("IPv4 address", r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
-        ("IPv6 candidate", r"[0-9A-Fa-f:]{2,}"),
+        ("AWS access key", Pattern(r"\bAKIA[0-9A-Z]{16}\b")),
+        ("API key (sk-)", Pattern(r"\bsk-[A-Za-z0-9_-]{20,}")),
+        ("IPv4 address", Pattern(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")),
+        ("IPv6 candidate", Pattern(r"[0-9A-Fa-f:]{2,}")),
         // A rune or other high-entropy token: only when it mixes cases and digits.
-        ("high-entropy token", r"[A-Za-z0-9+=_-]{40,}"),
+        ("high-entropy token", Pattern(r"[A-Za-z0-9+=_-]{40,}")),
     ];
     let mut compiled = Vec::new();
-    for (name, pattern) in shapes {
-        compiled.push((name, Regex::new(pattern)?));
+    for (name, shape) in shapes {
+        let shape = match shape {
+            Pattern(pattern) => Pattern(Regex::new(pattern)?),
+            Shared(scan) => Shared(scan),
+        };
+        compiled.push((name, shape));
     }
     Ok(Fixed {
         inline_flags: Regex::new(r"\(\?[a-zA-Z-]+[:)]")?,
@@ -2321,8 +2336,17 @@ fn is_fingerprint_path(path: &str) -> bool {
 }
 
 /// The first secret shape in `s`, by name. The 40-hex shape is left to the caller.
-fn shape_hit(fx: &Fixed, s: &str) -> Option<&'static str> {
-    for (name, re) in &fx.shapes {
+fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> {
+    for (name, shape) in &fx.shapes {
+        let re = match shape {
+            Shape::Regex(re) => re,
+            Shape::Shared(scan) => {
+                if include_shared && scan(s.as_bytes()) {
+                    return Some(name);
+                }
+                continue;
+            }
+        };
         for m in re.find_iter(s) {
             let flagged = match *name {
                 "IPv6 candidate" => is_public_ipv6(m.as_str()),
@@ -2357,14 +2381,8 @@ fn no_secret_shapes(t: &Table) -> R<()> {
         collect_strings(&key_label(k), v, 0, &mut all)?;
     }
     for (path, s) in all {
-        if let Some(name) = shape_hit(fx, &s) {
+        if let Some(name) = shape_hit(fx, &s, true) {
             return Err(format!("{path} has a secret shape: {name}"));
-        }
-        // A seed written over several lines of a string: every run of whitespace,
-        // newlines included, becomes one space, then the seed shape runs again.
-        let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        if flat != s && shape_hit(fx, &flat).is_some() {
-            return Err(format!("{path} has a secret shape: seed phrase over lines"));
         }
         if fx.forty_hex.is_match(&s) && !is_fingerprint_path(&path) {
             return Err(format!(
@@ -2384,7 +2402,7 @@ fn raw_secret_shapes(text: &str) -> R<()> {
     let fx = fixed()?;
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
-        if shape_hit(fx, line).is_some() {
+        if shape_hit(fx, line, false).is_some() {
             return Err(format!("line {n} has a secret shape"));
         }
         if let Some((_, comment)) = line.split_once('#')
@@ -2393,8 +2411,8 @@ fn raw_secret_shapes(text: &str) -> R<()> {
             return Err(format!("line {n} has a secret shape"));
         }
     }
-    // One implementation of the comment stream, shared with the compile-time
-    // guard in `catalog_files.rs`.
+    // The shared guard covers seed runs, long hex and key blocks on the raw
+    // text as well as the decoded view and comment stream.
     let n = credential_line(text);
     if n != 0 {
         return Err(format!("line {n} has a secret shape"));
@@ -3406,16 +3424,19 @@ fn check_unique(entries: &BTreeMap<String, Entry>) -> R<()> {
     for (id, e) in entries {
         if let Some(other) = names.insert(e.name.to_ascii_lowercase(), id) {
             return Err(format!(
-                "display name of `{id}` is the same as `{other}`'s (compared without case)"
+                "display name of `{}` is the same as `{}`'s (compared without case)",
+                shown(id),
+                shown(other)
             ));
         }
     }
-    // Only ids (validated file names) and item indexes are ever shown, never an alias.
+    // Diagnostics show inventory ids and item indexes.
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for (id, e) in entries {
         let names = std::iter::once(id.as_str()).chain(e.aliases.iter().map(String::as_str));
         for (pos, n) in names.enumerate() {
             if let Some(other) = seen.insert(n, id) {
+                let (id, other) = (shown(id), shown(other));
                 return Err(match pos.checked_sub(1) {
                     None => format!("`{id}` is already used as a name by `{other}`"),
                     Some(i) => format!("`{id}` aliases item {i} is already used by `{other}`"),
@@ -3459,7 +3480,9 @@ fn check_disjoint(entries: &BTreeMap<String, Entry>) -> R<()> {
             };
             if overlap {
                 return Err(format!(
-                    "recognize.images of `{ida}` and `{idb}` overlap (items {ia} and {ib})"
+                    "recognize.images of `{}` and `{}` overlap (items {ia} and {ib})",
+                    shown(ida),
+                    shown(idb)
                 ));
             }
         }
@@ -3474,11 +3497,14 @@ fn check_disjoint(entries: &BTreeMap<String, Entry>) -> R<()> {
     // Entries and item indexes are shown, never the port number.
     for ids in per_port.values() {
         if ids.len() > CATALOG_MAX_PRODUCTS_PER_PORT {
-            let shown: Vec<String> = ids.iter().map(|(i, n)| format!("`{i}` item {n}")).collect();
+            let items: Vec<String> = ids
+                .iter()
+                .map(|(i, n)| format!("`{}` item {n}", shown(i)))
+                .collect();
             return Err(format!(
                 "recognize.ports: one port is listed by {} entries ({}), more than CATALOG_MAX_PRODUCTS_PER_PORT ({CATALOG_MAX_PRODUCTS_PER_PORT})",
                 ids.len(),
-                shown.join(", ")
+                items.join(", ")
             ));
         }
     }
@@ -3487,10 +3513,13 @@ fn check_disjoint(entries: &BTreeMap<String, Entry>) -> R<()> {
             .iter()
             .any(|(p, pr, _)| p == port && *pr == proto.as_str());
         if ids.len() > 1 && !allowed {
-            let shown: Vec<String> = ids.iter().map(|(i, n)| format!("`{i}` item {n}")).collect();
+            let items: Vec<String> = ids
+                .iter()
+                .map(|(i, n)| format!("`{}` item {n}", shown(i)))
+                .collect();
             return Err(format!(
                 "recognize.ports: one port and protocol is listed by more than one entry ({}) and is not in SHARED_PORTS",
-                shown.join(", ")
+                items.join(", ")
             ));
         }
     }
@@ -3516,10 +3545,10 @@ fn check_links(entries: &BTreeMap<String, Entry>) -> R<()> {
         let mut targets: Vec<&str> = Vec::new();
         for (field, t) in named {
             if t == id {
-                return Err(format!("{id}: {field} names itself"));
+                return Err(format!("{}: {field} names itself", shown(id)));
             }
             if !entries.contains_key(t) {
-                return Err(format!("{id}: {field} does not name an entry"));
+                return Err(format!("{}: {field} does not name an entry", shown(id)));
             }
             targets.push(t);
         }
@@ -3544,7 +3573,10 @@ fn check_links(entries: &BTreeMap<String, Entry>) -> R<()> {
             }
             match next {
                 Some(n) if on_path.contains(n) => {
-                    return Err(format!("fork_of or bundles has a cycle through `{n}`"));
+                    return Err(format!(
+                        "fork_of or bundles has a cycle through `{}`",
+                        shown(n)
+                    ));
                 }
                 Some(n) if done.contains(n) => {}
                 Some(n) => {
@@ -3573,6 +3605,336 @@ pub fn embedded_files() -> &'static [(&'static str, &'static str)] {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    use proptest::prelude::*;
+    use proptest::sample::select;
+    use proptest::test_runner::{RngSeed, TestRunner};
+
+    const DEFAULT_PROPTEST_SEED: u64 = 0x6764_5f70_726f_7074;
+    const WORDS: [&str; 12] = [
+        "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
+        "abuse", "access", "accident",
+    ];
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+        let seed = std::env::var("GD_PROPTEST_SEED")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_PROPTEST_SEED);
+        ANNOUNCE.call_once(|| eprintln!("GD_PROPTEST_SEED={seed} (property test seed in use)"));
+        ProptestConfig {
+            cases,
+            rng_seed: RngSeed::Fixed(seed),
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Container {
+        Basic,
+        MultilineBasic,
+        Literal,
+        MultilineLiteral,
+    }
+
+    impl Container {
+        fn basic(self) -> bool {
+            matches!(self, Self::Basic | Self::MultilineBasic)
+        }
+
+        fn whitespace(self) -> Vec<&'static str> {
+            let mut choices = vec![
+                " ", "\t", "\u{85}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}",
+                "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
+                "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+            ];
+            if matches!(self, Self::MultilineBasic | Self::MultilineLiteral) {
+                choices.extend(["\n", "\r\n"]);
+            }
+            if self.basic() {
+                choices.extend([
+                    r"\t",
+                    r"\n",
+                    r"\r",
+                    r"\u0020",
+                    r"\u00A0",
+                    r"\u0085",
+                    r"\u1680",
+                    r"\u2000",
+                    r"\u2001",
+                    r"\u2002",
+                    r"\u2003",
+                    r"\u2004",
+                    r"\u2005",
+                    r"\u2006",
+                    r"\u2007",
+                    r"\u2008",
+                    r"\u2009",
+                    r"\u200A",
+                    r"\u2028",
+                    r"\u2029",
+                    r"\u202F",
+                    r"\u205F",
+                    r"\u3000",
+                    r"\U00003000",
+                    r"\x20",
+                    r"\xA0",
+                    r"\x85",
+                ]);
+            }
+            choices
+        }
+
+        fn punctuation(self) -> impl Strategy<Value = String> {
+            let mut choices: Vec<_> = (b'!'..=b'~')
+                .filter(|c| {
+                    c.is_ascii_punctuation() && !matches!(c, b'-' | b'_' | b'"' | b'\'' | b'\\')
+                })
+                .map(|c| char::from(c).to_string())
+                .collect();
+            if self.basic() {
+                choices.extend(["'".into(), r#"\""#.into(), r"\\".into()]);
+            } else {
+                choices.extend(["\"".into(), "\\".into()]);
+            }
+            prop::collection::vec(select(choices), 1..=3).prop_map(|pieces| pieces.concat())
+        }
+
+        fn document(self, value: &str) -> String {
+            let quote = match self {
+                Self::Basic => "\"",
+                Self::MultilineBasic => "\"\"\"",
+                Self::Literal => "'",
+                Self::MultilineLiteral => "'''",
+            };
+            format!("format = 1\nnote = {quote}{value}{quote}\n")
+        }
+    }
+
+    fn gap(container: Container) -> impl Strategy<Value = String> {
+        use std::fmt::Write as _;
+        let mut units = container.whitespace();
+        let mut separators = vec![",", ";", ":", "[", "]", "{", "}"];
+        if container.basic() {
+            separators.extend(["'", r#"\""#, r"\\"]);
+        } else {
+            separators.push("\"");
+        }
+        units.extend(separators);
+        let first_continuation = units.len();
+        if matches!(container, Container::MultilineBasic) {
+            units.extend(["\\\n", "\\\n ", "\\\n  ", "\\\n   "]);
+        }
+        (
+            select(container.whitespace()),
+            prop::collection::vec(0..units.len(), 0..4),
+            any::<u8>(),
+            prop::option::of((
+                1..=12,
+                select(vec![".", ")", ""]),
+                select(container.whitespace()),
+            )),
+        )
+            .prop_map(move |(required, extra, position, numbering)| {
+                let last = extra
+                    .iter()
+                    .position(|&i| i >= first_continuation)
+                    .unwrap_or(extra.len());
+                let position = usize::from(position) % (last + 1);
+                let mut gap = String::new();
+                let len = extra.len();
+                for (i, index) in extra.into_iter().enumerate() {
+                    if i == position {
+                        gap.push_str(required);
+                    }
+                    if let Some(unit) = units.get(index) {
+                        gap.push_str(unit);
+                    }
+                }
+                if position == len {
+                    gap.push_str(required);
+                }
+                if let Some((n, suffix, space)) = numbering {
+                    let _ = write!(gap, "{n}{suffix}{space}");
+                }
+                gap
+            })
+    }
+
+    fn seed_documents(negative: bool) -> impl Strategy<Value = Untrusted<String>> {
+        use Container::{Basic, Literal, MultilineBasic, MultilineLiteral};
+        select(vec![Basic, MultilineBasic, Literal, MultilineLiteral]).prop_flat_map(
+            move |container| {
+                (
+                    any::<[u8; 12]>(),
+                    prop::collection::vec(gap(container), 11),
+                    prop::option::of(("[a-z]{0,6}", container.punctuation())),
+                    prop::option::of((container.punctuation(), "[a-z0-9]{0,4}")),
+                    (1usize..11, select(vec!["abandoned", "a1b2", "x.y.z"])),
+                )
+                    .prop_map(
+                        move |(case, gaps, before, after, (position, replacement))| {
+                            let mut value = String::new();
+                            if let Some((letters, punct)) = before {
+                                value.push_str(&letters);
+                                value.push_str(&punct);
+                            }
+                            for (i, (word, mask)) in WORDS.iter().zip(case).enumerate() {
+                                if negative && i == position {
+                                    value.push_str(replacement);
+                                } else {
+                                    for (bit, letter) in word.chars().enumerate() {
+                                        value.push(if mask & (1 << bit) == 0 {
+                                            letter
+                                        } else {
+                                            letter.to_ascii_uppercase()
+                                        });
+                                    }
+                                }
+                                if let Some(gap) = gaps.get(i) {
+                                    value.push_str(gap);
+                                }
+                            }
+                            if let Some((punct, letters)) = after {
+                                value.push_str(&punct);
+                                value.push_str(&letters);
+                            }
+                            reply(&container.document(&value))
+                        },
+                    )
+            },
+        )
+    }
+
+    fn hex_documents(negative: bool) -> impl Strategy<Value = Untrusted<String>> {
+        use std::fmt::Write as _;
+        select(vec![Container::Basic, Container::Literal]).prop_flat_map(move |container| {
+            let edge =
+                || prop::option::of((container.punctuation(), select(container.whitespace())));
+            (
+                prop::collection::vec(0u8..8, 64),
+                edge(),
+                edge(),
+                25usize..=39,
+                select(container.whitespace()),
+            )
+                .prop_map(move |(spellings, before, after, split, space)| {
+                    let mut value = String::new();
+                    if let Some((punct, whitespace)) = before {
+                        value.push_str(&punct);
+                        value.push_str(whitespace);
+                    }
+                    for (i, (digit, spelling)) in "0123456789abcdef"
+                        .bytes()
+                        .cycle()
+                        .zip(spellings)
+                        .enumerate()
+                    {
+                        if negative && i == split {
+                            value.push_str(space);
+                        }
+                        let digit = if spelling % 2 == 0 {
+                            digit
+                        } else {
+                            digit.to_ascii_uppercase()
+                        };
+                        if container.basic() && spelling < 2 {
+                            let escape = if spelling == 0 { r"\u00" } else { r"\x" };
+                            let _ = write!(value, "{escape}{digit:02X}");
+                        } else {
+                            value.push(char::from(digit));
+                        }
+                    }
+                    if let Some((punct, whitespace)) = after {
+                        value.push_str(whitespace);
+                        value.push_str(&punct);
+                    }
+                    reply(&container.document(&value))
+                })
+        })
+    }
+
+    /// The loader's secret scan for the generated note: its whole-text guard and
+    /// the shared seed, long-hex and key-block scans on the decoded value.
+    /// IP and onion regex checks and entry validation are outside this comparison.
+    fn loader_refuses(text: &str, note: &str) -> bool {
+        credential_line(text) != 0
+            || has_seed_run(note.as_bytes())
+            || has_long_hex(note.as_bytes())
+            || has_key_block(note.as_bytes())
+    }
+
+    #[test]
+    fn the_seed_rule_is_one_function_for_build_and_load() {
+        let doc = "format = 1\nsummary = \"abandon ability able about above absent  absorb abstract absurd abuse access accident.\"\n";
+        assert!(
+            credential_line(doc) == 2,
+            "wrong line for trailing-period seed"
+        );
+        assert!(
+            matches!(scanned(doc), Err(e) if e.contains("seed-phrase-like words")),
+            "wrong refusal for trailing-period seed"
+        );
+        let control = Container::Basic.document(&WORDS.join(" ").replacen("above", "abandoned", 1));
+        assert!(
+            credential_line(&control) == 0 && scanned(&control).is_ok(),
+            "plain broken seed was refused"
+        );
+
+        for negative in [false, true] {
+            let result =
+                TestRunner::new(proptest_config(4096)).run(&seed_documents(negative), |doc| {
+                    let text = doc.expose_untrusted();
+                    let Ok(parsed) = toml::from_str::<Table>(text) else {
+                        prop_assert!(false, "generated seed TOML did not parse");
+                        return Ok(());
+                    };
+                    let note = parsed.get("note").and_then(Value::as_str).unwrap();
+                    prop_assert!(
+                        (credential_line(text) != 0) == loader_refuses(text, note),
+                        "seed build and loader disagree"
+                    );
+                    Ok(())
+                });
+            assert!(
+                result.is_ok(),
+                "seed property failed with negative={negative}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_hex_is_one_function_for_build_and_load() {
+        let digits = "0123456789abcdef".repeat(4);
+        let (left, right) = digits.split_at(25);
+        let control = Container::Basic.document(&format!("{left} {right}"));
+        assert!(
+            credential_line(&control) == 0 && scanned(&control).is_ok(),
+            "plain split hex was refused"
+        );
+
+        for negative in [false, true] {
+            let result =
+                TestRunner::new(proptest_config(2048)).run(&hex_documents(negative), |doc| {
+                    let text = doc.expose_untrusted();
+                    let Ok(parsed) = toml::from_str::<Table>(text) else {
+                        prop_assert!(false, "generated long-hex TOML did not parse");
+                        return Ok(());
+                    };
+                    let note = parsed.get("note").and_then(Value::as_str).unwrap();
+                    prop_assert!(
+                        (credential_line(text) != 0) == loader_refuses(text, note),
+                        "hex build and loader disagree"
+                    );
+                    Ok(())
+                });
+            assert!(
+                result.is_ok(),
+                "long-hex property failed with negative={negative}"
+            );
+        }
+    }
 
     fn reply(s: &str) -> Untrusted<String> {
         Untrusted::new(s.to_string())

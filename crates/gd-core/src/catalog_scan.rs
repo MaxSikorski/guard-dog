@@ -8,13 +8,13 @@
 //! file text; the line number is reported when an entry is loaded (the catalog test).
 //!
 //! The *raw view* is the file as written. The *decoded view* reads strings as
-//! TOML does. The whole-text seed rule W2 runs on both views, with
+//! TOML does. The whole-text seed rule S runs on both views, with
 //! whitespace, newlines, `\`, quotes, brackets, braces, `:`, `,` and `;` as
 //! separators. The *comment stream* is everything after the first `#` on each line, all
 //! lines joined in file order, so a secret split across several comment lines
 //! (with value lines or blank lines between them) is one token again. The
-//! rules (T0 to T13, W1, W2) are in `catalog/README.md` and in the spec this
-//! file implements; each one is linear in the length of the text.
+//! rules (T0 to T13 and S) are in `catalog/README.md`. The loader shares S,
+//! the long-hex rule and the private-key header rule. Each rule is linear.
 
 /// Largest text this scan accepts, in bytes; a bigger text reports line 1.
 pub const MAX_SCAN_BYTES: usize = 32 * 1024;
@@ -31,10 +31,8 @@ const ALNUM: u8 = 5;
 const ALNUM_UNDER: u8 = 6;
 const UPPER_DIGIT: u8 = 7;
 const MIX: u8 = 8; // [A-Za-z0-9+=_-]
-const LOWER: u8 = 9;
 const ALPHA: u8 = 10;
 const DIGIT: u8 = 11;
-const UPPER_SPACE: u8 = 12;
 
 const fn is_word(c: u8) -> bool {
     matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_')
@@ -55,10 +53,8 @@ const fn in_class(c: u8, class: u8) -> bool {
         ALNUM_UNDER => is_word(c),
         UPPER_DIGIT => matches!(c, b'0'..=b'9' | b'A'..=b'Z'),
         MIX => matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'=' | b'_' | b'-'),
-        LOWER => c.is_ascii_lowercase(),
         ALPHA => c.is_ascii_alphabetic(),
         DIGIT => c.is_ascii_digit(),
-        UPPER_SPACE => matches!(c, b'A'..=b'Z' | b' '),
         _ => false,
     }
 }
@@ -192,18 +188,7 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
         }
         b'-' => {
             // T6: a private key block header.
-            if starts_with(v, i, b"-----BEGIN ", false) {
-                let start = i + 11;
-                let run = count_class(v, start, UPPER_SPACE, MAX_SCAN_BYTES);
-                let mut k = 0;
-                while k <= run {
-                    if starts_with(v, start + k, b"PRIVATE KEY", false) {
-                        best = min(best, start + k + 10);
-                        break;
-                    }
-                    k += 1;
-                }
-            }
+            best = min(best, key_block_at(v, i));
         }
         b'c' => {
             // T7: Cashu tokens.
@@ -256,12 +241,33 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
     best
 }
 
+/// The end of the first run of at least `need` hex digits, or `NONE`.
+const fn hex_end(v: &[u8], need: usize) -> usize {
+    let mut i = 0;
+    let mut run = 0;
+    while let Some(c) = at(v, i) {
+        if in_class(c, HEX) {
+            run += 1;
+            if run == need {
+                return i;
+            }
+        } else {
+            run = 0;
+        }
+        i += 1;
+    }
+    NONE
+}
+
+pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
+    hex_end(v, 64) != NONE
+}
+
 /// The end of the earliest-ending token credential (T1 or T2, T3 to T13) in
 /// `v`, or `NONE`. `hexmin` is 64 on the line view and 40 on the comment stream.
 const fn scan_tokens(v: &[u8], hexmin: usize) -> usize {
-    let mut best = NONE;
+    let mut best = hex_end(v, hexmin);
     let mut i = 0;
-    let mut hexrun = 0;
     let mut mix = 0;
     let (mut up, mut lo, mut dg) = (false, false, false);
     while i < v.len() {
@@ -269,15 +275,6 @@ const fn scan_tokens(v: &[u8], hexmin: usize) -> usize {
             break;
         }
         let Some(c) = at(v, i) else { break };
-        // T1 / T2: a run of hex.
-        if in_class(c, HEX) {
-            hexrun += 1;
-            if hexrun == hexmin {
-                best = min(best, i);
-            }
-        } else {
-            hexrun = 0;
-        }
         // T13: a maximal run of 40 or more that mixes upper, lower and digits.
         if in_class(c, MIX) {
             mix += 1;
@@ -345,40 +342,51 @@ const fn ws_len(t: &[u8], i: usize) -> usize {
     0
 }
 
-/// W1 on the line view: 12 or more consecutive maximal word tokens, each
-/// `[a-z]{3,8}`, separated by one whitespace character. The end of the 12th, or `NONE`.
-const fn seed_words(v: &[u8]) -> usize {
-    let mut i = 0;
-    let mut count = 0;
-    let mut prev_end = NONE;
-    while i < v.len() {
-        let Some(c) = at(v, i) else { break };
-        if !is_word(c) {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while let Some(d) = at(v, i) {
-            if !is_word(d) {
+/// The end of a private key block header starting at `i`, or `NONE`.
+const fn key_block_at(v: &[u8], i: usize) -> usize {
+    if !starts_with(v, i, b"-----BEGIN", false) {
+        return NONE;
+    }
+    let after = i + 10;
+    let ws = ws_len(v, after);
+    if ws == 0 {
+        return NONE;
+    }
+    let mut pos = after + ws;
+    while let Some(c) = at(v, pos) {
+        if c == b'P' && starts_with(v, pos, b"PRIVATE", false) {
+            pos += 7;
+            let start = pos;
+            let mut ws = ws_len(v, pos);
+            while ws != 0 {
+                pos += ws;
+                ws = ws_len(v, pos);
+            }
+            if pos > start && starts_with(v, pos, b"KEY", false) {
+                return pos + 2;
+            }
+        } else if c.is_ascii_uppercase() {
+            pos += 1;
+        } else {
+            let ws = ws_len(v, pos);
+            if ws == 0 {
                 break;
             }
-            i += 1;
-        }
-        let len = i - s;
-        let seed = len >= 3 && len <= 8 && count_class(v, s, LOWER, 9) == len;
-        if seed {
-            let adjacent = prev_end != NONE && prev_end + ws_len(v, prev_end) == s;
-            count = if adjacent { count + 1 } else { 1 };
-            prev_end = i;
-            if count >= 12 {
-                return i - 1;
-            }
-        } else {
-            count = 0;
-            prev_end = NONE;
+            pos += ws;
         }
     }
     NONE
+}
+
+pub(crate) const fn has_key_block(v: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(c) = at(v, i) {
+        if c == b'-' && key_block_at(v, i) != NONE {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 const fn is_sep(c: u8) -> bool {
@@ -388,44 +396,65 @@ const fn is_sep(c: u8) -> bool {
     )
 }
 
-/// W2 on a stream (JOIN is the byte 0; whitespace, newlines, `\`, quotes, brackets,
-/// braces, `:`, `,` and `;` all separate tokens): 12 or more seed-like tokens
-/// in a row, skipping numbering tokens. The end of the 12th, or `NONE`.
-const fn seed_stream(v: &[u8]) -> usize {
+const fn edge(v: &[u8], i: usize) -> bool {
+    matches!(at(v, i), Some(c) if !in_class(c, TOKEN_DASH))
+}
+
+/// Rule S: the last byte of the twelfth seed-like word in the first run, or `NONE`.
+const fn seed_end(v: &[u8]) -> usize {
     let mut i = 0;
     let mut count = 0;
-    while i < v.len() {
-        let Some(c) = at(v, i) else { break };
+    while let Some(c) = at(v, i) {
         let ws = ws_len(v, i);
         if ws != 0 || is_sep(c) {
             i += if ws == 0 { 1 } else { ws };
             continue;
         }
-        let s = i;
-        while let Some(d) = at(v, i) {
-            if is_sep(d) || ws_len(v, i) != 0 {
+        let start = i;
+        i += 1;
+        while let Some(c) = at(v, i) {
+            if is_sep(c) || ws_len(v, i) != 0 {
                 break;
             }
             i += 1;
         }
-        let len = i - s;
-        let digits = count_class(v, s, DIGIT, 2);
-        let last = at(v, i - 1);
-        let numbering = digits >= 1
-            && (len == digits || (len == digits + 1 && matches!(last, Some(b'.' | b')'))));
-        if numbering {
-            continue;
-        }
-        if len >= 3 && len <= 8 && count_class(v, s, ALPHA, 9) == len {
+        let len = i - start;
+        let leading = count_class(v, start, ALPHA, 9);
+        if leading >= 3 && leading <= 8 && leading == len {
             count += 1;
-            if count >= 12 {
+            if count == 12 {
                 return i - 1;
             }
-        } else {
-            count = 0;
+            continue;
         }
+        let digits = count_class(v, start, DIGIT, 2);
+        if digits >= 1
+            && (len == digits || (len == digits + 1 && matches!(at(v, i - 1), Some(b'.' | b')'))))
+        {
+            continue;
+        }
+        if count == 11 && leading >= 3 && leading <= 8 && leading < len && edge(v, start + leading)
+        {
+            return start + leading - 1;
+        }
+        let mut trailing = 0;
+        while trailing < 9 && trailing < len {
+            if !matches!(at(v, i - trailing - 1), Some(c) if c.is_ascii_alphabetic()) {
+                break;
+            }
+            trailing += 1;
+        }
+        count = if trailing >= 3 && trailing <= 8 && trailing < len && edge(v, i - trailing - 1) {
+            1
+        } else {
+            0
+        };
     }
     NONE
+}
+
+pub(crate) const fn has_seed_run(v: &[u8]) -> bool {
+    seed_end(v) != NONE
 }
 
 #[derive(Clone, Copy)]
@@ -728,12 +757,7 @@ pub const fn credential_line(text: &str) -> usize {
     }
     let mut best = 0;
     // The line view.
-    let end = min(min(control_byte(t), scan_tokens(t, 64)), seed_words(t));
-    if end != NONE {
-        best = earliest(best, line_of(t, end));
-    }
-    // The seed stream over the whole text, not only comments.
-    let end = seed_stream(t);
+    let end = min(min(control_byte(t), scan_tokens(t, 64)), seed_end(t));
     if end != NONE {
         best = earliest(best, line_of(t, end));
     }
@@ -743,7 +767,7 @@ pub const fn credential_line(text: &str) -> usize {
     let decoded = head(&c, lc);
     let end = min(
         min(control_byte(decoded), scan_tokens(decoded, 64)),
-        min(seed_words(decoded), seed_stream(decoded)),
+        seed_end(decoded),
     );
     if end != NONE {
         let (_, orig) = build_decoded(t, &mut c, end);
@@ -757,7 +781,7 @@ pub const fn credential_line(text: &str) -> usize {
     if end != NONE {
         best = earliest(best, stream_line(t, end, 0));
     }
-    let end = seed_stream(head(&a, la));
+    let end = seed_end(head(&a, la));
     if end != NONE {
         best = earliest(best, stream_line(t, end, 1));
     }
