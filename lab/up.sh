@@ -12,6 +12,34 @@
 # chain checks pass, or you press Ctrl-C then, the lab removes itself.
 # Works with macOS's bash 3.2: no associative arrays, no mapfile.
 set -euo pipefail
+# Everything this script prints, on stdout and on stderr, passes through one filter that
+# turns every byte outside printable ASCII, newline and tab into "?", so no message,
+# summary or tool error can put an escape sequence on the terminal. The script runs
+# itself once more as a child with both streams filtered (the marker stops a second
+# round); the child's exit code is kept exactly, and INT, TERM and HUP are passed to it
+# so its own EXIT trap still cleans up. Named pipes, not `>(...)`, so bash 3.2 can wait
+# for the filters to finish.
+if [ -z "${GD_LAB_FILTERED:-}" ]; then
+  gd_tmp="$(mktemp -d)" || { echo "lab/up.sh: FAILED: could not make a temporary folder" >&2; exit 1; }
+  mkfifo "$gd_tmp/out" "$gd_tmp/err" || { rm -rf "$gd_tmp"; echo "lab/up.sh: FAILED: could not make a pipe" >&2; exit 1; }
+  LC_ALL=C tr -c '[:print:]\n\t' '?' < "$gd_tmp/out" &
+  gd_fo=$!
+  LC_ALL=C tr -c '[:print:]\n\t' '?' < "$gd_tmp/err" >&2 &
+  gd_fe=$!
+  GD_LAB_FILTERED=1 "$BASH" "$0" "$@" > "$gd_tmp/out" 2> "$gd_tmp/err" &
+  gd_child=$!
+  trap 'kill -TERM "$gd_child" 2>/dev/null || true' INT TERM HUP
+  gd_rc=0
+  wait "$gd_child" || gd_rc=$?
+  # A signal ends the first wait early; the second one gets the child's real status
+  # (127 if the first one already had it).
+  gd_rc2=0
+  wait "$gd_child" 2>/dev/null || gd_rc2=$?
+  if [ "$gd_rc2" != 127 ]; then gd_rc=$gd_rc2; fi
+  wait "$gd_fo" "$gd_fe" 2>/dev/null || true
+  rm -rf "$gd_tmp"
+  exit "$gd_rc"
+fi
 # A GD_LAB_* value already in your shell would override lab/.data/lab.env.
 unset GD_LAB_RPC_PASSWORD GD_LAB_RPCAUTH GD_LAB_WATCH_PASSWORD GD_LAB_WATCH_RPCAUTH GD_LAB_MINT_KEY
 export LC_ALL=C
@@ -192,6 +220,7 @@ re_hex='^[0-9a-f]{20,}$'
 [[ $MAC_HEX =~ $re_hex ]] || fail "the saved macaroon is not hex"
 printf '%s' "$MAC_HEX" > "$DATA/creds/lnd-info-read.macaroon.hex"
 RUNE="$(clncli createrune restrictions='[["method=getinfo"],["pnum=0"]]' | jq -er .rune)" || fail "could not make the getinfo rune"
+[[ $RUNE =~ $LAB_RE_RUNE ]] || fail "the getinfo rune has the wrong shape"
 # The rune is proved over clnrest in step 8b (getinfo works, listfunds is refused), with
 # the rune on curl's stdin: lightning-cli would need it on a command line.
 printf '%s' "$RUNE" > "$DATA/creds/cln-getinfo.rune"
@@ -199,75 +228,14 @@ step "least-privileged logins: bitcoind gdwatch, LND info:read, CLN getinfo rune
 
 # 8b. Identification over the lab network, with the probe tool (curl in the pinned
 # probe container). No credential appears on a command line anywhere in this
-# script (lab_compose.rs checks the text): headers go to curl on stdin (`-H @-`),
-# read from a pipe, and the only credentials written to disk are the two files
-# in lab/.data/creds. TLS: the two REST servers use their own
-# self-signed certificates, so the certificate is pinned by its public key
-# (taken from the certificate copied below); a wrong pin must be refused.
-# call [curl arguments]: sets HTTP_STATUS, HTTP_BODY and HTTP_AUTH (the
-# WWW-Authenticate header, if any). Whatever is on stdin goes to curl.
-HTTP_STATUS="" HTTP_BODY="" HTTP_AUTH=""
-# The request behind each recorded reply is written into the manifest from the
-# arguments `call` actually passes to curl, never from a second literal:
-# `call` hands its URL, its Accept header, its method and (for JSON-RPC) the
-# body's method to `sent`, which keeps them in LAST_REQUEST; `record` moves that
-# into REQUEST_LINES, and `entry` prints it (catalog.rs checks the text against
-# fixtures/lab-recorded/manifest.toml).
-LAST_REQUEST="" REQUEST_LINES=""
-# sent <form> <HTTP method or JSON-RPC method> <url> <accept or ->: the form, the
-# port and the path come out of the one URL string passed to curl.
-sent() {
-  local form=$1 what=$2 url=$3 accept=$4 re='^https?://[a-z]+:([0-9]{1,5})(/[A-Za-z0-9/._-]*)$' port path
-  [[ $url =~ $re ]] || fail "a request URL has an unexpected shape"
-  port=${BASH_REMATCH[1]} path=${BASH_REMATCH[2]}
-  case $form in
-    rpc) LAST_REQUEST="rpc $port $accept $what" ;;
-    http) LAST_REQUEST="http $port $accept $what $path" ;;
-    *) fail "unknown request form" ;;
-  esac
-}
+# script or lab/lib.sh (lab_compose.rs checks the text): `lab_call --auth` builds the
+# one header and sends it to curl on stdin (`-H @-`), read from a pipe, and the only
+# credentials written to disk are the two files in lab/.data/creds. TLS: the two REST
+# servers use their own self-signed certificates, so the certificate is pinned by its
+# public key (taken from the certificate copied below); a wrong pin must be refused.
+# lab_call and lab_record (lab/lib.sh) send each request and keep the request behind
+# each recorded reply; the end of this script writes them to lab/.data/requests.toml.
 probe() { dc run --rm -T probe --silent --show-error --max-time 10 --write-out '\n%{http_code}\n%header{www-authenticate}END' "$@"; }
-# `call` speaks a reviewed argument grammar and nothing else (catalog.rs enforces the same
-# grammar on this file's text): -H 'Content-Type: application/json', -H 'Accept: <token>',
-# -H @-, --data <body>, --insecure, --pinnedpubkey <sha256//...>, and exactly one URL. Any
-# other argument fails the run. The method is POST if --data is present, else GET; a body
-# of exactly the JSON-RPC shape below makes it an RPC call named by the body's method.
-call() {
-  local out rest re='^[0-9]{3}$' a want="" url="" accept=- method=GET body="" rpc=""
-  local n_data=0 n_accept=0
-  local rpcre='^\{"jsonrpc":"1\.0","id":"gd","method":"([a-z]+)","params":\[\]\}$'
-  local acre='^Accept: ([A-Za-z0-9.+/-]+)$' bad="a call has an argument outside the reviewed set"
-  for a in "$@"; do
-    case $want in
-      H)
-        if [ "$a" = 'Content-Type: application/json' ] || [ "$a" = '@-' ]; then :
-        elif [[ $a =~ $acre ]] && [ "$n_accept" = 0 ]; then accept=${BASH_REMATCH[1]} n_accept=1
-        else fail "$bad"; fi
-        want="" ;;
-      data) body=$a method=POST want="" ;;
-      pin) [[ $a == sha256//* ]] || fail "$bad"; want="" ;;
-      *)
-        case $a in
-          -H) want=H ;;
-          --data) [ "$n_data" = 0 ] || fail "$bad"; n_data=1 want=data ;;
-          --insecure) ;;
-          --pinnedpubkey) want=pin ;;
-          http://* | https://*) [ -z "$url" ] || fail "$bad"; url=$a ;;
-          *) fail "$bad" ;;
-        esac ;;
-    esac
-  done
-  { [ -z "$want" ] && [ -n "$url" ]; } || fail "$bad"
-  if [[ $body =~ $rpcre ]]; then rpc=${BASH_REMATCH[1]}; fi
-  if [ -n "$rpc" ]; then sent rpc "$rpc" "$url" "$accept"; else sent http "$method" "$url" "$accept"; fi
-  out="$(probe "$@")" || fail "a request from the probe to the lab failed"
-  HTTP_AUTH="${out##*$'\n'}"
-  HTTP_AUTH="${HTTP_AUTH%END}"
-  rest="${out%$'\n'*}"
-  HTTP_STATUS="${rest##*$'\n'}"
-  HTTP_BODY="${rest%$'\n'*}"
-  [[ $HTTP_STATUS =~ $re ]] || fail "the probe got an unreadable reply"
-}
 # Public key pin for curl, from a PEM certificate: sha256//<base64 of the SHA-256 of the key>.
 pin_of() {
   local d re='^[A-Za-z0-9+/]{43}=$'
@@ -284,45 +252,29 @@ fetch_cert() {
   printf '%s\n' "$pem" > "$3"
   chmod 600 "$3"
 }
-# record <service> <call>: keep the raw reply of the call just made (HTTP_BODY) in
-# lab/.data/replies/<service>/<call>.json, with that call's request line.
-# Nothing is stripped: a reply holding a credential or a canary fails the run instead.
-REPLIES="$DATA/replies"
 # Every form of a credential a reply must not hold: the passwords, the mint key,
 # the macaroon (hex, base64, base64url), the rune, and the rpcauth salt$hash.
+# lab_record (lab/lib.sh) refuses a reply that holds one, raw or decoded.
+REPLIES="$DATA/replies"
 MAC_B64="$(printf '%s' "$MAC_HEX" | xxd -r -p | openssl base64 -A)" || fail "could not encode the macaroon"
 MAC_B64URL="$(printf '%s' "$MAC_B64" | tr '+/' '-_' | tr -d '=')"
 REPLY_SECRETS=("$RPC_PASSWORD" "$WATCH_PASSWORD" "$MINT_KEY" "$MAC_HEX" "$MAC_B64" "$MAC_B64URL" "$RUNE" "${RPCAUTH_LINE#*:}" "${WATCH_RPCAUTH_LINE#*:}")
 for each in "${REPLY_SECRETS[@]}"; do [ -n "$each" ] || fail "an empty credential in the reply check"; done
-record() {
-  local svc=$1 name=$2 body=$HTTP_BODY secret
-  [[ $svc =~ ^[a-z]+$ ]] && [[ $name =~ ^[a-z0-9-]+$ ]] || fail "unexpected reply name"
-  for secret in "${REPLY_SECRETS[@]}"; do
-    [[ $body != *"$secret"* ]] || fail "the $svc $name reply holds a credential: not recording it"
-  done
-  [[ $body != *gdlabcanary-* ]] || fail "the $svc $name reply holds a canary: not recording it"
-  printf '%s' "$body" | jq -e . >/dev/null || fail "the $svc $name reply is not JSON"
-  [ -n "$LAST_REQUEST" ] || fail "the $svc $name reply has no request behind it: not recording it"
-  mkdir -p "$REPLIES/$svc"
-  printf '%s' "$body" > "$REPLIES/$svc/$name.json"
-  REQUEST_LINES="${REQUEST_LINES}${svc}/${name}.json ${LAST_REQUEST}"$'\n'
-  LAST_REQUEST=""
-}
 
 # bitcoind, no credential: only a 401 with Basic realm="jsonrpc" says "Bitcoin Core's RPC".
-call -H 'Content-Type: application/json' --data '{"jsonrpc":"1.0","id":"gd","method":"getnetworkinfo","params":[]}' http://bitcoind:18443/ </dev/null
+lab_call -H 'Content-Type: application/json' --data '{"jsonrpc":"1.0","id":"gd","method":"getnetworkinfo","params":[]}' http://bitcoind:18443/ </dev/null
 { [ "$HTTP_STATUS" = 401 ] && [ "$HTTP_AUTH" = 'Basic realm="jsonrpc"' ]; } || fail "bitcoind did not answer an unauthenticated call with 401 and WWW-Authenticate: Basic realm=\"jsonrpc\""
 # bitcoind, gdwatch: the real wire reply (the {"result", "error", "id"} envelope), through the
 # probe, with the Basic header built here and sent on stdin.
 btc_rpc() {
-  call -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"$1\",\"params\":[]}" -H @- http://bitcoind:18443/ < <(printf 'Authorization: Basic %s\n' "$(printf 'gdwatch:%s' "$WATCH_PASSWORD" | openssl base64 -A)")
+  lab_call -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"$1\",\"params\":[]}" --auth basic-gdwatch http://bitcoind:18443/
   [ "$HTTP_STATUS" = 200 ] || fail "bitcoind $1 as gdwatch over HTTP answered $HTTP_STATUS, not 200"
   printf '%s' "$HTTP_BODY" | jq -e '.error == null and .result != null' >/dev/null || fail "bitcoind $1 over HTTP returned an error"
 }
 btc_rpc getnetworkinfo
-record bitcoind getnetworkinfo
+lab_record bitcoind getnetworkinfo
 btc_rpc getblockchaininfo
-record bitcoind getblockchaininfo
+lab_record bitcoind getblockchaininfo
 
 # The two REST certificates (certificates only), and the pins taken from them.
 fetch_cert lnd /data/tls.cert "$DATA/creds/lnd-tls.cert"
@@ -340,42 +292,42 @@ wrong_pin lnd --insecure --pinnedpubkey "$CLN_PIN" https://lnd:8080/v1/state
 wrong_pin clnrest --insecure --pinnedpubkey "$LND_PIN" https://cln:3010/v1/getinfo
 
 # LND, no macaroon: the pinned certificate plus a state reply identify it.
-call --insecure --pinnedpubkey "$LND_PIN" https://lnd:8080/v1/state </dev/null
+lab_call --insecure --pinnedpubkey "$LND_PIN" https://lnd:8080/v1/state </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "LND's REST /v1/state answered HTTP $HTTP_STATUS, not 200"
 printf '%s' "$HTTP_BODY" | jq -e '.state | type == "string"' >/dev/null || fail "LND's /v1/state reply has no state"
-record lnd state
+lab_record lnd state
 # LND, info:read macaroon: the versioner reads, the balance is refused.
-call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/version < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
+lab_call --insecure --pinnedpubkey "$LND_PIN" --auth macaroon https://lnd:8080/v2/versioner/version
 [ "$HTTP_STATUS" = 200 ] || fail "the info:read macaroon could not read LND's versioner over REST (HTTP $HTTP_STATUS)"
 LND_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "LND's REST versioner reply has no version"
 LND_REST_VER="$(plain "$LND_REST_RAW")"
 LND_WANT="$(label lnd expected-version)" || fail "could not read LND's expected version"
 [ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner does not report the pinned image's version"
-record lnd versioner-version
-call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v1/balance/blockchain < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
+lab_record lnd versioner-version
+lab_call --insecure --pinnedpubkey "$LND_PIN" --auth macaroon https://lnd:8080/v1/balance/blockchain
 case $HTTP_STATUS in 403 | 500) ;; *) fail "the info:read macaroon was not refused the blockchain balance over REST (HTTP $HTTP_STATUS)" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'permission denied' || fail "LND refused the blockchain balance, but not with a permission error"
 LND_REFUSED_STATUS=$HTTP_STATUS
 # Core Lightning clnrest, getinfo rune: getinfo reads, listfunds is refused.
-call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/getinfo < <(printf 'Rune: %s\n' "$RUNE")
+lab_call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" --auth rune https://cln:3010/v1/getinfo
 # clnrest answers a successful POST with 201 (Created), not 200.
 case $HTTP_STATUS in 200 | 201) ;; *) fail "the getinfo rune could not call clnrest getinfo (HTTP $HTTP_STATUS)" ;; esac
 CLN_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "clnrest getinfo reply has no version"
 CLN_REST_VER="$(plain "$CLN_REST_RAW")"
 CLN_WANT="$(label cln expected-version)" || fail "could not read Core Lightning's expected version"
 [ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest does not report the pinned image's version"
-record cln getinfo
-call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/listfunds < <(printf 'Rune: %s\n' "$RUNE")
+lab_record cln getinfo
+lab_call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" --auth rune https://cln:3010/v1/listfunds
 case $HTTP_STATUS in 2*) fail "the getinfo rune was allowed clnrest listfunds" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'not permitted' || fail "clnrest refused listfunds, but with an unexpected error"
 CLN_REFUSED_STATUS=$HTTP_STATUS
 # Nutshell and strfry, no credential.
-call http://nutshell:3338/v1/info </dev/null
+lab_call http://nutshell:3338/v1/info </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "Nutshell's /v1/info answered HTTP $HTTP_STATUS, not 200"
-record nutshell info
-call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
+lab_record nutshell info
+lab_call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "strfry's NIP-11 answered HTTP $HTTP_STATUS, not 200"
-record strfry nip11
+lab_record strfry nip11
 step "identification: bitcoind 401 without a login; LND and clnrest answer under a pinned certificate; REST logins read the version and are refused wider calls (LND HTTP $LND_REFUSED_STATUS, clnrest HTTP $CLN_REFUSED_STATUS); 7 replies recorded"
 
 # 9. Versions, read from the services themselves, must match the pinned images' labels.
@@ -476,12 +428,6 @@ entry() { # compose-service reported-text how-it-was-read version
   lid="$(label "$1" id)"
   printf '\n# %s reported "%s" (%s)\n# image %s\n[[service]]\nid = "%s"\nversion = "%s"\n' \
     "$1" "$2" "$3" "$img" "$lid" "$4"
-  # The request behind each recorded reply file, for the catalog judge: file, form,
-  # port, Accept (- for none), then the call, as `call` sent it (see `sent`).
-  local line
-  while IFS= read -r line; do
-    if [[ $line == "$1/"* ]]; then printf '# request %s\n' "$line"; fi
-  done <<< "$REQUEST_LINES"
 }
 {
   printf '# Written by lab/up.sh. Every version was read from the running service itself,\n'
@@ -497,6 +443,9 @@ entry() { # compose-service reported-text how-it-was-read version
   entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER"
 } > "$DATA/manifest.toml"
 chmod 644 "$DATA/manifest.toml"
+# The request behind each recorded reply, as lab_call sent it (lab/lib.sh).
+lab_requests_toml > "$DATA/requests.toml"
+chmod 644 "$DATA/requests.toml"
 
 # 11. Health summary. Never prints a credential. Messages that go to the terminal
 # name a service and the failed check in fixed text. A value read from a service reaches

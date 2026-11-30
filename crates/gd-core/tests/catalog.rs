@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use gd_core::Untrusted;
@@ -390,16 +391,18 @@ struct Recorded {
     id: String,
     raw: String,
     version: String,
-    /// The full requests behind the recorded reply files, one per file, as the manifest's
-    /// `# request` lines spell them.
+    /// The full requests behind the recorded reply files, one per file, as the rows of
+    /// `fixtures/lab-recorded/requests.toml` (written by `lab/up.sh`) spell them.
     requests: Vec<RecordedRequest>,
 }
 
-/// One recorded request: `# request <file> <form> <port|-> <accept|-> <descriptor>`.
+/// One recorded request: a `[[request]]` row of `requests.toml`, as `lab_call` sent it.
 #[derive(Clone, Debug)]
 struct RecordedRequest {
     file: String,
     form: String,
+    /// The URL host, a compose service name (empty for a request with no host).
+    host: String,
     port: Option<u16>,
     accept: Option<String>,
     /// `GET /path`, a method name, or the command line.
@@ -427,6 +430,9 @@ struct Request<'a> {
     port: Option<u16>,
     /// The entry's own `recognize.ports`: the only ports an entry that pins none may match.
     ports: Vec<u16>,
+    /// The compose service the lab runs this entry as (`LAB_SERVICES`); the recorded host
+    /// must be it. `None` for an entry the lab does not run.
+    host: Option<&'static str>,
 }
 
 /// One reviewed REST-to-gRPC/CLI equivalence: the catalog calls one thing, the lab
@@ -434,11 +440,13 @@ struct Request<'a> {
 struct Equivalent {
     /// The catalog side: form, port and descriptor (a command's words joined by spaces).
     catalog: (&'static str, Option<u16>, &'static str),
-    /// The recorded side: form, port, `Accept` (`None` for none) and the full descriptor.
+    /// The recorded side: form, port, `Accept` (`None` for none), the full descriptor and
+    /// the host (the compose service the REST call went to).
     recorded: (
         &'static str,
         Option<u16>,
         Option<&'static str>,
+        &'static str,
         &'static str,
     ),
     /// Why one stands for the other.
@@ -454,19 +462,19 @@ struct Equivalent {
 const EQUIVALENT_REQUESTS: [Equivalent; 3] = [
     Equivalent {
         catalog: ("grpc", Some(10009), "lnrpc.State/GetState"),
-        recorded: ("http", Some(8080), None, "GET /v1/state"),
+        recorded: ("http", Some(8080), None, "GET /v1/state", "lnd"),
         reason: "LND's REST proxy (grpc-gateway) maps State.GetState to GET /v1/state and returns the same `state` field (gRPC sends `state` as an enum number, REST as protojson enum names: K1 must render the names before matching, because the probe's `match` expects them)",
         doc: "lightningnetwork/lnd lnrpc/stateservice.yaml (https://lightning.engineering/api-docs/api/lnd/state/get-state/)",
     },
     Equivalent {
         catalog: ("grpc", Some(10009), "verrpc.Versioner/GetVersion"),
-        recorded: ("http", Some(8080), None, "GET /v2/versioner/version"),
+        recorded: ("http", Some(8080), None, "GET /v2/versioner/version", "lnd"),
         reason: "grpc-gateway maps Versioner.GetVersion to GET /v2/versioner/version, same `version` field",
         doc: "lightningnetwork/lnd lnrpc/verrpc/verrpc.yaml (https://lightning.engineering/api-docs/api/lnd/versioner/get-version/)",
     },
     Equivalent {
         catalog: ("cli", None, "lightning-cli getinfo"),
-        recorded: ("http", Some(3010), None, "POST /v1/getinfo"),
+        recorded: ("http", Some(3010), None, "POST /v1/getinfo", "cln"),
         reason: "clnrest exposes every JSON-RPC method as POST /v1/<method> with the same reply object that lightning-cli getinfo prints",
         doc: "https://docs.corelightning.org/docs/rest",
     },
@@ -502,6 +510,7 @@ fn request_matches_with(
                 && row.recorded.1 == recorded.port
                 && row.recorded.2 == recorded.accept.as_deref()
                 && row.recorded.3 == recorded.descriptor
+                && row.recorded.4 == recorded.host
         });
         if through_a_row {
             return Ok(());
@@ -577,6 +586,11 @@ fn request_equal(entry: &Request, recorded: &RecordedRequest) -> Result<(), Stri
             }
         }
     }
+    if let Some(host) = entry.host
+        && recorded.host != host
+    {
+        return fail(&format!("{}.host", entry.path));
+    }
     let port_ok = if has_port {
         entry.port == recorded.port
             || (entry.port.is_none() && recorded.port.is_some_and(|p| entry.ports.contains(&p)))
@@ -608,6 +622,7 @@ fn version_request<'a>(id: &'a str, e: &'a Entry, n: usize) -> Request<'a> {
         ask,
         port: e.version_call().endpoint_port(),
         ports: e.recognize().ports.iter().map(|p| p.port).collect(),
+        host: lab_service(id),
     }
 }
 
@@ -622,6 +637,7 @@ fn probe_request<'a>(id: &'a str, e: &'a Entry, i: usize, n: usize) -> Request<'
         ask: Some(Ask::Call(probe.call())),
         port: probe.port().or(e.version_call().endpoint_port()),
         ports: e.recognize().ports.iter().map(|p| p.port).collect(),
+        host: lab_service(id),
     }
 }
 
@@ -681,24 +697,118 @@ fn recordings(text: &str) -> Vec<Recorded> {
                 version: ver,
                 requests: Vec::new(),
             });
-        } else if let Some(rest) = l.strip_prefix("# request ") {
-            let mut w = rest.splitn(5, ' ');
-            let mut next = || w.next().expect("a request line has five parts");
-            let (file, form, port, accept) = (next(), next(), next(), next());
-            let descriptor = next();
-            out.last_mut()
-                .expect("a request line follows its service")
-                .requests
-                .push(RecordedRequest {
-                    file: file.to_string(),
-                    form: form.to_string(),
-                    port: (port != "-").then(|| port.parse().expect("a request port is a number")),
-                    accept: (accept != "-").then(|| accept.to_string()),
-                    descriptor: descriptor.to_string(),
-                });
         }
     }
+    // The requests come from requests.toml (written by lab/up.sh), one row per reply file;
+    // each goes to the service whose folder holds its file.
+    for q in parse_requests(&read(REQUESTS_FILE)).unwrap_or_else(|why| panic!("{why}")) {
+        let folder = q.file.split('/').next().unwrap_or("");
+        out.iter_mut()
+            .find(|r| r.service == folder)
+            .expect("a request row names a lab service")
+            .requests
+            .push(q);
+    }
     out
+}
+
+/// The recorded requests: written by `lab/up.sh`, committed as it wrote them.
+const REQUESTS_FILE: &str = "fixtures/lab-recorded/requests.toml";
+
+/// The rows of a `requests.toml`, by the grammar `lab/lib.sh` writes. Every key is
+/// checked; a failure names the row's index and the field, never a value.
+fn parse_requests(text: &str) -> Result<Vec<RecordedRequest>, String> {
+    let table = parse_table(text, "requests.toml")?;
+    if table.keys().any(|k| k != "format" && k != "request")
+        || table.get("format") != Some(&Value::Integer(1))
+    {
+        return Err("requests.toml: the top level is not `format = 1` and rows".into());
+    }
+    let rows = table
+        .get("request")
+        .and_then(Value::as_array)
+        .ok_or("requests.toml: no request rows")?;
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let row = row.as_table().ok_or(format!("request {i}: not a table"))?;
+        let text = |k: &str| -> Result<Option<&str>, String> {
+            match row.get(k) {
+                None => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => Err(format!("request {i}: {k} is not a string")),
+            }
+        };
+        let need = |k: &str| text(k)?.ok_or(format!("request {i}: {k} is missing"));
+        let grammar = |k: &str, v: &str, re: &str| {
+            if Regex::new(re).unwrap().is_match(v) {
+                Ok(())
+            } else {
+                Err(format!("request {i}: {k} is outside its grammar"))
+            }
+        };
+        const KEYS: [&str; 9] = [
+            "file",
+            "transport",
+            "method",
+            "host",
+            "port",
+            "path",
+            "accept",
+            "rpc_method",
+            "auth",
+        ];
+        if row.keys().any(|k| !KEYS.contains(&k.as_str())) {
+            return Err(format!("request {i}: an unknown field"));
+        }
+        let (file, transport, method) = (need("file")?, need("transport")?, need("method")?);
+        let (host, path) = (need("host")?, need("path")?);
+        grammar("file", file, r"^[a-z]+/[a-z0-9-]+\.json$")?;
+        grammar("host", host, r"^[a-z]+$")?;
+        grammar("path", path, r"^/[A-Za-z0-9/._-]*$")?;
+        if method != "GET" && method != "POST" {
+            return Err(format!("request {i}: method is outside its grammar"));
+        }
+        let port = match row.get("port") {
+            Some(Value::Integer(p)) if (1..=65535).contains(p) => u16::try_from(*p).ok(),
+            _ => None,
+        }
+        .ok_or(format!("request {i}: port is not 1 to 65535"))?;
+        let accept = text("accept")?;
+        if let Some(a) = accept {
+            grammar("accept", a, r"^[A-Za-z0-9.+/-]+$")?;
+            if a == "-" {
+                return Err(format!("request {i}: accept is outside its grammar"));
+            }
+        }
+        if let Some(a) = text("auth")?
+            && !["basic-gdwatch", "macaroon", "rune"].contains(&a)
+        {
+            return Err(format!("request {i}: auth is outside its grammar"));
+        }
+        let rpc = text("rpc_method")?;
+        let descriptor = match (transport, rpc) {
+            ("http", None) => format!("{method} {path}"),
+            ("rpc", Some(m)) if method == "POST" => {
+                grammar("rpc_method", m, r"^[a-z]+$")?;
+                m.to_string()
+            }
+            _ => return Err(format!("request {i}: transport and rpc_method disagree")),
+        };
+        out.push(RecordedRequest {
+            file: file.to_string(),
+            form: transport.to_string(),
+            host: host.to_string(),
+            port: Some(port),
+            accept: accept.map(str::to_string),
+            descriptor,
+        });
+    }
+    Ok(out)
+}
+
+/// The compose service the lab runs the catalog entry `id` as.
+fn lab_service(id: &str) -> Option<&'static str> {
+    LAB_SERVICES.iter().find(|(_, i)| *i == id).map(|(s, _)| *s)
 }
 
 fn lab_id(service: &str) -> Option<&'static str> {
@@ -725,6 +835,14 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
             return Err(format!(
                 "recording {n} ({id}): its id differs from what LAB_SERVICES says"
             ));
+        }
+        // Each recorded request went to the service whose folder holds its reply file.
+        for (i, q) in r.requests.iter().enumerate() {
+            if q.host != r.service || q.file.split('/').next() != Some(r.service.as_str()) {
+                return Err(format!(
+                    "recording {n} ({id}): request {i}: its host or reply folder is not the service"
+                ));
+            }
         }
         let entry = entries
             .get(id)
@@ -973,11 +1091,12 @@ fn whole_port(text: &str) -> Option<u64> {
     text.parse::<u64>().ok().filter(|p| (1..=65535).contains(p))
 }
 
-/// The text of a YAML scalar (a string, an integer), as a string.
+/// The text of a YAML string scalar. An integer scalar is no evidence of a port: the
+/// reader has already dropped its spelling (`018443` reads as 18443), so only a string,
+/// whose own characters can be checked, counts.
 fn yaml_text(y: &Yaml) -> Option<String> {
     match y {
         Yaml::String(s) => Some(s.clone()),
-        Yaml::Integer(i) => Some(i.to_string()),
         _ => None,
     }
 }
@@ -1024,9 +1143,7 @@ fn container_port_of(item: &str) -> Option<u64> {
     // An IPv6 host is in brackets; everything after its `]:` is `[host-port:]container-port`.
     let ports_part = if let Some(rest) = addr.strip_prefix('[') {
         let (ip, tail) = rest.split_once("]:")?;
-        if ip.is_empty() || !ip.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return None;
-        }
+        ip.parse::<Ipv6Addr>().ok()?;
         tail.to_string()
     } else {
         addr.to_string()
@@ -1037,14 +1154,12 @@ fn container_port_of(item: &str) -> Option<u64> {
         [container] => whole_port(container),
         [host, container] => {
             // host-port:container-port, or (unbracketed) host-ip:container-port.
-            let host_ok = whole_port(host).is_some()
-                || (!bracketed
-                    && !host.is_empty()
-                    && host.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+            let host_ok =
+                whole_port(host).is_some() || (!bracketed && host.parse::<Ipv4Addr>().is_ok());
             if host_ok { whole_port(container) } else { None }
         }
         [ip, host, container] if !bracketed => {
-            let ip_ok = !ip.is_empty() && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            let ip_ok = ip.parse::<Ipv4Addr>().is_ok();
             let host_ok = host.is_empty() || whole_port(host).is_some();
             if ip_ok && host_ok {
                 whole_port(container)
@@ -6164,9 +6279,19 @@ fn rec_req(
     accept: Option<&str>,
     descriptor: &str,
 ) -> RecordedRequest {
+    // The lab service a request of this shape goes to (the shipped ones).
+    let host = match (form, port) {
+        ("rpc", _) => "bitcoind",
+        ("grpc", _) | ("http", Some(8080 | 8081)) => "lnd",
+        ("cli", _) | ("http", Some(3010)) => "cln",
+        ("http", Some(3338)) => "nutshell",
+        ("http", _) => "strfry",
+        _ => "",
+    };
     RecordedRequest {
         file: "x/y.json".into(),
         form: form.into(),
+        host: host.into(),
         port,
         accept: accept.map(str::to_string),
         descriptor: descriptor.into(),
@@ -6505,6 +6630,7 @@ fn image_label_requests_compare_the_full_key() {
         ask: Some(Ask::ImageLabel(key)),
         port,
         ports: Vec::new(),
+        host: None,
     };
     assert!(request_matches(&ask(None), &rec_req("label", None, None, key)).is_ok());
     for (what, recording) in [
@@ -6617,8 +6743,25 @@ fn lab_ports_come_only_from_the_compose_grammar() {
     // A leading zero is not a port.
     assert!(whole_port("018443").is_none() && whole_port("18443") == Some(18443));
     assert!(ports_of("018443").is_empty());
-    // `expose:` items.
-    assert!(own_ports(&yaml("expose:\n  - 9735\n  - \"8080/tcp\"\n")).len() == 2);
+    // `expose:` items: a string scalar counts; an integer scalar never does (its spelling is
+    // gone: `018443` reads as 18443).
+    let exposed = own_ports(&yaml("expose:\n  - \"8080/tcp\"\n  - \"9735\"\n"));
+    assert!(exposed.len() == 2 && exposed.contains(&8080) && exposed.contains(&9735));
+    assert!(own_ports(&yaml("expose:\n  - 018443\n  - 8080\n")).is_empty());
+    assert!(own_ports(&yaml("ports:\n  - 8080\n")).is_empty());
+    // Round 15 (Codex M6): a host address is parsed as an address, never by character class.
+    assert!(
+        ports_of("[dead]:18080:50").is_empty(),
+        "`dead` is not an IPv6 address"
+    );
+    let only_8080 = ports_of("[fd00:12::1]:18080:8080");
+    assert!(only_8080.len() == 1 && only_8080.contains(&8080));
+    for bad in ["999.1.1.1:18080:50", "1.2.3:18080:50", "[1.2.3.4]:18080:50"] {
+        assert!(
+            ports_of(bad).is_empty(),
+            "an invalid address certified a port"
+        );
+    }
     // Cross-service evidence: a reviewed flag counts, an environment value does not.
     let services: BTreeMap<String, Yaml> = BTreeMap::from([
         (
@@ -6658,6 +6801,7 @@ fn lab_ports_come_only_from_the_compose_grammar() {
     check_lab_ports(&entries(), &lab_texts()).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_reply_inventory_refuses_symlinks() {
     // Codex catalog r13 LOW: a symlinked reply file or service folder is refused.
@@ -6756,213 +6900,6 @@ fn a_probe_read_through_the_helper_is_refused_for_an_unrecorded_path() {
     );
 }
 
-// The lines `lab/up.sh` writes as `# request`, read from its text: for every `record <svc>
-// <name>` the request of the nearest preceding `call` (or `btc_rpc <method>`). Only the
-// reviewed grammar of `call` is read; anything else is a failure, by line number only.
-
-/// The words of a `call` line up to its first redirect: single- and double-quoted
-/// words are kept with their quotes off. A line with an unbalanced quote is refused.
-fn shell_words(line: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut chars = line.chars().peekable();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        match chars.peek() {
-            None | Some('<') | Some('>') => return Some(out),
-            _ => {}
-        }
-        let mut word = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() || c == '<' || c == '>' {
-                break;
-            }
-            chars.next();
-            match c {
-                '\'' => loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        x => word.push(x),
-                    }
-                },
-                '"' => loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => word.push(chars.next()?),
-                        x => word.push(x),
-                    }
-                },
-                x => word.push(x),
-            }
-        }
-        out.push(word);
-    }
-}
-
-/// The request line of one `call`, from its arguments, by the grammar `call` enforces:
-/// `-H 'Content-Type: application/json'`, `-H 'Accept: <token>'`, `-H @-`, `--data <body>`,
-/// `--insecure`, `--pinnedpubkey <pin>` and exactly one URL. `rpc_method` is the caller's
-/// method for the `btc_rpc` wrapper, whose body must hold `$1` in the method slot.
-fn call_request(line: &str, n: usize, rpc_method: Option<&str>) -> Result<String, String> {
-    let bad = |why: &str| format!("up.sh line {n}: {why}");
-    let words = shell_words(line).ok_or(bad("a call line with an unbalanced quote"))?;
-    let url_re = Regex::new(r"^https?://[a-z]+:([0-9]{1,5})(/[A-Za-z0-9/._-]*)$").unwrap();
-    let accept_re = Regex::new(r"^Accept: ([A-Za-z0-9.+/-]+)$").unwrap();
-    let rpc_re =
-        Regex::new(r#"^\{"jsonrpc":"1\.0","id":"gd","method":"([a-z]+)","params":\[\]\}$"#)
-            .unwrap();
-    let (mut url, mut accept, mut body) = (None, None, None);
-    let mut it = words.iter().skip(1); // the word `call`
-    while let Some(w) = it.next() {
-        match w.as_str() {
-            "-H" => match it.next().map(String::as_str) {
-                Some("Content-Type: application/json" | "@-") => {}
-                Some(h) if accept_re.is_match(h) && accept.is_none() => {
-                    accept = Some(accept_re.captures(h).unwrap()[1].to_string());
-                }
-                _ => return Err(bad("a call header outside the reviewed set")),
-            },
-            "--data" if body.is_none() => {
-                body = Some(it.next().ok_or(bad("--data with no body"))?.clone());
-            }
-            "--insecure" => {}
-            "--pinnedpubkey" => match it.next().map(String::as_str) {
-                Some("$LND_PIN" | "$CLN_PIN") => {}
-                _ => return Err(bad("a pin outside the reviewed set")),
-            },
-            u if url.is_none() && url_re.is_match(u) => url = Some(u.to_string()),
-            _ => return Err(bad("a call argument outside the reviewed set")),
-        }
-    }
-    let url = url.ok_or(bad("a call with no URL"))?;
-    let c = url_re.captures(&url).unwrap();
-    let accept = accept.unwrap_or("-".into());
-    let body = match (body, rpc_method) {
-        (Some(b), Some(m)) => {
-            // The wrapper's body must put `$1` in the method slot, and nowhere else.
-            let want = r#"{"jsonrpc":"1.0","id":"gd","method":"$1","params":[]}"#;
-            if b != want || !Regex::new("^[a-z]+$").unwrap().is_match(m) {
-                return Err(bad("the btc_rpc body does not put $1 in the method slot"));
-            }
-            Some(b.replace("$1", m))
-        }
-        (b, _) => b,
-    };
-    if let Some(b) = &body
-        && let Some(m) = rpc_re.captures(b)
-    {
-        return Ok(format!("rpc {} {accept} {}", &c[1], &m[1]));
-    }
-    if rpc_method.is_some() {
-        return Err(bad("the btc_rpc call is not a JSON-RPC call"));
-    }
-    let method = if body.is_some() { "POST" } else { "GET" };
-    Ok(format!("http {} {accept} {method} {}", &c[1], &c[2]))
-}
-
-fn up_sh_requests(up: &str) -> Result<Vec<String>, String> {
-    let lines: Vec<&str> = up.lines().collect();
-    // The wrapper: `btc_rpc() {` at column 0 up to the `}` at column 0.
-    let start = lines
-        .iter()
-        .position(|l| l.starts_with("btc_rpc() {"))
-        .ok_or("up.sh has no btc_rpc wrapper".to_string())?;
-    let end = lines[start..]
-        .iter()
-        .position(|l| *l == "}")
-        .map(|e| start + e)
-        .ok_or("the btc_rpc wrapper is not closed".to_string())?;
-    let wrapper_calls: Vec<usize> = (start + 1..end)
-        .filter(|&i| lines[i].trim_start().starts_with("call "))
-        .collect();
-    if wrapper_calls.len() != 1 || !lines[wrapper_calls[0]].starts_with("  call ") {
-        return Err("the btc_rpc wrapper must hold exactly one call".into());
-    }
-    let wrapper = wrapper_calls[0];
-    let at_command =
-        Regex::new(r"(?:[;&|({]|\bthen|\bdo|\belse)\s*(?:call|record|btc_rpc)\s").unwrap();
-    let mut last: Option<String> = None;
-    let mut out: Vec<String> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let n = i + 1;
-        let t = line.trim_start();
-        if t.starts_with('#') || (start < i && i < end && i != wrapper) {
-            continue;
-        }
-        if i == wrapper {
-            continue; // read through `btc_rpc <method>` below
-        }
-        if line.starts_with("call ") {
-            last = Some(call_request(line, n, None)?);
-        } else if let Some(m) = line.strip_prefix("btc_rpc ") {
-            last = Some(call_request(lines[wrapper], wrapper + 1, Some(m.trim()))?);
-        } else if let Some(rest) = line.strip_prefix("record ") {
-            let w: Vec<&str> = rest.split(' ').collect();
-            if w.len() != 2 {
-                return Err(format!(
-                    "up.sh line {n}: a record takes a service and a name only"
-                ));
-            }
-            let req = last.take().ok_or(format!(
-                "up.sh line {n}: a record with no request before it"
-            ))?;
-            out.push(format!("{}/{}.json {req}", w[0], w[1]));
-        } else if t.starts_with("call ")
-            || t.starts_with("record ")
-            || t.starts_with("btc_rpc ")
-            || at_command.is_match(line)
-        {
-            return Err(format!(
-                "up.sh line {n}: a call or record that is not at column 0"
-            ));
-        }
-    }
-    // The manifest lists services in id order and, within a service, in the order up.sh
-    // recorded them: a stable sort by service gives the same.
-    out.sort_by(|a, b| a.split('/').next().cmp(&b.split('/').next()));
-    Ok(out)
-}
-
-/// `up.sh`, the manifest's `# request` lines and the recorded files agree: same lines in
-/// the same order, one per recorded file, and every file has one.
-fn check_up_sh_requests(up: &str, manifest: &str, files: &[String]) -> Result<(), String> {
-    let from_up = up_sh_requests(up)?;
-    let from_manifest: Vec<String> = manifest
-        .lines()
-        .filter_map(|l| l.strip_prefix("# request "))
-        .map(str::to_string)
-        .collect();
-    if from_up.len() != from_manifest.len() {
-        return Err(format!(
-            "up.sh makes {} requests, the manifest lists {}",
-            from_up.len(),
-            from_manifest.len()
-        ));
-    }
-    for (i, (a, b)) in from_up.iter().zip(&from_manifest).enumerate() {
-        if a != b {
-            return Err(format!("request line {i}: up.sh and the manifest differ"));
-        }
-    }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (i, line) in from_manifest.iter().enumerate() {
-        let file = line.split(' ').next().unwrap_or("");
-        if !seen.insert(file) {
-            return Err(format!("request line {i}: its file has a second line"));
-        }
-        if !files.iter().any(|f| f == file) {
-            return Err(format!("request line {i}: there is no such recorded file"));
-        }
-    }
-    for (i, f) in files.iter().enumerate() {
-        if !seen.contains(f.as_str()) {
-            return Err(format!("recorded file {i} has no request line"));
-        }
-    }
-    Ok(())
-}
-
 fn recorded_reply_files() -> Vec<String> {
     reply_files_in(&root().join("fixtures/lab-recorded/replies"))
         .unwrap_or_else(|why| panic!("{why}"))
@@ -6995,121 +6932,111 @@ fn reply_files_in(dir: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+// ---------- round 15: the recorded requests are data written by lab/up.sh ----------
+
 #[test]
-fn up_sh_request_lines_match_its_calls() {
-    // Max's decision 2026-11-30: the manifest's `# request` lines are what `lab/up.sh`
-    // passes to its calls, not a second copy that can drift.
-    let up = read("lab/up.sh");
-    let manifest = read("fixtures/lab-recorded/manifest.toml");
-    let files = recorded_reply_files();
-    assert_eq!(files.len(), 7, "the seven recorded replies");
-    check_up_sh_requests(&up, &manifest, &files).unwrap();
-    // Negative controls, in memory: each edit is caught, by index and never by text.
-    let edit = |from: &str, to: &str| {
+fn the_recorded_request_rows_are_the_recorded_reply_files() {
+    // The committed requests.toml has one row per recorded reply file and no other: the rows'
+    // `file`s are exactly the regular files under fixtures/lab-recorded/replies/ (the
+    // inventory refuses symlinks).
+    let rows = parse_requests(&read(REQUESTS_FILE)).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(rows.len(), 7, "the seven recorded replies");
+    let mut files: Vec<String> = rows.iter().map(|q| q.file.clone()).collect();
+    files.sort();
+    assert!(
+        files == recorded_reply_files(),
+        "the request rows and the recorded reply files differ"
+    );
+    // Each row's host is the folder of its file, which is a compose service (LAB_SERVICES).
+    for (i, q) in rows.iter().enumerate() {
+        let folder = q.file.split('/').next().unwrap();
         assert!(
-            up.matches(from).count() == 1,
-            "up.sh edit target is not unique"
-        );
-        up.replacen(from, to, 1)
-    };
-    let cases = [
-        (
-            "a changed port",
-            edit(
-                "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state </dev/null",
-                "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8081/v1/state </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "a changed path",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "call http://nutshell:3338/v1/infx </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "a dropped record",
-            edit("record strfry nip11\n", ""),
-            manifest.clone(),
-        ),
-        (
-            "an extra manifest line",
-            up.clone(),
-            format!("{manifest}# request strfry/nip11.json http 7777 - GET /\n"),
-        ),
-        (
-            "a changed accept",
-            edit("-H 'Accept: application/nostr+json' ", ""),
-            manifest.clone(),
-        ),
-        // Round 14 (Codex M1, Opus LOW 1): the grammar is enforced on the text.
-        (
-            "a -X method",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "call -X POST http://nutshell:3338/v1/info </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "--data-raw",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "call --data-raw x http://nutshell:3338/v1/info </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "a --header",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "call --header 'Accept: x' http://nutshell:3338/v1/info </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "an indented call",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "  call http://nutshell:3338/v1/info </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "a call after a condition",
-            edit(
-                "call http://nutshell:3338/v1/info </dev/null",
-                "true && call http://nutshell:3338/v1/info </dev/null",
-            ),
-            manifest.clone(),
-        ),
-        (
-            "a btc_rpc body with a fixed method",
-            edit(r#"\"method\":\"$1\""#, r#"\"method\":\"getnetworkinfo\""#),
-            manifest.clone(),
-        ),
-        (
-            "a record with a body argument",
-            edit(
-                "record strfry nip11\n",
-                "record strfry nip11 \"$HTTP_BODY\"\n",
-            ),
-            manifest.clone(),
-        ),
-    ];
-    for (what, up, manifest) in cases {
-        assert!(
-            check_up_sh_requests(&up, &manifest, &files).is_err(),
-            "{what} was not caught"
+            q.host == folder && lab_id(folder).is_some(),
+            "request {i}: its host is not the folder of its file, a lab service"
         );
     }
-    // A recorded file with no line, and a line for no file.
-    let mut fewer = files.clone();
-    fewer.pop();
-    assert!(check_up_sh_requests(&up, &manifest, &fewer).is_err());
-    let mut more = files.clone();
-    more.push("x/y.json".into());
-    assert!(check_up_sh_requests(&up, &manifest, &more).is_err());
+}
+
+#[test]
+fn a_request_to_another_service_certifies_nothing() {
+    // Codex catalog r14 M2: the host is compared. The nutshell request edited to go to `cln`
+    // no longer matches, and a recording whose host differs from its service fails the judge.
+    let cat = catalog::embedded().unwrap();
+    let ask = version_request("nutshell", cat.get("nutshell").unwrap(), 3);
+    let mut rec = rec_req("http", Some(3338), None, "GET /v1/info");
+    assert!(request_matches(&ask, &rec).is_ok());
+    rec.host = "cln".into();
+    assert_eq!(
+        request_matches(&ask, &rec),
+        Err("nutshell: version.call.host does not match recording #3".to_string())
+    );
+    // A table row is matched on the host too.
+    let lnd = cat.get("lnd").unwrap();
+    let probe = probe_request("lnd", lnd, 0, 3);
+    let mut state = rec_req("http", Some(8080), None, "GET /v1/state");
+    assert!(request_matches(&probe, &state).is_ok());
+    state.host = "cln".into();
+    assert!(request_matches(&probe, &state).is_err());
+    // The recorded-manifest judge refuses a row whose host is not its service.
+    let mut recs = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    check_recordings(&entries(), &recs).unwrap();
+    let n = recs.iter().position(|r| r.id == "nutshell").unwrap();
+    recs[n].requests[0].host = "cln".into();
+    assert!(check_recordings(&entries(), &recs).is_err());
+}
+
+#[test]
+fn requests_toml_is_read_strictly() {
+    // Each edit of a good file is refused, by row index and field name only.
+    let good = read(REQUESTS_FILE);
+    assert!(parse_requests(&good).is_ok());
+    for (what, from, to) in [
+        (
+            "an Accept of `-`",
+            "accept = \"application/nostr+json\"",
+            "accept = \"-\"",
+        ),
+        ("a port of 0", "port = 7777", "port = 0"),
+        ("a port over 65535", "port = 7777", "port = 70000"),
+        (
+            "a host with a digit",
+            "host = \"strfry\"",
+            "host = \"str1fry\"",
+        ),
+        (
+            "a path with a space",
+            "path = \"/v1/info\"",
+            "path = \"/v1/ info\"",
+        ),
+        (
+            "an unknown field",
+            "path = \"/v1/info\"",
+            "path = \"/v1/info\"\nextra = \"x\"",
+        ),
+        ("an unknown auth", "auth = \"rune\"", "auth = \"password\""),
+        (
+            "a PUT",
+            "method = \"GET\"\nhost = \"nutshell\"",
+            "method = \"PUT\"\nhost = \"nutshell\"",
+        ),
+        (
+            "an rpc row with no method",
+            "rpc_method = \"getnetworkinfo\"\n",
+            "",
+        ),
+        ("another format", "format = 1", "format = 2"),
+    ] {
+        assert!(good.matches(from).count() >= 1, "no target for {what}");
+        assert!(
+            parse_requests(&good.replacen(from, to, 1)).is_err(),
+            "{what} was accepted"
+        );
+    }
+    let Err(e) = parse_requests(&good.replacen("port = 3338", "port = 0", 1)) else {
+        panic!("a port of 0 was accepted");
+    };
+    assert!(
+        e == "request 5: port is not 1 to 65535",
+        "the refusal is not the row index and the field"
+    );
 }

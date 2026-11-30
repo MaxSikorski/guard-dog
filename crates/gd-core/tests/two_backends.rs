@@ -1725,3 +1725,91 @@ fn a_pipe_a_symlink_and_a_swapped_file_are_refused() {
     }
     assert_eq!(read_manifest_file(&a), Ok(Some("x".to_owned())));
 }
+
+const REQUESTS_RECORDED: &str = "fixtures/lab-recorded/requests.toml";
+const REQUESTS_LIVE: &str = "lab/.data/requests.toml";
+
+/// The `[[request]]` rows of a `requests.toml`, in order, each as its fields.
+fn request_rows(text: &str, what: &str) -> Result<Vec<Table>, String> {
+    let table: Table = toml::from_str(text).map_err(|_| format!("{what}: not valid TOML"))?;
+    if table.get("format") != Some(&Value::Integer(1)) {
+        return Err(format!("{what}: the format is not 1"));
+    }
+    table
+        .get("request")
+        .and_then(Value::as_array)
+        .ok_or(format!("{what}: no request rows"))?
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            r.as_table()
+                .cloned()
+                .ok_or(format!("{what}: row {i} is not a table"))
+        })
+        .collect()
+}
+
+/// Row for row, field for field. A difference names the row's index and the field's name,
+/// never a value.
+fn compare_request_rows(recorded: &[Table], live: &[Table]) -> Result<(), String> {
+    if recorded.len() != live.len() {
+        return Err(format!(
+            "the lab made {} requests, the recorded file has {}",
+            live.len(),
+            recorded.len()
+        ));
+    }
+    for (i, (a, b)) in recorded.iter().zip(live).enumerate() {
+        let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        for name in names {
+            if a.get(name) != b.get(name) {
+                return Err(format!("request {i}: field `{name}` differs"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_live_requests_equal_the_recorded_requests() {
+    // `lab/up.sh` writes the request behind each recorded reply as it sends it. The committed
+    // copy must be exactly what a live run writes: nightly, with GD_LAB=1, this fails when the
+    // script's requests and the committed file drift apart.
+    let recorded =
+        request_rows(&read(REQUESTS_RECORDED), REQUESTS_RECORDED).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(recorded.len(), 7, "the seven recorded replies");
+    if !lab_expected() {
+        notice(
+            "SKIPPED the_live_requests_equal_the_recorded_requests: set GD_LAB=1 while a lab is up (lab/up.sh)",
+        );
+        return;
+    }
+    let text = read_manifest_file(&root().join(REQUESTS_LIVE))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| {
+            panic!("GD_LAB=1 but {REQUESTS_LIVE} is missing: start the lab with lab/up.sh first")
+        });
+    let live = request_rows(&text, REQUESTS_LIVE).unwrap_or_else(|e| panic!("{e}"));
+    compare_request_rows(&recorded, &live).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_difference_in_the_requests_is_named_by_row_and_field() {
+    let good = request_rows(&read(REQUESTS_RECORDED), REQUESTS_RECORDED).unwrap();
+    assert_eq!(compare_request_rows(&good, &good), Ok(()));
+    let mut host = good.clone();
+    host[5].insert("host".into(), Value::String("cln".into()));
+    assert_eq!(
+        compare_request_rows(&good, &host),
+        Err("request 5: field `host` differs".to_string())
+    );
+    let mut extra = good.clone();
+    extra[2].insert("accept".into(), Value::String("text/html".into()));
+    assert_eq!(
+        compare_request_rows(&good, &extra),
+        Err("request 2: field `accept` differs".to_string())
+    );
+    assert!(compare_request_rows(&good, &good[1..]).is_err());
+    // The rows are in the order the replies were recorded, and the file is the one up.sh writes.
+    assert!(read(UP_SH).contains("lab_requests_toml > \"$DATA/requests.toml\""));
+}

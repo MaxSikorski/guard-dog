@@ -22,7 +22,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The compose project name.
@@ -1566,6 +1565,11 @@ struct Scratch {
 #[cfg(unix)]
 impl Scratch {
     fn new(name: &str, openssl: &str) -> Self {
+        Self::with_docker(name, openssl, "exit 0")
+    }
+
+    /// The same, with the body of the fake `docker` chosen by the test.
+    fn with_docker(name: &str, openssl: &str, docker: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("gd-lab-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1574,7 +1578,12 @@ impl Scratch {
         for f in ["up.sh", "down.sh", "lib.sh"] {
             fs::copy(root().join("lab").join(f), dir.join("lab").join(f)).unwrap();
         }
-        for (cmd, body) in [("docker", "exit 0"), ("jq", "exit 0"), ("openssl", openssl)] {
+        for (cmd, body) in [
+            ("docker", docker),
+            ("jq", "exit 0"),
+            ("openssl", openssl),
+            ("xxd", "exit 0"),
+        ] {
             let p = dir.join("bin").join(cmd);
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1915,10 +1924,21 @@ fn the_scanner_dockerfile_is_pinned_and_minimal() {
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
 }
 
-/// Everything wrong with `lab/up.sh` that this test can see in its text. The
-/// live run is the real check; this keeps the rules from being edited away.
-fn up_sh_problems(up: &str) -> Vec<String> {
+/// Everything wrong with `lab/up.sh` and `lab/lib.sh` (where `lab_call` and `lab_record`
+/// live) that this test can see in their text. The live run and the offline runs of
+/// `lab_call` are the real checks; this keeps the security rules from being edited away.
+/// No line is exempt: code these checks would misread is written so it needs no exemption.
+fn up_sh_problems(up: &str, lib: &str) -> Vec<String> {
+    let all = format!("{up}\n{lib}");
+    let up = all.as_str();
     let mut problems = Vec::new();
+    // A call site never hands curl a free-form header: `lab_call --auth` builds the one
+    // credential header from a checked variable.
+    for (n, line) in all.lines().enumerate() {
+        if line.contains("lab_call") && line.contains("-H @-") {
+            problems.push(format!("line {}: a call site passes -H @-", n + 1));
+        }
+    }
     for needle in [
         "WWW-Authenticate: Basic realm=\\\"jsonrpc\\\"",
         "https://lnd:8080/v1/state",
@@ -1957,10 +1977,6 @@ fn up_sh_problems(up: &str) -> Vec<String> {
             continue;
         }
         let n = n + 1;
-        // The argument grammar of `call` names the flags it accepts; it sends nothing.
-        if t.starts_with("--pinnedpubkey)") || t.starts_with("http://* | https://*)") {
-            continue;
-        }
         let shell_only = t.starts_with("[[")
             || t.starts_with("for ")
             || t.starts_with("REPLY_SECRETS=(")
@@ -2019,7 +2035,7 @@ fn up_sh_problems(up: &str) -> Vec<String> {
 /// credential against the REST ports, and keeps credentials off every command line.
 #[test]
 fn up_sh_proves_rest_identification_and_keeps_credentials_off_the_command_line() {
-    let problems = up_sh_problems(&read("lab/up.sh"));
+    let problems = up_sh_problems(&read("lab/up.sh"), &read("lab/lib.sh"));
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
 }
 
@@ -2027,59 +2043,108 @@ fn up_sh_proves_rest_identification_and_keeps_credentials_off_the_command_line()
 #[test]
 fn every_unsafe_edit_to_up_sh_is_caught() {
     let up = read("lab/up.sh");
-    let cases: [(&str, &str, &str); 9] = [
+    let lib = read("lab/lib.sh");
+    // Each edit names the file it is made in, `up` or `lib`; the text checks read both.
+    let cases: [(&str, &str, &str, &str); 14] = [
         // An https call with no pin, or a pin without --insecure.
         (
+            "up",
             "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "https://lnd:8080/v1/state",
             "https call without",
         ),
         (
+            "up",
             "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "--pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "without --insecure",
         ),
         // The rune on a command line, in the ways it could get there.
         (
+            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "clncli checkrune rune=abc method=getinfo",
             "\"rune=\" on a command line",
         ),
         (
+            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "X=\"$(docker exec cln echo \"$RUNE\")\"",
             "$RUNE on a command line",
         ),
         // A printf that only looks like the stdin form: the password still reaches a command line.
         (
+            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "printf x | curl -u \"gdwatch:$WATCH_PASSWORD\" http://x",
             "\"-u \" on a command line",
         ),
         // A basic-auth header or user on a command line.
         (
+            "up",
             "http://strfry:7777/ </dev/null",
             "-H \"Authorization: Basic x\" http://strfry:7777/ </dev/null",
             "\"Authorization:\" outside a printf",
         ),
         (
+            "up",
             "http://nutshell:3338/v1/info </dev/null",
             "-u gdwatch:$WATCH_PASSWORD http://nutshell:3338/v1/info </dev/null",
             "\"-u \" on a command line",
         ),
         // A macaroon on a command line.
         (
+            "up",
             "call http://nutshell:3338/v1/info </dev/null",
             "call -d $RUNE http://nutshell:3338/v1/info </dev/null",
             "$RUNE on a command line",
         ),
         // A listfunds refusal no longer checked for its text.
-        ("'not permitted'", "'x'", "lacks \"not permitted\""),
+        ("up", "'not permitted'", "'x'", "lacks \"not permitted\""),
+        // Round 15 (Codex M5): no line is exempt. An unpinned https request, or a pin with no
+        // --insecure, on any line of lib.sh or up.sh is caught, a credential on a command line
+        // in lib.sh is caught, and a call site may not hand curl a header on stdin itself.
+        (
+            "lib",
+            "lab_requests_toml() {",
+            "lab_call https://lnd:8080/v1/x </dev/null\nlab_requests_toml() {",
+            "https call without",
+        ),
+        (
+            "lib",
+            "lab_requests_toml() {",
+            "lab_call --pinnedpubkey x http://lnd:8080/v1/x </dev/null\nlab_requests_toml() {",
+            "without --insecure",
+        ),
+        (
+            "lib",
+            "lab_requests_toml() {",
+            "curl -u gdwatch:$WATCH_PASSWORD http://lnd:8080/\nlab_requests_toml() {",
+            "\"-u \" on a command line",
+        ),
+        (
+            "up",
+            "lab_call http://nutshell:3338/v1/info </dev/null",
+            "lab_call -H @- http://nutshell:3338/v1/info </dev/null",
+            "a call site passes -H @-",
+        ),
+        (
+            "up",
+            "lab_call --insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state </dev/null",
+            "lab_call --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state </dev/null",
+            "without --insecure",
+        ),
     ];
     let mut misses = Vec::new();
-    for (n, (from, to, want)) in cases.iter().enumerate() {
-        assert!(up.contains(from), "up.sh case {}: no {from:?}", n + 1);
-        let problems = up_sh_problems(&up.replacen(from, to, 1));
+    for (n, (file, from, to, want)) in cases.iter().enumerate() {
+        let text = if *file == "up" { &up } else { &lib };
+        assert!(text.contains(from), "case {}: no {from:?} in {file}", n + 1);
+        let edited = text.replacen(from, to, 1);
+        let problems = if *file == "up" {
+            up_sh_problems(&edited, &lib)
+        } else {
+            up_sh_problems(&up, &edited)
+        };
         if !problems.iter().any(|p| p.contains(want)) {
             misses.push(format!(
                 "case {}: expected {want:?}, got {problems:?}",
@@ -2252,462 +2317,438 @@ fn the_reply_checker_catches_planted_leaks() {
     }
 }
 
-/// A statement in `up.sh` that writes to the terminal or to `manifest.toml`.
-struct Output {
-    /// 1-based line of the command word.
-    line: usize,
-    /// Every shell variable named anywhere in its words (quoted or not).
-    vars: Vec<String>,
-    /// A command substitution other than the clock, or a backtick, in its words.
-    substitution: bool,
-    /// Written to the manifest (the `entry` function and the `{ ... } > manifest.toml` block).
-    manifest: bool,
-    /// A redirect that is neither a reviewed file nor a terminal stream.
-    odd_redirect: bool,
-    /// Whether it ends up on the terminal (false: piped, or into a reviewed file).
-    terminal: bool,
+// ---------- round 15: behaviour proved by running bash, never by reading it ----------
+
+/// The result of running a piece of bash with `lab/lib.sh` loaded and a stub `probe`.
+#[cfg(unix)]
+struct Harness {
+    code: Option<i32>,
+    stderr: String,
+    /// What the case wrote to `requests.toml` (empty if it failed first).
+    requests: String,
+    /// The reply files written, as `service/name.json`, sorted.
+    replies: Vec<String>,
+    /// Every argument the stub `probe` was given, one per line.
+    argv: String,
+    /// Everything the stub `probe` read on stdin.
+    stdin: String,
 }
 
-/// Where a shell statement's arguments end, and where its output goes.
-enum Sink {
-    Terminal,
-    Piped,
-    File,
-    OddFile,
+/// The credentials the harness uses: generated, regtest-shaped, never real.
+#[cfg(unix)]
+fn h_password() -> String {
+    format!("gdlabcanary-{}", "ab".repeat(32))
 }
+#[cfg(unix)]
+const H_MAC: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+#[cfg(unix)]
+const H_RUNE: &str = "Abc_def-ghi=jklMNO";
 
-/// The words of the statement whose command word ends at `from` in `text`, read to the
-/// first unquoted control operator (a backslash-newline continues the line). Returns
-/// the raw text of every word, quotes kept, and where the output goes.
-fn statement_words(text: &str, from: usize) -> (Vec<String>, Sink) {
-    let b: Vec<char> = text[from..].chars().collect();
-    let mut words: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut sink = Sink::Terminal;
-    // Skip a double-quoted span, with `$(...)` nested in it, from the opening quote.
-    fn dq(b: &[char], mut i: usize, w: &mut String) -> usize {
-        w.push(b[i]);
-        i += 1;
-        while i < b.len() && b[i] != '"' {
-            if b[i] == '\\' && i + 1 < b.len() {
-                w.push(b[i]);
-                i += 1;
-            } else if b[i] == '$' && i + 1 < b.len() && b[i + 1] == '(' {
-                let mut depth = 0;
-                while i < b.len() {
-                    w.push(b[i]);
-                    match b[i] {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                i += 1;
-                                break;
-                            }
-                        }
-                        '"' => {
-                            i = dq(b, i, w);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            w.push(b[i]);
-            i += 1;
-        }
-        if i < b.len() {
-            w.push(b[i]);
-            i += 1;
-        }
-        i
-    }
-    'outer: while i < b.len() {
-        match b[i] {
-            '\\' if b.get(i + 1) == Some(&'\n') => {
-                i += 2;
-                continue;
-            }
-            ' ' | '\t' => {
-                i += 1;
-                continue;
-            }
-            '\n' | ';' | '&' | ')' | '}' | '#' | '<' => break,
-            '|' => {
-                if b.get(i + 1) != Some(&'|') {
-                    sink = Sink::Piped;
-                }
-                break;
-            }
-            '>' => {
-                let mut j = i + 1;
-                if b.get(j) == Some(&'>') {
-                    j += 1;
-                }
-                while b.get(j).is_some_and(|c| *c == ' ') {
-                    j += 1;
-                }
-                let target: String = b[j..]
-                    .iter()
-                    .take_while(|c| !c.is_whitespace() && **c != ';' && **c != ')')
-                    .collect();
-                sink = if target.starts_with("&1") || target.starts_with("&2") {
-                    Sink::Terminal
-                } else if target == "/dev/null"
-                    || target == "\"$3\""
-                    || target.starts_with("\"$DATA/")
-                    || target.starts_with("\"$REPLIES/")
-                {
-                    Sink::File
-                } else {
-                    Sink::OddFile
-                };
-                break;
-            }
-            _ => {}
-        }
-        let mut w = String::new();
-        while i < b.len() {
-            let c = b[i];
-            if c.is_whitespace() || matches!(c, ';' | '|' | '>' | '<' | ')' | '}') {
-                break;
-            }
-            if c == '\\' {
-                if b.get(i + 1) == Some(&'\n') {
-                    i += 2;
-                    continue 'outer;
-                }
-                w.push(c);
-                i += 1;
-                if i < b.len() {
-                    w.push(b[i]);
-                    i += 1;
-                }
-            } else if c == '\'' {
-                w.push(c);
-                i += 1;
-                while i < b.len() && b[i] != '\'' {
-                    w.push(b[i]);
-                    i += 1;
-                }
-                if i < b.len() {
-                    w.push(b[i]);
-                    i += 1;
-                }
-            } else if c == '"' {
-                i = dq(&b, i, &mut w);
-            } else {
-                w.push(c);
-                i += 1;
-            }
-        }
-        if !w.is_empty() {
-            words.push(w);
-        }
-    }
-    (words, sink)
-}
-
-/// Every terminal-writing or manifest-writing statement in `up.sh` text: `fail`,
-/// `refuse`, `step`, `echo`, `printf` (and `entry`, which prints a manifest block), single-
-/// or double-quoted, with their arguments. A statement piped on, captured in `$(...)` or
-/// `<(...)`, or redirected into a reviewed file under `$DATA`/`$REPLIES` is not on the
-/// terminal. The bodies of `fail`, `step` and `refuse` (which print the caller's text,
-/// checked at every call) and of the functions that only ever run inside `$(...)` are
-/// not statements to read; `up_sh_output_problems` checks those functions are only
-/// called that way.
-fn up_sh_outputs(up: &str) -> Vec<Output> {
-    let lines: Vec<&str> = up.lines().collect();
-    let mut skip = vec![false; lines.len() + 1];
-    let mut manifest = vec![false; lines.len() + 1];
-    let mut file_group = vec![false; lines.len() + 1];
-    let mut open: Vec<usize> = Vec::new();
-    let mut in_func: Option<(&str, bool)> = None;
-    for (i, l) in lines.iter().enumerate() {
-        let t = l.trim();
-        let opens = l.find("() {").filter(|&k| {
-            !l[..k].contains(' ') && (l[k + 4..].is_empty() || l[k + 4..].starts_with(" #"))
-        });
-        if let Some(name) = opens.map(|k| &l[..k]) {
-            let captured = ["plain", "hexrand", "secret", "rpcauth", "pin_of", "fail"];
-            in_func = Some((name, captured.contains(&name)));
-        }
-        if let Some((name, skipped)) = in_func {
-            if skipped {
-                skip[i] = true;
-            }
-            if name == "entry" {
-                manifest[i] = true;
-            }
-            if *l == "}" {
-                in_func = None;
-            }
-        }
-        if l.starts_with("step() {") || l.starts_with("refuse() {") {
-            skip[i] = true;
-        }
-        if t == "{" {
-            open.push(i);
-        } else if l.starts_with('}')
-            && let Some(o) = open.pop()
-        {
-            let target = l[1..].trim();
-            for j in o..=i {
-                if target == "> \"$DATA/manifest.toml\"" {
-                    manifest[j] = true;
-                } else if target.starts_with("> \"$DATA/") {
-                    file_group[j] = true;
-                }
-            }
-        }
-    }
-    let command = Regex::new(
-        r"(?m)(?:^[ \t]*|[;&|({][ \t]*|\bthen[ \t]+|\bdo[ \t]+|\belse[ \t]+)(fail|refuse|step|echo|printf|entry)[ \t]",
-    )
-    .unwrap();
-    let var = Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9*@#?])").unwrap();
-    let clock = Regex::new(r"\$\(date \+%s\)|\$\(\(|\)\)").unwrap();
-    let mut out = Vec::new();
-    for c in command.captures_iter(up) {
-        let whole = c.get(0).unwrap();
-        let word = c.get(1).unwrap();
-        let line = up[..word.start()].matches('\n').count();
-        // `$(printf ...)` and `<(printf ...)` are captured, not printed.
-        let lead = &up[whole.start()..word.start()];
-        if lead.trim_start().starts_with('(') && whole.start() > 0 {
-            let before = up.as_bytes()[whole.start() - 1];
-            if before == b'$' || before == b'<' {
-                continue;
-            }
-        }
-        let before_paren = up[..whole.start() + lead.find('(').unwrap_or(0)]
-            .chars()
-            .last();
-        if lead.contains('(') && matches!(before_paren, Some('$' | '<')) {
-            continue;
-        }
-        if skip[line] || lines[line].trim_start().starts_with('#') {
-            continue;
-        }
-        let (words, sink) = statement_words(up, word.end());
-        let text = words.join(" ");
-        let text_nc = clock.replace_all(&text, "");
-        let vars = var.captures_iter(&text).map(|v| v[1].to_string()).collect();
-        out.push(Output {
-            line: line + 1,
-            vars,
-            substitution: text_nc.contains("$(") || text.contains('`'),
-            manifest: manifest[line],
-            odd_redirect: matches!(sink, Sink::OddFile),
-            terminal: !file_group[line] && matches!(sink, Sink::Terminal) && !manifest[line],
-        });
-    }
-    out
-}
-
-/// Problems with what `up.sh` writes to the terminal or to `manifest.toml`: a value read
-/// from a service reaches either only after it is proven equal to a trusted literal or
-/// matched against a strict shape; everything else is fixed text. Only reviewed
-/// variables may appear in a message or a manifest line: names the script itself fixed
-/// (`svc`, `name`, `what`, `tool`, `1`, loop variables over fixed lists), counts and
-/// numbers it computed, the HTTP status (a checked three-digit number), the expected-
-/// version label, the lab's own constants, the five `*_VER` values (proven equal to the
-/// pinned image's label in step 9) and `$HEIGHT` (a strict shape, checked before the
-/// summary). A manifest line may also name `$LAB_ARCH`, `$LAB_STORAGE`, `$LAB_EXPOSURE`
-/// and the `*_RAW` texts (each already checked by `plain` and compared by
-/// `two_backends`); `$BTC_CHAIN` may not appear in it: the chain line is the literal.
-/// A problem names the line number only.
-fn up_sh_output_problems(up: &str) -> Vec<String> {
-    const TERMINAL: [&str; 25] = [
-        "bad",
-        "svc",
-        "name",
-        "what",
-        "tool",
-        "1",
-        "n",
-        "c",
-        "rc",
-        "want",
-        "HTTP_STATUS",
-        "LND_REFUSED_STATUS",
-        "CLN_REFUSED_STATUS",
-        "ELAPSED",
-        "MAX_SECONDS",
-        "CHANNEL_SATS",
-        "BTC_VER",
-        "LND_VER",
-        "CLN_VER",
-        "STRFRY_VER",
-        "NUT_VER",
-        "HEIGHT",
-        "LAB_ARCH",
-        "LAB_STORAGE",
-        "LAB_EXPOSURE",
-    ];
-    const MANIFEST_EXTRA: [&str; 7] = ["2", "3", "4", "img", "lid", "line", "LAB_ARCH"];
-    let mut problems = Vec::new();
-    let outputs = up_sh_outputs(up);
-    let mut fails = 0;
-    let mut printfs = 0;
-    for o in &outputs {
-        let at = o.line;
-        if o.substitution {
-            problems.push(format!(
-                "line {at}: a command substitution in what is written"
-            ));
-        }
-        if o.odd_redirect {
-            problems.push(format!("line {at}: a redirect that is not a reviewed file"));
-        }
-        if !o.terminal && !o.manifest {
-            continue;
-        }
-        for name in &o.vars {
-            let ok = if o.manifest {
-                (TERMINAL.contains(&name.as_str())
-                    && !matches!(name.as_str(), "HTTP_STATUS" | "HEIGHT"))
-                    || name.ends_with("_RAW")
-                    || MANIFEST_EXTRA.contains(&name.as_str())
-            } else {
-                TERMINAL.contains(&name.as_str())
-            };
-            if !ok {
-                problems.push(format!(
-                    "line {at}: a variable that is not allowed in {}",
-                    if o.manifest {
-                        "the manifest"
-                    } else {
-                        "a message"
-                    }
+/// Run `case` (bash) after `lab/lib.sh`, with a stub `probe` that records its argument
+/// list and stdin and answers 200 with `$BODY`, and a `fail` that prints one line and
+/// exits 1 (as up.sh's does). `case` ends with `lab_requests_toml` to keep the file.
+#[cfg(unix)]
+fn run_lib(name: &str, case: &str) -> Harness {
+    let dir = std::env::temp_dir().join(format!("gd-lab-lib-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script = format!(
+        r#"set -euo pipefail
+LAB_DIR='{lab}'
+D='{dir}'
+. "$LAB_DIR/lib.sh"
+fail() {{ echo "FAILED: $*" >&2; exit 1; }}
+BODY='{{"ok":1}}'
+probe() {{
+  for a in "$@"; do printf '%s\n' "$a"; done >> "$D/argv.log"
+  cat >> "$D/stdin.log"
+  printf '%s\n200\nEND' "$BODY"
+}}
+: > "$D/argv.log"; : > "$D/stdin.log"
+REPLIES="$D/replies"
+WATCH_PASSWORD='{pw}'
+MAC_HEX='{mac}'
+RUNE='{rune}'
+REPLY_SECRETS=("$WATCH_PASSWORD" "$MAC_HEX" "$RUNE")
+{case}
+lab_requests_toml > "$D/requests.toml"
+"#,
+        lab = root().join("lab").display(),
+        dir = dir.display(),
+        pw = h_password(),
+        mac = H_MAC,
+        rune = H_RUNE,
+    );
+    let out = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    let mut replies = Vec::new();
+    if let Ok(top) = fs::read_dir(dir.join("replies")) {
+        for svc in top.flatten() {
+            for f in fs::read_dir(svc.path()).unwrap().flatten() {
+                replies.push(format!(
+                    "{}/{}",
+                    svc.file_name().to_string_lossy(),
+                    f.file_name().to_string_lossy()
                 ));
             }
         }
-        if o.terminal {
-            fails += 1;
-            printfs += usize::from(o.vars.iter().any(|v| v == "HEIGHT"));
-        }
     }
-    if fails < 70 {
-        problems.push(format!("only {fails} terminal statements were found"));
-    }
-    // `$HEIGHT` is shape-checked before the summary prints it.
-    let check = up.find("[[ $HEIGHT =~ ^[0-9]{1,9}$ ]] || fail \"");
-    let first_use = outputs
-        .iter()
-        .find(|o| o.terminal && o.vars.iter().any(|v| v == "HEIGHT"))
-        .map(|o| o.line);
-    match (check, first_use) {
-        (Some(c), Some(l)) if up[..c].matches('\n').count() + 1 < l => {}
-        _ => problems.push("the block height is printed without a shape check before it".into()),
-    }
-    if printfs == 0 {
-        problems.push("the health summary prints no height".into());
-    }
-    // The chain: checked at collection time, and the manifest holds the literal.
-    if !up.contains("[ \"$BTC_CHAIN\" = regtest ] || fail \"") {
-        problems.push("the chain is not required to be regtest where it is read".into());
-    }
-    // Functions whose own output is read only through `$(...)`.
-    for name in ["plain", "hexrand", "secret", "rpcauth", "pin_of"] {
-        let call = Regex::new(&format!(
-            r"(?:^[ \t]*|[;&|({{][ \t]*|\bthen[ \t]+|\bdo[ \t]+)({name})\b[ \t)]"
-        ))
-        .unwrap();
-        for (i, l) in up.lines().enumerate() {
-            if l.trim_start().starts_with('#') {
-                continue;
-            }
-            for m in call.captures_iter(l) {
-                let whole = m.get(0).unwrap();
-                let op = &l[whole.start()..m.get(1).unwrap().start()];
-                let captured = op.contains('(') && l[..whole.start()].ends_with(['$', '<']);
-                if !captured {
-                    problems.push(format!(
-                        "line {}: a capture-only function called bare",
-                        i + 1
-                    ));
-                }
-            }
-        }
-    }
-    problems
+    replies.sort();
+    let h = Harness {
+        code: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        requests: fs::read_to_string(dir.join("requests.toml")).unwrap_or_default(),
+        replies,
+        argv: fs::read_to_string(dir.join("argv.log")).unwrap_or_default(),
+        stdin: fs::read_to_string(dir.join("stdin.log")).unwrap_or_default(),
+    };
+    let _ = fs::remove_dir_all(&dir);
+    h
 }
 
-/// No terminal message and no manifest line in `up.sh` holds a value the lab read from
-/// a service that has not been checked.
+/// up.sh's seven request shapes, in its order, with the same `lab_call` arguments and the
+/// same `lab_record` names.
+#[cfg(unix)]
+const SEVEN_CALLS: &str = r#"
+RPC='{"jsonrpc":"1.0","id":"gd","method":"getnetworkinfo","params":[]}'
+lab_call -H 'Content-Type: application/json' --data "$RPC" --auth basic-gdwatch http://bitcoind:18443/
+lab_record bitcoind getnetworkinfo
+RPC='{"jsonrpc":"1.0","id":"gd","method":"getblockchaininfo","params":[]}'
+lab_call -H 'Content-Type: application/json' --data "$RPC" --auth basic-gdwatch http://bitcoind:18443/
+lab_record bitcoind getblockchaininfo
+lab_call --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= https://lnd:8080/v1/state </dev/null
+lab_record lnd state
+lab_call --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= --auth macaroon https://lnd:8080/v2/versioner/version
+lab_record lnd versioner-version
+lab_call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= --auth rune https://cln:3010/v1/getinfo
+lab_record cln getinfo
+lab_call http://nutshell:3338/v1/info </dev/null
+lab_record nutshell info
+lab_call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
+lab_record strfry nip11
+"#;
+
+/// The requests file `lab_call` and `lab_record` write for up.sh's seven calls is the
+/// committed `fixtures/lab-recorded/requests.toml`, byte for byte, and the stub probe
+/// never sees a credential in its arguments (only on stdin, as headers).
+#[cfg(unix)]
 #[test]
-fn up_sh_prints_and_records_only_checked_values() {
-    let up = read("lab/up.sh");
-    let problems = up_sh_output_problems(&up);
-    assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
-    // Negative controls: each edit, put in memory, is caught.
-    for (what, from, to) in [
-        (
-            "the old LND REST message",
-            "fail \"LND's REST versioner does not report the pinned image's version\"",
-            "fail \"LND's REST versioner says '$LND_REST_VER', not the pinned image's version\"",
-        ),
-        (
-            "the old clnrest message",
-            "fail \"clnrest does not report the pinned image's version\"",
-            "fail \"clnrest says '$CLN_REST_VER', not the pinned image's version\"",
-        ),
-        (
-            "the old version-mismatch message",
-            "fail \"$svc does not report the version its pinned image is labelled with\"",
-            "fail \"$svc reports version '$got' but its pinned image is labelled '$want'\"",
-        ),
-        (
-            "a body in a message",
-            "fail \"bitcoind $1 over HTTP returned an error\"",
-            "fail \"bitcoind $1 returned $HTTP_BODY\"",
-        ),
-        (
-            "a body in a step",
-            "step \"mined 101 blocks\"",
-            "step \"mined 101 blocks, said $HTTP_BODY\"",
-        ),
-        (
-            "a single-quoted message",
-            "fail \"could not read LND's expected version\"",
-            "fail 'could not read $LND_REST_RAW'",
-        ),
-        (
-            "the height check removed",
-            "[[ $HEIGHT =~ ^[0-9]{1,9}$ ]] || fail \"bitcoind gave an unexpected block height\"\n",
-            "",
-        ),
-        (
-            "an echo of a raw value",
-            "echo \"  manifest: lab/.data/manifest.toml",
-            "echo \"  $STRFRY_RAW manifest: lab/.data/manifest.toml",
-        ),
-        (
-            "the chain variable in the manifest",
-            "printf 'chain = \"regtest\"\\n'",
-            "printf 'chain = \"%s\"\\n' \"$BTC_CHAIN\"",
-        ),
-        (
-            "the chain check removed",
-            "[ \"$BTC_CHAIN\" = regtest ] || fail \"bitcoind does not report the regtest chain\"\n",
-            "",
-        ),
-        (
-            "a raw value piped to the terminal in a printf",
-            "printf '  %-9s %-20s %s\\n' cln \"$CLN_VER\" \"CHANNELD_NORMAL\"",
-            "printf '  %-9s %-20s %s\\n' cln \"$CLN_RAW\" \"CHANNELD_NORMAL\"",
-        ),
-    ] {
+fn lab_call_writes_the_committed_requests_for_up_shs_seven_calls() {
+    let h = run_lib("seven", SEVEN_CALLS);
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert!(
+        h.requests == read("fixtures/lab-recorded/requests.toml"),
+        "the rows written differ from fixtures/lab-recorded/requests.toml"
+    );
+    assert_eq!(h.replies.len(), 7);
+    let b64 = {
+        // base64 of "gdwatch:<password>", as lab_call builds it.
+        let out = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(
+                "printf 'gdwatch:%s' '{}' | openssl base64 -A",
+                h_password()
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(b64.len() > 40);
+    for secret in [h_password().as_str(), H_MAC, H_RUNE, b64.as_str()] {
         assert!(
-            up.matches(from).count() == 1,
-            "up.sh lacks a unique target for: {what}"
-        );
-        assert!(
-            !up_sh_output_problems(&up.replacen(from, to, 1)).is_empty(),
-            "not caught: {what}"
+            !h.argv.contains(secret),
+            "a credential reached the probe's argument list"
         );
     }
+    // On stdin, as the one header each call asked for.
+    assert!(h.stdin.contains(&format!("Authorization: Basic {b64}\n")));
+    assert!(
+        h.stdin
+            .contains(&format!("Grpc-Metadata-macaroon: {H_MAC}\n"))
+    );
+    assert!(h.stdin.contains(&format!("Rune: {H_RUNE}\n")));
+    // Four requests with a login ask curl to read headers from stdin; the others do not.
+    assert_eq!(h.argv.lines().filter(|l| *l == "@-").count(), 4);
+}
+
+/// Each argument outside the reviewed grammar fails the run with nothing recorded.
+#[cfg(unix)]
+#[test]
+fn lab_call_refuses_everything_outside_its_grammar() {
+    let cases: [(&str, &str); 20] = [
+        (
+            "method flag",
+            "lab_call -X POST http://nutshell:3338/v1/info",
+        ),
+        (
+            "data-raw",
+            "lab_call --data-raw x http://nutshell:3338/v1/info",
+        ),
+        (
+            "long header flag",
+            "lab_call --header 'Accept: x' http://nutshell:3338/v1/info",
+        ),
+        (
+            "second url",
+            "lab_call http://nutshell:3338/v1/info http://cln:3010/v1/getinfo",
+        ),
+        (
+            "free-form stdin header",
+            "lab_call -H @- http://nutshell:3338/v1/info </dev/null",
+        ),
+        (
+            "accept of -",
+            "lab_call -H 'Accept: -' http://nutshell:3338/v1/info",
+        ),
+        (
+            "two accepts",
+            "lab_call -H 'Accept: a/b' -H 'Accept: c/d' http://nutshell:3338/v1/info",
+        ),
+        (
+            "another header",
+            "lab_call -H 'X-Other: 1' http://nutshell:3338/v1/info",
+        ),
+        (
+            "two data",
+            "lab_call --data a --data b http://nutshell:3338/v1/info",
+        ),
+        (
+            "unknown auth",
+            "lab_call --auth password http://nutshell:3338/v1/info",
+        ),
+        (
+            "two auths",
+            "lab_call --auth rune --auth rune http://cln:3010/v1/getinfo",
+        ),
+        ("no url", "lab_call --insecure"),
+        (
+            "a header with no value",
+            "lab_call http://nutshell:3338/v1/info -H",
+        ),
+        ("port 0", "lab_call http://nutshell:0/v1/info"),
+        ("port over 65535", "lab_call http://nutshell:65536/v1/info"),
+        ("upper-case host", "lab_call http://Nutshell:3338/v1/info"),
+        (
+            "a bad pin",
+            "lab_call --insecure --pinnedpubkey 'sha256//x y' https://lnd:8080/v1/state",
+        ),
+        ("ftp", "lab_call ftp://nutshell:3338/v1/info"),
+        (
+            "a path with a space",
+            "lab_call 'http://nutshell:3338/v1/ info'",
+        ),
+        (
+            "a rune that is two lines",
+            "RUNE=$'abc\\nAccept: x'; lab_call --auth rune http://cln:3010/v1/getinfo",
+        ),
+    ];
+    for (n, (what, case)) in cases.iter().enumerate() {
+        let h = run_lib(&format!("grammar{n}"), case);
+        assert_eq!(h.code, Some(1), "{what}: it was not refused");
+        assert!(h.stderr.starts_with("FAILED: "), "{what}: {}", h.stderr);
+        assert!(
+            h.requests.is_empty() && h.replies.is_empty(),
+            "{what}: something was written"
+        );
+        assert!(h.argv.is_empty(), "{what}: curl was run");
+    }
+}
+
+/// The grammar is applied to the whole argument list, so its positive shapes hold too: a
+/// `--data` after other arguments is a POST, a JSON-RPC body is named by its own method,
+/// and a host that is not the service recorded fails.
+#[cfg(unix)]
+#[test]
+fn lab_call_reads_the_whole_argument_list() {
+    let h = run_lib(
+        "late-data",
+        "lab_call http://nutshell:3338/v1/info --data '{}' </dev/null\nlab_record nutshell info",
+    );
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert!(
+        h.requests
+            .contains("method = \"POST\"\nhost = \"nutshell\"")
+    );
+    assert!(h.requests.contains("transport = \"http\"") && !h.requests.contains("rpc_method"));
+    let h = run_lib(
+        "other-rpc",
+        "lab_call --data '{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"getblockcount\",\"params\":[]}' http://bitcoind:18443/\nlab_record bitcoind getblockcount",
+    );
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert!(
+        h.requests.contains("transport = \"rpc\"")
+            && h.requests.contains("rpc_method = \"getblockcount\"")
+    );
+    // A body that only looks like the JSON-RPC shape is an ordinary POST.
+    let h = run_lib(
+        "near-rpc",
+        "lab_call --data '{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"Get\",\"params\":[]}' http://bitcoind:18443/\nlab_record bitcoind x",
+    );
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert!(h.requests.contains("transport = \"http\"") && !h.requests.contains("rpc_method"));
+    // The host is the service: a request to `cln` recorded as `nutshell` fails, nothing written.
+    let h = run_lib(
+        "host-drift",
+        "lab_call http://cln:3338/v1/info </dev/null\nlab_record nutshell info",
+    );
+    assert_eq!(h.code, Some(1));
+    assert!(h.replies.is_empty() && h.requests.is_empty());
+    // A record with no call before it fails.
+    let h = run_lib("no-call", "lab_record nutshell info");
+    assert_eq!(h.code, Some(1));
+    assert!(h.replies.is_empty());
+}
+
+/// `lab_record` checks the decoded reply too: a credential or the canary hidden by a JSON
+/// escape, in a value or a key, is refused before any file is opened; a clean reply is
+/// written byte for byte.
+#[cfg(unix)]
+#[test]
+fn lab_record_refuses_a_credential_hidden_by_a_json_escape() {
+    let call = "lab_call http://nutshell:3338/v1/info </dev/null\n";
+    for (n, (what, body)) in [
+        (
+            "the canary with its first letter escaped",
+            format!("{{\"x\":\"\\u0067dlabcanary-{}\"}}", "ab".repeat(32)),
+        ),
+        (
+            "the macaroon with an escaped digit",
+            "{\"x\":\"\\u0030a1b2c3d4e5f60718293a4b5c6d7e8f9\"}".to_string(),
+        ),
+        (
+            "the rune with an escaped letter",
+            "{\"x\":[\"\\u0041bc_def-ghi=jklMNO\"]}".to_string(),
+        ),
+        (
+            "the rune as a key",
+            "{\"\\u0041bc_def-ghi=jklMNO\":1}".to_string(),
+        ),
+        (
+            "the rune as it is",
+            "{\"x\":\"Abc_def-ghi=jklMNO\"}".to_string(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let h = run_lib(
+            &format!("escape{n}"),
+            &format!("BODY='{body}'\n{call}lab_record nutshell info"),
+        );
+        assert_eq!(h.code, Some(1), "{what}: it was recorded");
+        assert!(
+            h.stderr.contains("holds a credential") || h.stderr.contains("holds a canary"),
+            "{what}: {}",
+            h.stderr
+        );
+        assert!(h.replies.is_empty(), "{what}: a reply file was written");
+    }
+    // A clean reply is written exactly as it came.
+    let h = run_lib(
+        "clean",
+        &format!(
+            "BODY='{{ \"b\": 2,  \"a\":\"\\u00e9 x\" }}'\n{call}lab_record nutshell info\ncat \"$REPLIES/nutshell/info.json\" >&2"
+        ),
+    );
+    assert_eq!(h.code, Some(0), "{}", h.stderr);
+    assert!(
+        h.stderr == "{ \"b\": 2,  \"a\":\"\\u00e9 x\" }",
+        "the reply was changed"
+    );
+}
+
+/// Whether `bytes` holds only printable ASCII, newline and tab.
+#[cfg(unix)]
+fn only_safe_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b'\n' | b'\t' | 0x20..=0x7e))
+}
+
+/// A fake `openssl` that is good enough for up.sh to get through credential generation.
+#[cfg(unix)]
+const FAKE_OPENSSL: &str = r#"case "$1" in
+  rand) printf '%0*d' $(( $3 * 2 )) 0 | tr 0 a ;;
+  dgst) cat > /dev/null; echo "HMAC-SHA2-256(stdin)= $(printf '%064d' 0 | tr 0 b)" ;;
+esac"#;
+
+/// Round 15 (Opus 1, Codex 4): everything up.sh writes on stdout and on stderr passes through
+/// one filter. A fake tool puts ESC, BEL and CSI sequences on both streams on the way to a
+/// REFUSED exit (3); neither stream holds a byte outside printable ASCII, newline and tab,
+/// the streams stay separate, the exit code is the script's own, and the lab is removed.
+#[cfg(unix)]
+#[test]
+fn up_sh_puts_only_printable_text_on_the_terminal() {
+    let s = Scratch::with_docker(
+        "filter",
+        FAKE_OPENSSL,
+        r#"case "$*" in
+  *"config -q"*)
+    printf 'out \033[1mbold\033]0;title\007 \033[2J\n'
+    printf 'err \033[31mred\007 \033[2K\n' >&2 ;;
+esac
+exit 0"#,
+    );
+    let out = s.run("up.sh");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        only_safe_bytes(&out.stdout),
+        "stdout holds a control or non-ASCII byte"
+    );
+    assert!(
+        only_safe_bytes(&out.stderr),
+        "stderr holds a control or non-ASCII byte"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("out ?[1mbold?]0;title?"), "{stdout}");
+    assert!(err.contains("err ?[31mred?"), "{err}");
+    assert!(
+        !stdout.contains("err ") && !err.contains("out "),
+        "the streams were mixed"
+    );
+    assert!(err.contains("REFUSED"), "{err}");
+    assert!(!s.dir.join("lab/.data").exists(), "lab/.data left behind");
+    assert!(s.lock().symlink_metadata().is_err(), "lock left behind");
+}
+
+/// A TERM sent to the script reaches its child: the exit code is 130 and the lock is gone.
+#[cfg(unix)]
+#[test]
+fn a_signal_to_up_sh_still_cleans_up() {
+    let s = Scratch::with_docker(
+        "term",
+        FAKE_OPENSSL,
+        r#"if [ "$1" = compose ]; then sleep 2; fi
+exit 0"#,
+    );
+    let mut child = std::process::Command::new("/bin/bash")
+        .arg(s.dir.join("lab/up.sh"))
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", s.dir.join("bin").display()),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while s.lock().symlink_metadata().is_err() {
+        assert!(t0.elapsed().as_secs() < 10, "up.sh never took the lock");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert!(s.lock().symlink_metadata().is_err(), "lock left behind");
 }

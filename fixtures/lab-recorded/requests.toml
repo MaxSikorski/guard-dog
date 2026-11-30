@@ -1,0 +1,65 @@
+# Written by lab/up.sh: the request behind each recorded reply, as sent.
+format = 1
+
+[[request]]
+file = "bitcoind/getnetworkinfo.json"
+transport = "rpc"
+method = "POST"
+host = "bitcoind"
+port = 18443
+path = "/"
+rpc_method = "getnetworkinfo"
+auth = "basic-gdwatch"
+
+[[request]]
+file = "bitcoind/getblockchaininfo.json"
+transport = "rpc"
+method = "POST"
+host = "bitcoind"
+port = 18443
+path = "/"
+rpc_method = "getblockchaininfo"
+auth = "basic-gdwatch"
+
+[[request]]
+file = "lnd/state.json"
+transport = "http"
+method = "GET"
+host = "lnd"
+port = 8080
+path = "/v1/state"
+
+[[request]]
+file = "lnd/versioner-version.json"
+transport = "http"
+method = "GET"
+host = "lnd"
+port = 8080
+path = "/v2/versioner/version"
+auth = "macaroon"
+
+[[request]]
+file = "cln/getinfo.json"
+transport = "http"
+method = "POST"
+host = "cln"
+port = 3010
+path = "/v1/getinfo"
+auth = "rune"
+
+[[request]]
+file = "nutshell/info.json"
+transport = "http"
+method = "GET"
+host = "nutshell"
+port = 3338
+path = "/v1/info"
+
+[[request]]
+file = "strfry/nip11.json"
+transport = "http"
+method = "GET"
+host = "strfry"
+port = 7777
+path = "/"
+accept = "application/nostr+json"
