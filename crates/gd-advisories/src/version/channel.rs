@@ -244,6 +244,13 @@ impl VersionScheme for DualChannel<'_> {
         self.0.parse(raw)
     }
 
+    /// A SEMVER range's events are strict SemVer: no `v` prefix, then read in
+    /// channel order.
+    fn parse_semver_boundary(&self, raw: &str) -> Result<ChannelVersion, VersionError> {
+        SemVer.parse(raw)?;
+        self.0.parse(raw)
+    }
+
     fn same_identity(&self, a: &str, b: &str) -> Option<bool> {
         self.0.same_identity(a, b)
     }
@@ -309,7 +316,7 @@ fn dual_check(
         entry_index,
         installed,
     );
-    // The picker below and the trait rule (SEMVER events are strict SemVer) agree.
+    // Both halves read SEMVER events strictly.
     let b = evaluate_entry_with(
         &GoTag,
         &|k: &RangeKind| -> &dyn VersionScheme<Version = SemVerVersion> {
