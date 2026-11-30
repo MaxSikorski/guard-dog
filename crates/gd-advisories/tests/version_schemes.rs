@@ -1492,15 +1492,21 @@ fn mutant_cln_legacy_misordered_is_caught() {
 fn describe_refuses_a_modded_marker_everywhere() {
     // `-modded` is CLN's marker. strfry's reader must not read it as a SemVer
     // prerelease named `modded`.
-    for s in [
+    for (i, s) in [
         "1.1.2-modded",
         "1.1.2-148-g4cd3cf6-modded",
         "1.2.0-rc.1-modded",
-    ] {
-        assert!(GitDescribe.parse(s).is_err(), "parse {s}");
-        assert!(GitDescribe.parse_describe(s).is_err(), "parse_describe {s}");
-        assert!(GitDescribe.candidate(s).is_err(), "candidate {s}");
-        assert_eq!(GitDescribe.same_identity(s, s), None, "identity {s}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(GitDescribe.parse(s).is_err(), "parse case #{i}");
+        assert!(
+            GitDescribe.parse_describe(s).is_err(),
+            "parse_describe case #{i}"
+        );
+        assert!(GitDescribe.candidate(s).is_err(), "candidate case #{i}");
+        assert_eq!(GitDescribe.same_identity(s, s), None, "identity case #{i}");
     }
     // The dirty marker keeps its own spelling in identity: a dirty build is
     // neither the clean build nor a modded one.
@@ -1554,7 +1560,7 @@ fn cln_a_modded_value_through_the_evaluator_is_never_out_of_range() {
 
 #[test]
 fn describe_refuses_the_broken_marker_and_markers_on_either_side_of_metadata() {
-    for s in [
+    for (i, s) in [
         "2.0.0-broken",
         "1.1.2-148-g4cd3cf6-broken",
         "1.1.2-modded+meta",
@@ -1565,11 +1571,17 @@ fn describe_refuses_the_broken_marker_and_markers_on_either_side_of_metadata() {
         "2.0.0+vendor-broken",
         "1.2.0-rc.1-broken",
         "1.1.2-dirty-dirty",
-    ] {
-        assert!(GitDescribe.parse(s).is_err(), "parse {s}");
-        assert!(GitDescribe.parse_describe(s).is_err(), "parse_describe {s}");
-        assert!(GitDescribe.candidate(s).is_err(), "candidate {s}");
-        assert_eq!(GitDescribe.same_identity(s, s), None, "identity {s}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(GitDescribe.parse(s).is_err(), "parse case #{i}");
+        assert!(
+            GitDescribe.parse_describe(s).is_err(),
+            "parse_describe case #{i}"
+        );
+        assert!(GitDescribe.candidate(s).is_err(), "candidate case #{i}");
+        assert_eq!(GitDescribe.same_identity(s, s), None, "identity case #{i}");
     }
     // As a boundary.
     assert_eq!(
@@ -1600,29 +1612,38 @@ fn describe_refuses_the_broken_marker_and_markers_on_either_side_of_metadata() {
         UnknownReason::UnreadableListedVersion
     );
     // Markers after build metadata: boundary and list entry.
-    for s in [
+    for (i, s) in [
         "1.1.2+meta-broken",
         "1.1.2+meta-modded",
         "2.0.0+vendor-broken",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let events = format!(r#"[{{"introduced":"0"}},{{"fixed":"{s}"}}]"#);
         assert_eq!(
             reason(&describe_ev(&events, "2.0.0")),
             UnknownReason::UnparseableBoundary,
-            "boundary {s}"
+            "boundary case #{i}"
         );
         let adv = git_advisory(json!([]), json!([s]));
         assert_eq!(
             reason(&evaluate_entry(&GitDescribe, &adv, 0, Some("2.0.0"))),
             UnknownReason::UnreadableListedVersion,
-            "listed {s}"
+            "listed case #{i}"
         );
     }
     // CLN.
-    for s in ["24.11-broken", "v24.11-12-gabc1234-broken"] {
-        assert!(Calver.parse(s).is_err(), "parse {s}");
-        assert!(Calver.parse_describe(s).is_err(), "parse_describe {s}");
-        assert!(Calver.candidate(s).is_err(), "candidate {s}");
+    for (i, s) in ["24.11-broken", "v24.11-12-gabc1234-broken"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(Calver.parse(s).is_err(), "parse case #{i}");
+        assert!(
+            Calver.parse_describe(s).is_err(),
+            "parse_describe case #{i}"
+        );
+        assert!(Calver.candidate(s).is_err(), "candidate case #{i}");
         assert_eq!(
             reason(&cln_ev(r#"[{"introduced":"0"},{"fixed":"24.11"}]"#, s)),
             UnknownReason::InstalledVersionUnparseable,
@@ -1718,4 +1739,34 @@ fn strfry_tag_budget_counts_the_whole_version() {
         vec!["b"; 30].join(".")
     );
     assert!(GitDescribe.parse(&within).is_ok());
+}
+
+/// Fix round 8: a failing assertion must never print a test input, so no
+/// assertion, panic or expect message interpolates one. A message that sits on
+/// its own line (a string literal starting the line) is checked too.
+#[test]
+fn no_assert_message_prints_a_test_input() {
+    let src = fs::read_to_string(root().join("crates/gd-advisories/tests/version_schemes.rs"))
+        .expect("the test file should be readable");
+    #[rustfmt::skip]
+    let needles = [
+        "{s}", "{bad}", "{v}", "{raw}", "{input}", "{s:?}", "{bad:?}", // guard-exempt
+    ];
+    let mut hits = Vec::new();
+    for (i, line) in src.lines().enumerate() {
+        if line.contains("guard-exempt") {
+            continue;
+        }
+        let checked = line.contains("assert")
+            || line.contains("panic!")
+            || line.contains(".expect(")
+            || line.trim_start().starts_with('"');
+        if checked && needles.iter().any(|n| line.contains(n)) {
+            hits.push(i + 1);
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "assertion messages print a test input at lines {hits:?}"
+    );
 }
