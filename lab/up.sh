@@ -207,9 +207,37 @@ step "least-privileged logins: bitcoind gdwatch, LND info:read, CLN getinfo rune
 # call [curl arguments]: sets HTTP_STATUS, HTTP_BODY and HTTP_AUTH (the
 # WWW-Authenticate header, if any). Whatever is on stdin goes to curl.
 HTTP_STATUS="" HTTP_BODY="" HTTP_AUTH=""
+# The request behind each recorded reply is written into the manifest from the
+# arguments `call` actually passes to curl, never from a second literal:
+# `call` hands its URL, its Accept header, its method and (for JSON-RPC) the
+# body's method to `sent`, which keeps them in LAST_REQUEST; `record` moves that
+# into REQUEST_LINES, and `entry` prints it (catalog.rs checks the text against
+# fixtures/lab-recorded/manifest.toml).
+LAST_REQUEST="" REQUEST_LINES=""
+# sent <form> <HTTP method or JSON-RPC method> <url> <accept or ->: the form, the
+# port and the path come out of the one URL string passed to curl.
+sent() {
+  local form=$1 what=$2 url=$3 accept=$4 re='^https?://[a-z]+:([0-9]{1,5})(/[A-Za-z0-9/._-]*)$' port path
+  [[ $url =~ $re ]] || fail "a request URL has an unexpected shape"
+  port=${BASH_REMATCH[1]} path=${BASH_REMATCH[2]}
+  case $form in
+    rpc) LAST_REQUEST="rpc $port $accept $what" ;;
+    http) LAST_REQUEST="http $port $accept $what $path" ;;
+    *) fail "unknown request form" ;;
+  esac
+}
 probe() { dc run --rm -T probe --silent --show-error --max-time 10 --write-out '\n%{http_code}\n%header{www-authenticate}END' "$@"; }
 call() {
-  local out rest re='^[0-9]{3}$'
+  local out rest re='^[0-9]{3}$' a url="" accept=- method=GET rpc="" rpcre='"method":"([a-z]+)"'
+  for a in "$@"; do
+    case $a in
+      *://*) url=$a ;; # sent checks it is http(s) with a port
+      Accept:\ *) accept=${a#Accept: } ;;
+      --data) method=POST ;;
+    esac
+    if [[ $a =~ $rpcre ]]; then rpc=${BASH_REMATCH[1]}; fi
+  done
+  if [ -n "$rpc" ]; then sent rpc "$rpc" "$url" "$accept"; else sent http "$method" "$url" "$accept"; fi
   out="$(probe "$@")" || fail "a request from the probe to the lab failed"
   HTTP_AUTH="${out##*$'\n'}"
   HTTP_AUTH="${HTTP_AUTH%END}"
@@ -251,8 +279,11 @@ record() {
   done
   [[ $body != *gdlabcanary-* ]] || fail "the $svc $name reply holds a canary: not recording it"
   printf '%s' "$body" | jq -e . >/dev/null || fail "the $svc $name reply is not JSON"
+  [ -n "$LAST_REQUEST" ] || fail "the $svc $name reply has no request behind it: not recording it"
   mkdir -p "$REPLIES/$svc"
   printf '%s' "$body" > "$REPLIES/$svc/$name.json"
+  REQUEST_LINES="${REQUEST_LINES}${svc}/${name}.json ${LAST_REQUEST}"$'\n'
+  LAST_REQUEST=""
 }
 
 # bitcoind, no credential: only a 401 with Basic realm="jsonrpc" says "Bitcoin Core's RPC".
@@ -296,7 +327,7 @@ call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/ve
 LND_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "LND's REST versioner reply has no version"
 LND_REST_VER="$(plain "$LND_REST_RAW")"
 LND_WANT="$(label lnd expected-version)" || fail "could not read LND's expected version"
-[ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner says '$LND_REST_VER', not the pinned image's version"
+[ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner does not report the pinned image's version"
 record lnd versioner-version "$HTTP_BODY"
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v1/balance/blockchain < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 case $HTTP_STATUS in 403 | 500) ;; *) fail "the info:read macaroon was not refused the blockchain balance over REST (HTTP $HTTP_STATUS)" ;; esac
@@ -309,7 +340,7 @@ case $HTTP_STATUS in 200 | 201) ;; *) fail "the getinfo rune could not call clnr
 CLN_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "clnrest getinfo reply has no version"
 CLN_REST_VER="$(plain "$CLN_REST_RAW")"
 CLN_WANT="$(label cln expected-version)" || fail "could not read Core Lightning's expected version"
-[ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest says '$CLN_REST_VER', not the pinned image's version"
+[ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest does not report the pinned image's version"
 record cln getinfo "$HTTP_BODY"
 call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/listfunds < <(printf 'Rune: %s\n' "$RUNE")
 case $HTTP_STATUS in 2*) fail "the getinfo rune was allowed clnrest listfunds" ;; esac
@@ -341,7 +372,7 @@ NUT_VER="${NUT_RAW#Nutshell/}"
 for pair in "bitcoind:$BTC_VER" "lnd:$LND_VER" "cln:$CLN_VER" "strfry:$STRFRY_VER" "nutshell:$NUT_VER"; do
   svc="${pair%%:*}" got="${pair#*:}"
   want="$(label "$svc" expected-version)"
-  [ "$got" = "$want" ] || fail "$svc reports version '$got' but its pinned image is labelled '$want'"
+  [ "$got" = "$want" ] || fail "$svc does not report the version its pinned image is labelled with"
 done
 step "versions match the pinned images"
 
@@ -421,11 +452,12 @@ entry() { # compose-service reported-text how-it-was-read version
   lid="$(label "$1" id)"
   printf '\n# %s reported "%s" (%s)\n# image %s\n[[service]]\nid = "%s"\nversion = "%s"\n' \
     "$1" "$2" "$3" "$img" "$lid" "$4"
-  # The full request behind each recorded reply file, for the catalog judge:
-  # file, form, port (- for none), Accept (- for none), then the call.
-  shift 4
-  local req
-  for req in "$@"; do printf '# request %s\n' "$req"; done
+  # The request behind each recorded reply file, for the catalog judge: file, form,
+  # port, Accept (- for none), then the call, as `call` sent it (see `sent`).
+  local line
+  while IFS= read -r line; do
+    if [[ $line == "$1/"* ]]; then printf '# request %s\n' "$line"; fi
+  done <<< "$REQUEST_LINES"
 }
 {
   printf '# Written by lab/up.sh. Every version was read from the running service itself,\n'
@@ -434,21 +466,17 @@ entry() { # compose-service reported-text how-it-was-read version
   printf 'chain = "%s"\n' "$BTC_CHAIN"
   printf 'arch = "%s"\nblock_storage = "%s"\nexposure = "%s"\n' "$LAB_ARCH" "$LAB_STORAGE" "$LAB_EXPOSURE"
   printf 'description = "Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint."\n'
-  entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER" \
-    "bitcoind/getnetworkinfo.json rpc - - getnetworkinfo"
-  entry cln "$CLN_RAW" "lightning-cli getinfo .version" "$CLN_VER" \
-    "cln/getinfo.json cli - - lightning-cli getinfo"
-  entry lnd "$LND_RAW" "lncli version .lnd.version" "$LND_VER" \
-    "lnd/versioner-version.json grpc 10009 - verrpc.Versioner/GetVersion" \
-    "lnd/state.json grpc 10009 - lnrpc.State/GetState"
-  entry nutshell "$NUT_RAW" "NUT-06 GET /v1/info .version" "$NUT_VER" \
-    "nutshell/info.json http 3338 - GET /v1/info"
-  entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER" \
-    "strfry/nip11.json http 7777 application/nostr+json GET /"
+  entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER"
+  entry cln "$CLN_RAW" "lightning-cli getinfo .version" "$CLN_VER"
+  entry lnd "$LND_RAW" "lncli version .lnd.version" "$LND_VER"
+  entry nutshell "$NUT_RAW" "NUT-06 GET /v1/info .version" "$NUT_VER"
+  entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER"
 } > "$DATA/manifest.toml"
 chmod 644 "$DATA/manifest.toml"
 
-# 11. Health summary. Never prints a credential.
+# 11. Health summary. Never prints a credential. Messages that go to the terminal
+# name a service and the failed check in fixed text; the only service-read values
+# printed are the versions below, which step 9 proved equal to the pinned images' labels.
 ELAPSED=$(( $(date +%s) - T0 ))
 HEIGHT="$(bcli getblockcount)"
 echo

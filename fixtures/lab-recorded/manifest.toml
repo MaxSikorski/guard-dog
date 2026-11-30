@@ -15,22 +15,23 @@ description = "Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Ligh
 [[service]]
 id = "bitcoin-core"
 version = "32.1"
-# request bitcoind/getnetworkinfo.json rpc - - getnetworkinfo
+# request bitcoind/getnetworkinfo.json rpc 18443 - getnetworkinfo
+# request bitcoind/getblockchaininfo.json rpc 18443 - getblockchaininfo
 
 # cln reported "v26.06.9" (lightning-cli getinfo .version)
 # image elementsproject/lightningd@sha256:de74289ddcccb68cd60543b08b2b8594002d819125d200492e17a95166d56577
 [[service]]
 id = "core-lightning"
 version = "26.06.9"
-# request cln/getinfo.json cli - - lightning-cli getinfo
+# request cln/getinfo.json http 3010 - POST /v1/getinfo
 
 # lnd reported "0.21.6-beta" (lncli version .lnd.version)
 # image lightninglabs/lnd@sha256:54b3c87ad0bc3fea3fab8af23ace6421147ea97e6b56bf3911592d7853c185b8
 [[service]]
 id = "lnd"
 version = "0.21.6-beta"
-# request lnd/versioner-version.json grpc 10009 - verrpc.Versioner/GetVersion
-# request lnd/state.json grpc 10009 - lnrpc.State/GetState
+# request lnd/state.json http 8080 - GET /v1/state
+# request lnd/versioner-version.json http 8080 - GET /v2/versioner/version
 
 # nutshell reported "Nutshell/0.21.0" (NUT-06 GET /v1/info .version)
 # image cashubtc/nutshell@sha256:beed25e291357368e35e1698bf2e4645d97ed435232a8f8ff6501c77d67c0b90

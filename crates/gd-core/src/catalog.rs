@@ -2164,13 +2164,28 @@ fn check_under_upstream(
 fn check_source(id: &str, up: &Upstream, field: &str, src: &str) -> R<()> {
     if src.starts_with("https://") {
         check_under_upstream(id, up, field, None, src, true)
-    } else if src.contains("..") || src.starts_with('/') {
+    } else if is_repo_path(src) {
+        Ok(())
+    } else {
         Err(format!(
             "{field} must be a file in the repo or a URL under the upstream"
         ))
-    } else {
-        Ok(())
     }
+}
+
+/// A repo-relative path: `/`-separated, each segment non-empty and made only of
+/// `[A-Za-z0-9._-]`, never `.` or `..`. A scheme, a colon, a backslash or a leading
+/// slash is therefore never a path.
+fn is_repo_path(src: &str) -> bool {
+    !src.is_empty()
+        && src.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
 }
 
 /// An advisory example's `source`: a `.json` file under `advisories/corpus/`.

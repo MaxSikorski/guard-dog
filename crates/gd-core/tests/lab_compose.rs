@@ -2232,3 +2232,86 @@ fn the_reply_checker_catches_planted_leaks() {
         );
     }
 }
+
+/// Problems with the `fail "..."` messages in `up.sh` text: a message goes to the
+/// terminal, so it names the service and the failed check in fixed text and
+/// interpolates no value read from a service reply. Only these variables may appear:
+/// names the script itself fixed (`svc`, `name`, `what`, `tool`, `1`), counts and
+/// numbers it computed (`n`, `c`, `rc`), the HTTP status (a checked three-digit
+/// number) and the expected-version label read from the pinned compose file (`want`).
+fn up_sh_fail_message_problems(up: &str) -> Vec<String> {
+    const ALLOWED: [&str; 9] = ["svc", "name", "what", "tool", "1", "n", "c", "rc", "want"];
+    let mut problems = Vec::new();
+    let var = |rest: &str| -> String {
+        let rest = rest.trim_start_matches('{');
+        rest.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let mut at = 0;
+    let mut index = 0;
+    while let Some(i) = up[at..].find("fail \"") {
+        let start = at + i + "fail \"".len();
+        let mut end = start;
+        let bytes = up.as_bytes();
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        let msg = &up[start..end.min(up.len())];
+        index += 1;
+        if msg.contains("$(") || msg.contains('`') {
+            problems.push(format!("fail message {index}: a command substitution"));
+        }
+        for (d, _) in msg.match_indices('$') {
+            let name = var(&msg[d + 1..]);
+            let reply = name.ends_with("_RAW")
+                || name.ends_with("_VER")
+                || matches!(name.as_str(), "got" | "HTTP_BODY" | "HTTP_AUTH");
+            if reply {
+                problems.push(format!("fail message {index}: a value read from a service"));
+            } else if name != "HTTP_STATUS" && !ALLOWED.contains(&name.as_str()) {
+                problems.push(format!(
+                    "fail message {index}: a variable that is not allowed"
+                ));
+            }
+        }
+        at = end.min(up.len());
+    }
+    if index < 50 {
+        problems.push(format!("only {index} fail messages were found"));
+    }
+    problems
+}
+
+/// No `fail` message in `up.sh` prints a value the lab read from a service.
+#[test]
+fn up_sh_fail_messages_print_no_service_value() {
+    let up = read("lab/up.sh");
+    let problems = up_sh_fail_message_problems(&up);
+    assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
+    // Negative controls: the old messages, put back, are each caught.
+    for (from, to) in [
+        (
+            "fail \"LND's REST versioner does not report the pinned image's version\"",
+            "fail \"LND's REST versioner says '$LND_REST_VER', not the pinned image's version\"",
+        ),
+        (
+            "fail \"clnrest does not report the pinned image's version\"",
+            "fail \"clnrest says '$CLN_REST_VER', not the pinned image's version\"",
+        ),
+        (
+            "fail \"$svc does not report the version its pinned image is labelled with\"",
+            "fail \"$svc reports version '$got' but its pinned image is labelled '$want'\"",
+        ),
+        (
+            "fail \"bitcoind $1 over HTTP returned an error\"",
+            "fail \"bitcoind $1 returned $HTTP_BODY\"",
+        ),
+    ] {
+        assert!(up.contains(from), "up.sh lacks the message to edit");
+        assert!(
+            !up_sh_fail_message_problems(&up.replacen(from, to, 1)).is_empty(),
+            "a message with a service value was not caught"
+        );
+    }
+}
