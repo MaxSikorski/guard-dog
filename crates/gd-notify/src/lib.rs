@@ -38,6 +38,9 @@
 //!
 //! # Sending
 //!
+//! The key store and `send_alerts` draw their randomness from the OS
+//! internally. `send_alerts` also reads the system clock internally.
+//!
 //! ```
 //! use gd_notify::alert::{Alert, Chain};
 //! use gd_notify::relay::{PublishOutcome, RelayUrl};
@@ -103,6 +106,15 @@ pub mod test_support {
         Keys::from_secret_hex(text)
     }
 
+    /// Opens the key store with caller-supplied randomness for tests.
+    #[cfg(target_os = "linux")]
+    pub fn load_or_create_with(
+        state_dir: &std::path::Path,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Keys, NotifyError> {
+        crate::keyfile::load_or_create_with(state_dir, entropy)
+    }
+
     /// Sends with a fixture key and caller-supplied time and randomness.
     pub fn send_alerts_with(
         relay: &crate::relay::RelayUrl,
@@ -125,6 +137,15 @@ pub mod test_support {
         entropy: &mut dyn crate::Entropy,
     ) -> Result<crate::event::Event, crate::NotifyError> {
         crate::event::gift_wrap_dm(sender, recipient, message, clock, entropy)
+    }
+
+    /// NIP-44 encryption with caller-supplied randomness for tests.
+    pub fn nip44_encrypt_with(
+        conversation_key: &[u8; 32],
+        plaintext: &str,
+        entropy: &mut dyn Entropy,
+    ) -> Result<String, NotifyError> {
+        crate::nip44::encrypt_with_entropy(conversation_key, plaintext, entropy)
     }
 
     /// NIP-44 encryption with a given nonce, for the official vectors only.

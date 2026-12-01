@@ -32,6 +32,11 @@ pub struct Keys {
 pub struct SenderKey(Keys);
 
 impl SenderKey {
+    /// The sender's public key as 64 lowercase hex characters.
+    pub fn public_hex(&self) -> Result<String, NotifyError> {
+        self.0.public_hex()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn new(keys: Keys) -> Self {
         Self(keys)

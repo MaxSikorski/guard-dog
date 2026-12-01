@@ -146,10 +146,17 @@ pub(crate) fn encrypt_with_nonce(
     Ok(base64_encode(&out))
 }
 
-/// Encrypts `plaintext` with a fresh random nonce.
-/// An entropy source that leaves the nonce all zero is refused: a fixed nonce
-/// would repeat across messages.
-pub fn encrypt(
+/// Encrypts `plaintext` with a fresh nonce from the OS random generator.
+///
+/// ```compile_fail,E0061
+/// let _ = gd_notify::nip44::encrypt(&[1u8; 32], "x", &mut gd_notify::OsEntropy);
+/// ```
+pub fn encrypt(conversation_key: &[u8; 32], plaintext: &str) -> Result<String, NotifyError> {
+    encrypt_with_entropy(conversation_key, plaintext, &mut crate::OsEntropy)
+}
+
+/// Refuses an entropy source that leaves the nonce all zero.
+pub(crate) fn encrypt_with_entropy(
     conversation_key: &[u8; 32],
     plaintext: &str,
     entropy: &mut dyn Entropy,

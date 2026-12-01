@@ -534,7 +534,7 @@ fn dumpability_error(_: Errno) -> NotifyError {
     refuse("could not stop this process from being dumped")
 }
 
-pub(super) fn load_or_create(
+pub(crate) fn load_or_create_with(
     state_dir: &Path,
     entropy: &mut dyn Entropy,
 ) -> Result<Keys, NotifyError> {
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn loading_or_creating_a_key_leaves_the_process_not_dumpable() {
         let dir = temp_dir("not-dumpable");
-        let keys = load_or_create(&dir, &mut crate::OsEntropy);
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy);
         assert!(keys.is_ok(), "key store must open");
         assert!(
             matches!(
@@ -755,7 +755,8 @@ mod tests {
         symlink("real", base.join("inner")).unwrap();
         for link in ["outer", "inner"] {
             assert_eq!(
-                load_or_create(&base.join(link).join("state"), &mut crate::OsEntropy).unwrap_err(),
+                load_or_create_with(&base.join(link).join("state"), &mut crate::OsEntropy)
+                    .unwrap_err(),
                 refuse(SYMLINK_ON_PATH)
             );
         }
@@ -772,12 +773,12 @@ mod tests {
         make_dir(&open, 0o777);
         make_dir(&dir, 0o700);
         assert_eq!(
-            load_or_create(&dir, &mut crate::OsEntropy).unwrap_err(),
+            load_or_create_with(&dir, &mut crate::OsEntropy).unwrap_err(),
             refuse(ABOVE_OPEN)
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
-        assert!(load_or_create(&dir, &mut crate::OsEntropy).is_ok());
+        assert!(load_or_create_with(&dir, &mut crate::OsEntropy).is_ok());
         fs::set_permissions(&open, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
@@ -792,7 +793,7 @@ mod tests {
             ("nope/deeper", ABOVE_UNREADABLE),
         ] {
             assert_eq!(
-                load_or_create(&base.join(name), &mut crate::OsEntropy).unwrap_err(),
+                load_or_create_with(&base.join(name), &mut crate::OsEntropy).unwrap_err(),
                 refuse(message)
             );
         }
@@ -802,7 +803,7 @@ mod tests {
     #[test]
     fn the_key_store_never_crosses_into_a_mount_it_does_not_trust() {
         assert_eq!(
-            load_or_create(Path::new("/proc/self"), &mut crate::OsEntropy).unwrap_err(),
+            load_or_create_with(Path::new("/proc/self"), &mut crate::OsEntropy).unwrap_err(),
             NotifyError::NotLocalFilesystem
         );
         let (table, _) = real();
@@ -826,7 +827,7 @@ mod tests {
             .iter()
             .all(|m| has_flag(&m.super_opts, b"noswap"));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let result = load_or_create(&dir, &mut crate::OsEntropy);
+        let result = load_or_create_with(&dir, &mut crate::OsEntropy);
         let made_key = dir.join(KEY_FILE_NAME).is_file();
         fs::remove_dir_all(&dir).unwrap();
         if noswap {
@@ -958,7 +959,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
         let link = base.join("link");
         symlink(&target, &link).unwrap();
-        let err = load_or_create(&link, &mut crate::OsEntropy).unwrap_err();
+        let err = load_or_create_with(&link, &mut crate::OsEntropy).unwrap_err();
         assert!(
             matches!(err, NotifyError::KeyFile(m) if m.contains("symlink")),
             "{err}"
@@ -968,7 +969,7 @@ mod tests {
         let loose = base.join("loose");
         fs::create_dir(&loose).unwrap();
         fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
-        let err = load_or_create(&loose, &mut crate::OsEntropy).unwrap_err();
+        let err = load_or_create_with(&loose, &mut crate::OsEntropy).unwrap_err();
         assert!(matches!(err, NotifyError::KeyFile(m) if m.contains("0700")));
         assert_eq!(fs::read_dir(&loose).unwrap().count(), 0);
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
@@ -993,7 +994,7 @@ mod tests {
             format!("{shown}/link/."),
             format!("{shown}/a/./link"),
         ] {
-            let err = load_or_create(Path::new(&bad), &mut crate::OsEntropy).unwrap_err();
+            let err = load_or_create_with(Path::new(&bad), &mut crate::OsEntropy).unwrap_err();
             assert!(
                 matches!(err, NotifyError::KeyFile(m) if m.contains("absolute path")),
                 "{err}"
@@ -1044,7 +1045,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!path.exists(), "a partial key file was left");
         // And the next run can create one normally.
-        let keys = load_or_create(&dir, &mut crate::OsEntropy).unwrap();
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
         assert_eq!(keys.public_hex().unwrap().len(), 64);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1073,7 +1074,7 @@ mod tests {
                 .map(|_| {
                     let dir = dir.clone();
                     std::thread::spawn(move || {
-                        load_or_create(&dir, &mut crate::OsEntropy)
+                        load_or_create_with(&dir, &mut crate::OsEntropy)
                             .unwrap()
                             .public_hex()
                             .unwrap()
@@ -1115,7 +1116,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let keys = load_or_create(&dir, &mut crate::OsEntropy).unwrap();
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
         assert_ne!(
             keys.public_hex().unwrap(),
             Keys::from_secret_hex(&"1f".repeat(32))
@@ -1163,7 +1164,7 @@ mod tests {
         let dir = temp_dir("owner");
         let euid = euid();
         let (table, sys) = real();
-        load_or_create(&dir, &mut crate::OsEntropy).unwrap();
+        load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
         let checked = state(&dir, euid).unwrap();
         // Same user: read back fine, through the real read path.
         assert!(read_key(&checked, euid).is_ok());
@@ -1219,7 +1220,7 @@ mod tests {
     #[test]
     fn a_stale_hard_link_to_an_installed_key_is_removed_on_the_read_path() {
         let dir = temp_dir("hardlink");
-        let k = load_or_create(&dir, &mut crate::OsEntropy)
+        let k = load_or_create_with(&dir, &mut crate::OsEntropy)
             .unwrap()
             .public_hex()
             .unwrap();
@@ -1232,7 +1233,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let again = load_or_create(&dir, &mut crate::OsEntropy)
+        let again = load_or_create_with(&dir, &mut crate::OsEntropy)
             .unwrap()
             .public_hex()
             .unwrap();

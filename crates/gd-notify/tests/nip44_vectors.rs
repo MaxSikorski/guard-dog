@@ -12,10 +12,19 @@ mod common;
 use common::SeqEntropy;
 use gd_notify::encoding::{hex_decode, hex_encode, hex32};
 use gd_notify::nip44;
-use gd_notify::test_support::keys_from_secret_hex;
+use gd_notify::test_support::{keys_from_secret_hex, nip44_encrypt_with};
 use gd_notify::{Entropy, NotifyError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+struct VectorNonce([u8; 32]);
+
+impl Entropy for VectorNonce {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), NotifyError> {
+        bytes.copy_from_slice(&self.0);
+        Ok(())
+    }
+}
 
 fn v2() -> Value {
     let all: Value = serde_json::from_str(include_str!("vectors/nip44.vectors.json")).unwrap();
@@ -100,8 +109,7 @@ fn nip44_encrypt_and_decrypt_match_the_vectors() {
         let nonce = hex32(&s(case, "nonce")).unwrap();
         let plaintext = s(case, "plaintext");
         let payload = s(case, "payload");
-        let got =
-            gd_notify::test_support::nip44_encrypt_with_nonce(&a, &nonce, &plaintext).unwrap();
+        let got = nip44_encrypt_with(&a, &plaintext, &mut VectorNonce(nonce)).unwrap();
         assert!(got == payload, "case {i} differs");
         assert!(
             nip44::decrypt(&a, &payload).unwrap() == plaintext,
@@ -122,8 +130,7 @@ fn nip44_long_messages_match_the_vectors() {
             hex_encode(&Sha256::digest(plaintext.as_bytes())) == s(case, "plaintext_sha256"),
             "case {i} differs"
         );
-        let payload =
-            gd_notify::test_support::nip44_encrypt_with_nonce(&ck, &nonce, &plaintext).unwrap();
+        let payload = nip44_encrypt_with(&ck, &plaintext, &mut VectorNonce(nonce)).unwrap();
         assert!(
             hex_encode(&Sha256::digest(payload.as_bytes())) == s(case, "payload_sha256"),
             "case {i} differs"
@@ -156,7 +163,10 @@ fn nip44_invalid_message_lengths_are_refused() {
     let mut entropy = SeqEntropy(0);
     for n in list.as_array().unwrap() {
         let text = "a".repeat(n.as_u64().unwrap() as usize);
-        assert!(nip44::encrypt(&ck, &text, &mut entropy).is_err(), "len {n}");
+        assert!(
+            nip44_encrypt_with(&ck, &text, &mut entropy).is_err(),
+            "len {n}"
+        );
     }
 }
 
@@ -180,7 +190,7 @@ fn nip44_random_round_trip_and_tampering() {
     let mut entropy = SeqEntropy(100);
     let ck = [9u8; 32];
     for text in ["a", "hello", &"x".repeat(1000), "héllo 🐕"] {
-        let payload = nip44::encrypt(&ck, text, &mut entropy).unwrap();
+        let payload = nip44_encrypt_with(&ck, text, &mut entropy).unwrap();
         assert!(
             nip44::decrypt(&ck, &payload).unwrap() == text,
             "round trip differs"
@@ -193,10 +203,24 @@ fn nip44_random_round_trip_and_tampering() {
         assert!(nip44::decrypt(&ck, &broken).is_err());
     }
     // Wrong key.
-    let payload = nip44::encrypt(&ck, "secret", &mut entropy).unwrap();
+    let payload = nip44_encrypt_with(&ck, "secret", &mut entropy).unwrap();
     assert!(nip44::decrypt(&[8u8; 32], &payload).is_err());
     // hex round trip helper sanity.
     assert_eq!(hex_decode("00ff").unwrap(), vec![0, 255]);
+}
+
+#[test]
+fn public_nip44_encryption_uses_a_fresh_nonce() {
+    let key = [9u8; 32];
+    let first = nip44::encrypt(&key, "secret").unwrap();
+    let second = nip44::encrypt(&key, "secret").unwrap();
+    assert!(first != second, "encryption repeated a payload");
+    for payload in [first, second] {
+        assert!(
+            nip44::decrypt(&key, &payload).unwrap() == "secret",
+            "round trip differs"
+        );
+    }
 }
 
 #[test]
@@ -224,15 +248,15 @@ fn an_entropy_source_that_leaves_the_nonce_all_zero_is_refused() {
 
     let key = [3u8; 32];
     assert!(
-        nip44::encrypt(&key, "secret", &mut Silent) == Err(NotifyError::Entropy),
+        nip44_encrypt_with(&key, "secret", &mut Silent) == Err(NotifyError::Entropy),
         "silent"
     );
     assert!(
-        nip44::encrypt(&key, "secret", &mut Zeros) == Err(NotifyError::Entropy),
+        nip44_encrypt_with(&key, "secret", &mut Zeros) == Err(NotifyError::Entropy),
         "zeros"
     );
     assert!(
-        nip44::encrypt(&key, "secret", &mut LastByte).is_ok(),
+        nip44_encrypt_with(&key, "secret", &mut LastByte).is_ok(),
         "last byte"
     );
 }

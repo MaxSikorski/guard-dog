@@ -42,10 +42,15 @@
 //! A mount made inside the state folder after it was checked needs root, which is outside this threat model; the link step re-checks that the key landed on the folder's own filesystem.
 //!
 //! What this does not prove is listed in the pull request and in `crates/README.md`.
+//!
+//! ```compile_fail,E0061
+//! let path = std::path::Path::new("state");
+//! let _ = gd_notify::keyfile::load_or_create(path, &mut gd_notify::OsEntropy);
+//! ```
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::{Entropy, NotifyError, SenderKey};
+use crate::{NotifyError, SenderKey};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -755,24 +760,21 @@ fn check_new_link(
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::load_or_create_with;
+
 /// Reads Guard Dog's key, creating it on first use. `state_dir` must already
 /// exist with mode 0700 and belong to the user running Guard Dog, and must be
 /// an absolute path whose folders above it are not open to other users.
 /// `state_dir` must be the folder's real path: no symlink anywhere on it.
 #[cfg(target_os = "linux")]
-pub fn load_or_create(
-    state_dir: &Path,
-    entropy: &mut dyn Entropy,
-) -> Result<SenderKey, NotifyError> {
-    linux::load_or_create(state_dir, entropy).map(SenderKey::new)
+pub fn load_or_create(state_dir: &Path) -> Result<SenderKey, NotifyError> {
+    load_or_create_with(state_dir, &mut crate::OsEntropy).map(SenderKey::new)
 }
 
 /// The key store is available on Linux only.
 #[cfg(not(target_os = "linux"))]
-pub fn load_or_create(
-    _state_dir: &Path,
-    _entropy: &mut dyn Entropy,
-) -> Result<SenderKey, NotifyError> {
+pub fn load_or_create(_state_dir: &Path) -> Result<SenderKey, NotifyError> {
     Err(NotifyError::UnsupportedPlatform)
 }
 
