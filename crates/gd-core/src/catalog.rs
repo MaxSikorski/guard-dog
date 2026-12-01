@@ -14,6 +14,16 @@
 //! missing one. A catalog entry is data about a product, never instructions:
 //! every regex that runs on a service's reply is anchored, bounded in size and
 //! only ever run on replies of at most [`MAX_REPLY`] bytes.
+//!
+//! # The secret scan
+//!
+//! The loader is the line of defence. It parses with the real `toml` crate and scans one decoded
+//! stream of the whole document (keys, values and comments in byte order, with every key and
+//! string decoded), joined across every boundary, in two views (see `stream_secret_shapes`):
+//! joined (64 and 40 hex digits, key, token and invoice prefixes) and words (seed runs). It also
+//! scans every decoded key and value on its own with the regexes and shared functions below. The
+//! compile-time guard (`catalog_scan.rs`) is a byte-level backstop that decodes no escape: it
+//! joins only hex and seed words across separators and matches prefixes contiguously.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -25,7 +35,10 @@ use toml::{Table, Value};
 
 use crate::Untrusted;
 use crate::catalog_files::FILES;
-use crate::catalog_scan::{credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run};
+use crate::catalog_scan::{
+    credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run, joined_hex_run,
+    joined_prefix,
+};
 
 /// The 1-based line of the first credential-shaped text in `text` (comments
 /// included, a secret split across comment lines too), or 0 when there is none.
@@ -1405,10 +1418,11 @@ pub fn load(name: &str, text: &str) -> Result<Entry, CatalogError> {
     parse_entry(&t, name).map_err(|e| CatalogError::entry(name, e))
 }
 
-/// Parses a file after the secret scans. The raw text (comments included) is
-/// scanned first; the decoded values are scanned too, and their message, which
-/// names a field path, wins when both find something. So nothing after this
-/// ever sees (or reports) a value that looks like a secret.
+/// Parses a file after the secret scans. The decoded values are scanned first (their
+/// message names a field path and wins), then the raw text (comments included), then the
+/// one decoded stream of the whole document (keys, values and comments in byte order,
+/// joined across every boundary). So nothing after this ever sees (or reports) a value that
+/// looks like a secret.
 fn scanned(text: &str) -> R<Table> {
     let raw = raw_secret_shapes(text);
     let t = parse_toml(text);
@@ -1416,6 +1430,9 @@ fn scanned(text: &str) -> R<Table> {
         no_secret_shapes(t)?;
     }
     raw?;
+    if t.is_ok() {
+        stream_secret_shapes(text)?;
+    }
     t
 }
 
@@ -2412,31 +2429,49 @@ fn is_public_ipv6(token: &str) -> bool {
     }
 }
 
-/// The longest text the address check tries every start and end in; a longer run of hex
-/// digits and colons is no address (and 64 hex digits are refused as long hex anyway).
-const MAX_IPV6_CANDIDATE: usize = 64;
+/// The longest address text tried from one start: a full IPv6 literal of hex digits and colons
+/// is at most 39 bytes (45 with an embedded IPv4 address, which this alphabet cannot spell).
+const MAX_IPV6_FROM_START: usize = 45;
 
 /// Does this candidate (a run of hex digits and colons, which may carry a label's colon, as
 /// in `Endpoint:fd00::1`) hold a real IPv6 address outside the documentation range? Every
-/// plausible start (the beginning, or just after a `:`) is tried with every end (the end, or
-/// just before a `:`), longest first; the first one that parses as an address decides.
+/// plausible start (the beginning, or just after a `:`) is tried, each with at most
+/// [`MAX_IPV6_FROM_START`] bytes, so a long candidate is never skipped. At a start, the ends
+/// (the end, or just before a `:`) are tried longest first. A parse outside the documentation
+/// range decides at once. A documentation address does not: the next start is the first one
+/// after its shortest parse, so a private address behind it (`2001:db8::1:fd00::1`) is still
+/// found while the address's own tail (`db8::1`) is not read again.
 fn candidate_has_public_ipv6(candidate: &str) -> bool {
-    if candidate.len() > MAX_IPV6_CANDIDATE {
-        return false;
-    }
     let b = candidate.as_bytes();
-    let starts = (0..b.len()).filter(|&i| i == 0 || b.get(i - 1) == Some(&b':'));
-    for start in starts {
-        let ends = (start + 1..=b.len())
-            .rev()
-            .filter(|&j| j == b.len() || b.get(j) == Some(&b':'));
-        for end in ends {
+    let mut start = 0;
+    while start < b.len() {
+        let limit = b.len().min(start + MAX_IPV6_FROM_START);
+        let mut longest: Option<&str> = None;
+        let mut shortest_end = None;
+        for end in (start + 1..=limit).filter(|&j| j == b.len() || b.get(j) == Some(&b':')) {
             let Some(part) = candidate.get(start..end) else {
                 continue;
             };
             if part.matches(':').count() >= 2 && part.parse::<Ipv6Addr>().is_ok() {
-                return is_public_ipv6(part);
+                longest = Some(part);
+                shortest_end.get_or_insert(end);
             }
+        }
+        if let Some(part) = longest {
+            if is_public_ipv6(part) {
+                return true;
+            }
+            // Documentation range: resume after the shortest parse.
+            start = shortest_end.map_or(start + 1, |e| e + 1);
+            continue;
+        }
+        // The next start: just after the next `:`.
+        match b
+            .get(start..)
+            .and_then(|r| r.iter().position(|c| *c == b':'))
+        {
+            Some(p) => start += p + 1,
+            None => break,
         }
     }
     false
@@ -2523,6 +2558,8 @@ fn no_secret_shapes(t: &Table) -> R<()> {
     let fx = fixed()?;
     let mut all = Vec::new();
     for (k, v) in t {
+        // A top-level key is text too (a quoted key can hold anything).
+        all.push((format!("{} (key)", key_label(k)), k.clone()));
         collect_strings(&key_label(k), v, 0, &mut all)?;
     }
     for (path, s) in all {
@@ -2544,67 +2581,11 @@ fn no_secret_shapes(t: &Table) -> R<()> {
     Ok(())
 }
 
-/// The source text with every key and value blanked out (same length, same line breaks), so
-/// what is left is the comments and the punctuation between them. The `toml` crate says where
-/// every key and value is (its spans); nothing here lexes TOML. `None` when the text does not
-/// parse (the parse error is reported on its own).
-fn comment_text(text: &str) -> Option<String> {
-    fn blank(bytes: &mut [u8], span: std::ops::Range<usize>) {
-        for b in bytes.get_mut(span).unwrap_or_default() {
-            if !matches!(*b, b'\n' | b'\r') {
-                *b = b' ';
-            }
-        }
-    }
-    fn walk(table: &toml::de::DeTable<'_>, bytes: &mut [u8], depth: usize) {
-        for (k, v) in table.iter() {
-            blank(bytes, k.span());
-            match v.get_ref() {
-                toml::de::DeValue::Table(t) if depth < MAX_DEPTH => walk(t, bytes, depth + 1),
-                toml::de::DeValue::Array(a) if depth < MAX_DEPTH => {
-                    for item in a.iter() {
-                        match item.get_ref() {
-                            toml::de::DeValue::Table(t) => walk(t, bytes, depth + 1),
-                            _ => blank(bytes, item.span()),
-                        }
-                    }
-                }
-                toml::de::DeValue::Table(_) | toml::de::DeValue::Array(_) => {}
-                _ => blank(bytes, v.span()),
-            }
-        }
-    }
-    let doc = toml::de::DeTable::parse(text).ok()?;
-    let mut bytes = text.as_bytes().to_vec();
-    walk(doc.get_ref(), &mut bytes, 0);
-    // With every key and value gone, a `#` is a comment's start; blank what comes before it on
-    // its line (the `=` and the brackets), so comments on neighbouring lines read as one text.
-    let mut start = 0;
-    while start < bytes.len() {
-        let end = bytes
-            .get(start..)
-            .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
-            .map_or(bytes.len(), |p| start + p);
-        let hash = bytes
-            .get(start..end)
-            .and_then(|line| line.iter().position(|b| *b == b'#'))
-            .map_or(end, |p| start + p);
-        for b in bytes.get_mut(start..hash).unwrap_or_default() {
-            if *b != b'\r' {
-                *b = b' ';
-            }
-        }
-        start = end + 1;
-    }
-    String::from_utf8(bytes).ok()
-}
-
 /// The same scan over the raw source text, line by line, comments included: a
 /// comment is never parsed into a value, but `include_str!` ships it. The shared
-/// byte-level scan (`credential_line`) runs over the whole text, and again over the comments
-/// alone (the text with every key and value blanked by the `toml` crate's spans), so a
-/// secret split between a value and its comment, or over several comments, is one run.
-/// The error names the line number only.
+/// byte-level scan (`credential_line`) runs over the whole text as written. The error
+/// names the line number only. Splits across keys, values and comments, and escapes,
+/// are [`stream_secret_shapes`]'s job.
 fn raw_secret_shapes(text: &str) -> R<()> {
     let fx = fixed()?;
     for (i, line) in text.lines().enumerate() {
@@ -2617,14 +2598,248 @@ fn raw_secret_shapes(text: &str) -> R<()> {
     if n != 0 {
         return Err(format!("line {n} has a secret shape"));
     }
-    if let Some(comments) = comment_text(text) {
-        let n = credential_line(&comments);
-        if n != 0 {
-            return Err(format!("line {n} has a secret shape"));
+    Ok(())
+}
+
+/// What a span in the source is, for the decoded stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Span {
+    /// A key or table-header name: replaced by its decoded text.
+    Key,
+    /// A string value: replaced by its decoded text.
+    Text,
+    /// A number, boolean or date: kept as written in the stream, dropped from the comments view.
+    Scalar,
+}
+
+/// One span of the source and what the stream shows in its place.
+struct Edit {
+    range: std::ops::Range<usize>,
+    decoded: String,
+    kind: Span,
+    /// The decoded value of `signing.keys.fingerprint` (exempt from the 40-hex check only).
+    fingerprint: bool,
+}
+
+fn collect_edits(
+    table: &toml::de::DeTable<'_>,
+    path: &str,
+    depth: usize,
+    text: &str,
+    out: &mut Vec<Edit>,
+) -> R<()> {
+    for (k, v) in table.iter() {
+        let label = key_label(k.get_ref());
+        let next = if path.is_empty() {
+            label
+        } else {
+            format!("{path}.{label}")
+        };
+        out.push(Edit {
+            range: k.span(),
+            decoded: k.get_ref().to_string(),
+            kind: Span::Key,
+            fingerprint: false,
+        });
+        collect_value(v, &next, depth + 1, text, out)?;
+    }
+    Ok(())
+}
+
+fn collect_value(
+    v: &toml::Spanned<toml::de::DeValue<'_>>,
+    path: &str,
+    depth: usize,
+    text: &str,
+    out: &mut Vec<Edit>,
+) -> R<()> {
+    if depth > MAX_DEPTH {
+        return Err(format!("{path} is nested deeper than {MAX_DEPTH} levels"));
+    }
+    match v.get_ref() {
+        toml::de::DeValue::String(s) => out.push(Edit {
+            range: v.span(),
+            decoded: s.to_string(),
+            kind: Span::Text,
+            fingerprint: is_fingerprint_path(path),
+        }),
+        toml::de::DeValue::Array(a) => {
+            for (i, item) in a.iter().enumerate() {
+                collect_value(item, &format!("{path}[{i}]"), depth + 1, text, out)?;
+            }
         }
-        // A 40-hex string in a comment (a fingerprint is only allowed as a value).
-        if let Some(i) = comments.lines().position(|l| fx.forty_hex.is_match(l)) {
-            return Err(format!("line {} has a secret shape", i + 1));
+        toml::de::DeValue::Table(t) => {
+            // A repeated `[[header]]` keeps no key spans of its own, so a quoted name in it is
+            // never decoded: an escape there is refused rather than read.
+            let header = text.get(v.span()).unwrap_or("");
+            if header.starts_with('[') && header.contains('\\') {
+                return Err(format!(
+                    "{path} has a secret shape: an escape in a table header"
+                ));
+            }
+            collect_edits(t, path, depth, text, out)?;
+        }
+        _ => out.push(Edit {
+            range: v.span(),
+            decoded: String::new(),
+            kind: Span::Scalar,
+            fingerprint: false,
+        }),
+    }
+    Ok(())
+}
+
+/// The two texts the stream scan reads, built from the `toml` crate's spans (nothing lexes TOML
+/// by hand): the *stream* is the source in byte order with every key, table-header name and
+/// string value replaced by its decoded text, and comments, punctuation, whitespace, numbers and
+/// booleans kept as written; the *comments view* is the same with every key and value dropped,
+/// so what is left is the comments and the punctuation between them.
+struct Views {
+    stream: Vec<u8>,
+    comments: Vec<u8>,
+    /// The words view of `stream` (see [`stream_secret_shapes`]).
+    words: Vec<u8>,
+    /// Where the fingerprint values sit in `stream`.
+    fingerprints: Vec<std::ops::Range<usize>>,
+}
+
+fn document_views(text: &str) -> R<Views> {
+    let Ok(doc) = toml::de::DeTable::parse(text) else {
+        return Err("not valid TOML".to_string());
+    };
+    let mut edits = Vec::new();
+    collect_edits(doc.get_ref(), "", 0, text, &mut edits)?;
+    edits.sort_by_key(|e| e.range.start);
+    let src = text.as_bytes();
+    let mut v = Views {
+        stream: Vec::with_capacity(src.len()),
+        comments: Vec::with_capacity(src.len()),
+        words: Vec::with_capacity(src.len()),
+        fingerprints: Vec::new(),
+    };
+    let mut at = 0;
+    let mut in_comment = false;
+    for e in &edits {
+        let (Some(gap), Some(own)) = (src.get(at..e.range.start), src.get(e.range.clone())) else {
+            return Err("internal error: a span does not fit the document".to_string());
+        };
+        v.stream.extend_from_slice(gap);
+        v.comments.extend_from_slice(gap);
+        structure_words(&mut v.words, gap, &mut in_comment);
+        let from = v.stream.len();
+        let shown = if e.kind == Span::Scalar {
+            own
+        } else {
+            e.decoded.as_bytes()
+        };
+        v.stream.extend_from_slice(shown);
+        v.words.extend_from_slice(shown);
+        if e.fingerprint {
+            v.fingerprints.push(from..v.stream.len());
+        }
+        at = e.range.end;
+    }
+    let tail = src.get(at..).unwrap_or_default();
+    v.stream.extend_from_slice(tail);
+    v.comments.extend_from_slice(tail);
+    structure_words(&mut v.words, tail, &mut in_comment);
+    Ok(v)
+}
+
+/// Appends `bytes` with every non-letter byte as a separator.
+fn letters_only(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend(
+        bytes
+            .iter()
+            .map(|b| if b.is_ascii_alphabetic() { *b } else { b' ' }),
+    );
+}
+
+/// Appends the bytes between keys and values (punctuation, line breaks, comments) to the words
+/// view. A comment's words are kept and a line break ends a comment as a separator, so
+/// neighbouring comment lines read as one text. A line break outside a comment is a hard
+/// break (a `.` token ends any run): the key names, booleans and URLs of one line
+/// would otherwise add up to twelve words with the next line's, in every catalog file.
+fn structure_words(out: &mut Vec<u8>, gap: &[u8], in_comment: &mut bool) {
+    for b in gap {
+        out.push(match *b {
+            b'\n' if !*in_comment => b'.',
+            b'\n' => {
+                *in_comment = false;
+                b' '
+            }
+            b'#' => {
+                *in_comment = true;
+                b' '
+            }
+            c if c.is_ascii_alphabetic() => c,
+            _ => b' ',
+        });
+    }
+}
+
+/// `bytes` with everything but `[A-Za-z0-9]` removed. Each range of `masked` becomes one `z`
+/// (not a hex digit), so a value left out of one check still breaks a run.
+fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, b) in bytes.iter().enumerate() {
+        if let Some(r) = masked.iter().find(|r| r.contains(&i)) {
+            if r.start == i {
+                out.push(b'z');
+            }
+        } else if b.is_ascii_alphanumeric() {
+            out.push(*b);
+        }
+    }
+    out
+}
+
+/// The one scan over the decoded document stream: the shared scan functions, run over the
+/// stream (and again over the comments alone) in two views.
+///
+/// - The *joined* view removes every byte that is not `[A-Za-z0-9]`, so a secret cut by a key,
+///   a quote, a `#`, a line break or an escape is one run: key, token and invoice prefixes,
+///   64 hex digits, and 40 hex digits outside `signing.keys.fingerprint`.
+/// - The *words* view is rule S (the shared seed scan) over the decoded stream: a key, a value
+///   or a comment is read as decoded text, and the bytes between them (`=`, brackets, commas,
+///   quotes) are separators, so a seed cut by a key, a quote, an escape or a comment is one
+///   run. Inside a decoded key or value, rule S's own tokens stay (`a-b`, `a.b` and `a/b` are
+///   one token and end a run, so a URL is no run of words). A line break outside a comment ends
+///   a run: the key names, booleans and values of one line would otherwise add up to twelve
+///   words with the next line's, in every catalog file; a seed spread over two separate lines
+///   is the documented blind spot of two separate values. On the comments alone (keys and values
+///   dropped) every non-letter byte is a separator.
+///
+/// False refusals are accepted. The error names a rule, never the text.
+fn stream_secret_shapes(text: &str) -> R<()> {
+    let views = document_views(text)?;
+    let mut comment_words = Vec::with_capacity(views.comments.len());
+    letters_only(&mut comment_words, &views.comments);
+    for (bytes, masked, words) in [
+        (&views.stream, views.fingerprints.as_slice(), &views.words),
+        (&views.comments, &[][..], &comment_words),
+    ] {
+        let all = joined(bytes, &[]);
+        if joined_hex_run(&all, 64) {
+            return Err(
+                "the document has a secret shape: long hex across keys, values and comments"
+                    .to_string(),
+            );
+        }
+        if joined_prefix(&all) {
+            return Err("the document has a secret shape: a key, token or invoice across keys, values and comments"
+                .to_string());
+        }
+        if joined_hex_run(&joined(bytes, masked), 40) {
+            return Err(
+                "the document has a secret shape: 40-hex outside signing.keys.fingerprint"
+                    .to_string(),
+            );
+        }
+        if has_seed_run(words) {
+            return Err(format!(
+                "the document has a secret shape: {SEED_SHAPE} across keys, values and comments"
+            ));
         }
     }
     Ok(())
@@ -4078,7 +4293,7 @@ mod tests {
             || e.contains("long hex")
             || e.contains("private key block")
             || e.ends_with(": nsec")
-            || (e.starts_with("line ") && e.ends_with(" has a secret shape"))
+            || e.contains("has a secret shape")
     }
 
     #[test]
@@ -4471,14 +4686,14 @@ mod tests {
     fn a_key_split_over_two_trailing_comments_is_refused_by_the_loader() {
         // Codex catalog r12: a key in comments after `name = "LND"` and after a string holding
         // a `#`. The byte layer reads no TOML, so the words between the two halves keep it from
-        // joining them; the loader blanks every key and value with the `toml` crate's spans
+        // joining them; the loader reads the comments alone (every key and value dropped, by the `toml` crate's spans)
         // and finds the comments joined.
         let key = "0123456789abcdef".repeat(4);
         let (left, right) = key.split_at(32);
         let doc =
             format!("format = 1\nname = \"LND\" # {left}\nsummary = \"Issue #1\" # {right}\n");
         assert!(
-            matches!(scanned(&doc), Err(e) if e == "line 2 has a secret shape" || e.starts_with("line ")),
+            matches!(scanned(&doc), Err(e) if e.contains("secret shape")),
             "the loader accepted a key split over two comments"
         );
         let plain = "format = 1\nname = \"LND\" # a note\nsummary = \"Issue #1\" # another\n";
@@ -4548,6 +4763,277 @@ mod tests {
                 matches!(scanned(&doc), Err(e) if e.contains("Lightning invoice")),
                 "the loader accepted a signet invoice"
             );
+        }
+    }
+
+    // ---- Round 19: the loader scans one decoded document stream ----
+
+    const LND: &str = include_str!("../../../catalog/lnd.toml");
+    const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+    /// `catalog::load` refuses this text as a secret shape (or a private address): the message
+    /// names the shape, so the closed schema is not what refused it.
+    fn load_refuses_as_secret(text: &str) -> bool {
+        match load("lnd", text) {
+            Ok(_) => false,
+            Err(e) => {
+                let m = e.message();
+                m.contains("secret shape") || m.contains("IPv6 address")
+            }
+        }
+    }
+
+    /// The shipped LND entry with its `summary` line replaced.
+    fn lnd_with_summary(line: &str) -> String {
+        let old = "summary = \"Lightning Labs' Lightning Network node.\"";
+        assert!(LND.contains(old), "the LND summary line moved");
+        LND.replace(old, line)
+    }
+
+    #[test]
+    fn round_19_named_cases_are_refused_by_load() {
+        let q58 = "q".repeat(58);
+        let hex = "0123456789abcdef";
+        let key = hex.repeat(4);
+        // Codex r18 HIGH 1: an nsec split over two comments.
+        let doc = format!("{LND}\n# ns\n# ec1{q58}\n");
+        assert!(load_refuses_as_secret(&doc), "nsec over two comments");
+        // Codex r18 HIGH 2: 31 hex digits and an escaped one in the value, 32 in the comment.
+        let doc = lnd_with_summary(&format!(
+            "summary = \"{}\\u0061\" # {}",
+            &key[..31],
+            &key[..32]
+        ));
+        assert!(load_refuses_as_secret(&doc), "an escaped digit at the join");
+        // Codex r18 MEDIUM: a 40-hex comment behind an underscore.
+        let doc = format!("{LND}\n# tag_{}\n", &key[..40]);
+        assert!(load_refuses_as_secret(&doc), "40 hex in a comment");
+        // Top-level quoted keys (Neon r18 MEDIUM 1, Codex r18 LOW).
+        let doc = format!("\"{}\" = 1\n{LND}", &key[..40]);
+        assert!(load_refuses_as_secret(&doc), "a 40-hex top-level key");
+        let doc = format!("\"\\u006esec1{q58}\" = 1\n{LND}");
+        assert!(
+            load_refuses_as_secret(&doc),
+            "an escaped nsec top-level key"
+        );
+        // A comment inside a nested array (Neon r18 MEDIUM 2).
+        let doc = format!(
+            "{LND}\nnest = [\n  [ # {}\n    \"x\",\n  ],\n]\n",
+            &key[..40]
+        );
+        assert!(
+            load_refuses_as_secret(&doc),
+            "40 hex in a nested array comment"
+        );
+        // The 40-hex fingerprint of a signing key stays allowed as a value.
+        let doc = format!(
+            "{LND}\n[[signing.keys]]\nwho = \"x\"\nfingerprint = \"{}\"\n",
+            &key[..40]
+        );
+        assert!(
+            scanned(&doc).is_ok(),
+            "the shipped fingerprint shape was refused: {:?}",
+            scanned(&doc).err()
+        );
+        // And plain text is clean.
+        assert!(scanned(LND).is_ok(), "the shipped LND entry was refused");
+    }
+
+    #[test]
+    fn round_19_split_across_the_value_and_its_comment_is_refused() {
+        // Opus r18 M1: both inputs, with a TOML escape in the value.
+        let doc = "format = 1\nsummary = \"0123456789abcdef00123456789abcde\" # 0123456789abcdef0123456789abcdef\n";
+        assert!(scanned(doc).is_err(), "hex over a value and a comment");
+        let doc = "format = 1\nsummary = \"able ability able about above ab\\u0073ent\" # absorb abstract absurd abuse access accident\n";
+        assert!(scanned(doc).is_err(), "seed over a value and a comment");
+        let doc = "format = 1\nsummary = \"\"\"able ability able about above ab\\\nsent\"\"\" # absorb abstract absurd abuse access accident\n";
+        assert!(
+            scanned(doc).is_err(),
+            "seed over a continued value and a comment"
+        );
+        let doc = "format = 1\nsummary = \"0123456789abcdef\\u003123456789abcdef\" # 0123456789abcdef0123456789abcdef\n";
+        assert!(
+            scanned(doc).is_err(),
+            "hex over an escaped value and a comment"
+        );
+        let doc = "format = 1\nsummary = \"nsec1\" # qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n";
+        assert!(scanned(doc).is_err(), "nsec over a value and a comment");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Nsec,
+        Hex64,
+        Hex40,
+        Seed,
+        Xprv,
+        Invoice,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        Header,
+        QuotedKey,
+        BareKey,
+        Value,
+        ArrayElem,
+        NestedElem,
+        InlineValue,
+        Comment,
+        ValueThenComment,
+        TwoComments,
+        TwoCommentsApart,
+        KeyThenValue,
+    }
+
+    const KINDS_ALL: [Kind; 6] = [
+        Kind::Nsec,
+        Kind::Hex64,
+        Kind::Hex40,
+        Kind::Seed,
+        Kind::Xprv,
+        Kind::Invoice,
+    ];
+    const PLACES_ALL: [Place; 12] = [
+        Place::Header,
+        Place::QuotedKey,
+        Place::BareKey,
+        Place::Value,
+        Place::ArrayElem,
+        Place::NestedElem,
+        Place::InlineValue,
+        Place::Comment,
+        Place::ValueThenComment,
+        Place::TwoComments,
+        Place::TwoCommentsApart,
+        Place::KeyThenValue,
+    ];
+
+    /// A synthetic secret of `kind` made of the random `bytes`, and its two halves.
+    fn secret_parts(kind: Kind, bytes: &[u8; 64], cut: usize) -> (String, String, String) {
+        let pick = |alphabet: &str, n: usize| -> String {
+            let a = alphabet.as_bytes();
+            bytes
+                .iter()
+                .take(n)
+                .map(|b| char::from(a[usize::from(*b) % a.len()]))
+                .collect()
+        };
+        let whole = match kind {
+            Kind::Nsec => format!("nsec1{}", pick(BECH32, 58)),
+            Kind::Hex64 => pick("0123456789abcdef", 64),
+            Kind::Hex40 => pick("0123456789abcdef", 40),
+            Kind::Xprv => format!("xprv{}", pick(BASE58, 40)),
+            Kind::Invoice => format!("lnbc1{}", pick(BECH32, 30)),
+            Kind::Seed => WORDS.join(" "),
+        };
+        if matches!(kind, Kind::Seed) {
+            let at = 1 + cut % 11;
+            let (a, b) = WORDS.split_at(at);
+            return (whole, a.join(" "), b.join(" "));
+        }
+        let at = 1 + cut % (whole.len() - 1);
+        let (a, b) = whole.split_at(at);
+        (whole.clone(), a.to_string(), b.to_string())
+    }
+
+    /// A valid TOML document with the secret at `place`, `depth` tables down.
+    fn secret_document(
+        kind: Kind,
+        place: Place,
+        depth: usize,
+        bytes: &[u8; 64],
+        cut: usize,
+    ) -> String {
+        let (s, a, b) = secret_parts(kind, bytes, cut);
+        let prefix = (0..depth)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let (open, sep) = if prefix.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (format!("[{prefix}]\n"), format!("{prefix}."))
+        };
+        let seed = matches!(kind, Kind::Seed);
+        let nest = |inner: &str| {
+            (0..=depth).fold(format!("\"{inner}\""), |acc, _| format!("[\"y\", {acc}]"))
+        };
+        let body = match place {
+            Place::Header => format!("[{sep}\"{s}\"]\nk = 1\n"),
+            Place::QuotedKey => format!("{open}\"{s}\" = 1\n"),
+            Place::BareKey if seed => format!("{open}\"{s}\" = 1\n"),
+            Place::BareKey => format!("{open}{s} = 1\n"),
+            Place::Value => format!("{open}k = \"{s}\"\n"),
+            Place::ArrayElem => format!("{open}k = [\"x\", \"{s}\"]\n"),
+            Place::NestedElem => format!("{open}k = {}\n", nest(&s)),
+            Place::InlineValue => format!("{open}k = {{ a = 1, b = {{ c = \"{s}\" }} }}\n"),
+            Place::Comment => format!("{open}k = 1 # {s}\n"),
+            Place::ValueThenComment => format!("{open}k = \"{a}\" # {b}\n"),
+            Place::TwoComments => format!("{open}# {a}\n# {b}\nk = 1\n"),
+            Place::TwoCommentsApart => format!("{open}k = 1 # {a}\nk2 = \"v\" # {b}\n"),
+            Place::KeyThenValue if seed => format!("{open}\"{a}\" = \"{b}\"\n"),
+            Place::KeyThenValue => format!("{open}{a} = \"{b}\"\n"),
+        };
+        format!("format = 1\n{body}")
+    }
+
+    #[test]
+    fn round_19_a_secret_in_any_position_is_refused_as_a_secret_shape() {
+        let strategy = (
+            0usize..KINDS_ALL.len(),
+            0usize..PLACES_ALL.len(),
+            0usize..4,
+            any::<[u8; 64]>(),
+            any::<usize>(),
+        );
+        let result =
+            TestRunner::new(proptest_config(512)).run(&strategy, |(k, p, depth, bytes, cut)| {
+                let (kind, place) = (KINDS_ALL[k], PLACES_ALL[p]);
+                let doc = secret_document(kind, place, depth, &bytes, cut);
+                prop_assert!(
+                    toml::from_str::<Table>(&doc).is_ok(),
+                    "the generated document is not TOML: {kind:?} {place:?}"
+                );
+                let Err(e) = scan_secret_shapes(&doc) else {
+                    return Err(TestCaseError::fail(format!(
+                        "accepted: {kind:?} {place:?} depth {depth}"
+                    )));
+                };
+                prop_assert!(
+                    e.message().contains("secret shape"),
+                    "refused, but not as a secret shape: {kind:?} {place:?}"
+                );
+                Ok(())
+            });
+        assert!(result.is_ok(), "the placement property failed: {result:?}");
+    }
+
+    #[test]
+    fn round_19_plain_documents_are_clean() {
+        let doc =
+            "format = 1\nname = \"LND\" # a note\n[a.b]\nk = [[\"x\", 1], { w = 'l' }] # fine\n";
+        assert!(
+            scan_secret_shapes(doc).is_ok(),
+            "a plain document was refused"
+        );
+    }
+
+    #[test]
+    fn round_19_display_text_checks_every_address_start() {
+        // Opus r18 M3, Codex r18 MEDIUM: a long label, and a documentation address first.
+        let long = format!("{}fd00::1", "a:".repeat(30));
+        for text in [long.as_str(), "2001:db8::1:fd00::1"] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(
+                matches!(scanned(&doc), Err(e) if e.contains("IPv6")),
+                "a private address was accepted"
+            );
+        }
+        for text in ["2001:db8::1", "Endpoint:2001:db8::1"] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(scanned(&doc).is_ok(), "the documentation range was refused");
         }
     }
 

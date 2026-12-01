@@ -735,6 +735,8 @@ enum Grammar {
     HostPort,
     /// A whole decimal port and nothing else.
     Port,
+    /// `http://127.0.0.1:<port>`, then nothing or `/` and a path without spaces.
+    LocalUrl,
 }
 
 /// Where a setting sits in a compose service.
@@ -744,14 +746,19 @@ enum Setting {
     Flag(&'static str),
     /// An environment variable, by its exact name.
     Env(&'static str),
+    /// The service's own healthcheck `["CMD", <command word>, ..., <URL>]`: the command word
+    /// is the second item and the URL is the LAST item, so a URL given to another command
+    /// (`echo`) or in another position is no evidence.
+    Healthcheck(&'static str),
 }
 
-/// The reviewed evidence sources: one row per (compose service, exact setting), with the
-/// grammar its WHOLE value must parse under and the protocol it proves. A port is credited
-/// from these, from the service's own `ports:`/`expose:` items and from the service's own
-/// healthcheck URL, and from nowhere else: never another service's arguments, never a name
-/// suffix such as `_PORT`. Adding a row is a reviewed edit.
-const EVIDENCE_SOURCES: [(&str, Setting, Grammar, &str); 6] = [
+/// The reviewed evidence sources: one row per (compose service, exact setting or exact
+/// healthcheck command shape), with the grammar its WHOLE value must parse under and the
+/// protocol it proves. A listener port is credited from these rows and from nowhere else:
+/// never another service's arguments, never a name suffix such as `_PORT`, never a compose
+/// `ports:` or `expose:` item (those describe container networking, not where the program
+/// listens) and never a healthcheck argument of another command. Adding a row is a reviewed edit.
+const EVIDENCE_SOURCES: [(&str, Setting, Grammar, &str); 7] = [
     ("lnd", Setting::Flag("--listen"), Grammar::HostPort, TCP),
     ("lnd", Setting::Flag("--rpclisten"), Grammar::HostPort, TCP),
     ("lnd", Setting::Flag("--restlisten"), Grammar::HostPort, TCP),
@@ -763,28 +770,53 @@ const EVIDENCE_SOURCES: [(&str, Setting, Grammar, &str); 6] = [
         Grammar::Port,
         TCP,
     ),
+    (
+        "strfry",
+        Setting::Healthcheck("wget"),
+        Grammar::LocalUrl,
+        TCP,
+    ),
 ];
+
+/// A hostname, label by label: 1 to 63 characters of `[A-Za-z0-9-]` per label, no label
+/// starting or ending with `-`, no empty label, and a last label that is not all digits (that
+/// is an IPv4-looking name, not a hostname).
+fn hostname_ok(host: &str) -> bool {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    host.len() <= 253
+        && host.split('.').all(label_ok)
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The port of the whole value `v` under `grammar`, or `None`.
 fn parse_setting(v: &str, grammar: Grammar) -> Option<u64> {
     match grammar {
         Grammar::Port => whole_port(v),
         Grammar::HostPort => {
-            let plain_host = |h: &str| {
-                !h.is_empty()
-                    && !h.starts_with(['-', '.'])
-                    && !h.ends_with(['-', '.'])
-                    && h.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-            };
             let (host_ok, port) = if let Some(rest) = v.strip_prefix('[') {
                 let (ip, port) = rest.split_once("]:")?;
                 (ip.parse::<Ipv6Addr>().is_ok(), port)
             } else {
                 let (host, port) = v.rsplit_once(':')?;
-                (plain_host(host), port)
+                (host.parse::<Ipv4Addr>().is_ok() || hostname_ok(host), port)
             };
             if host_ok { whole_port(port) } else { None }
+        }
+        Grammar::LocalUrl => {
+            let rest = v.strip_prefix("http://127.0.0.1:")?;
+            let (port, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if path.contains(char::is_whitespace) {
+                return None;
+            }
+            whole_port(port)
         }
     }
 }
@@ -815,50 +847,6 @@ fn command_args(command: &Yaml) -> Vec<String> {
     }
 }
 
-/// The container port and protocol of one compose `ports:` short-syntax item (the
-/// protocol is `tcp` unless the item says otherwise), or `None` when the item is not in
-/// that grammar (then it is no evidence).
-fn container_port_of(item: &str) -> Option<Evidence> {
-    let (addr, proto) = match item.split_once('/') {
-        Some((a, p)) => (a, proto_of(p)?),
-        None => (item, TCP),
-    };
-    Some((container_port_digits(addr)?, proto))
-}
-
-/// The container port of the address part of a short-syntax item.
-fn container_port_digits(addr: &str) -> Option<u64> {
-    // An IPv6 host is in brackets; everything after its `]:` is `[host-port:]container-port`.
-    let ports_part = if let Some(rest) = addr.strip_prefix('[') {
-        let (ip, tail) = rest.split_once("]:")?;
-        ip.parse::<Ipv6Addr>().ok()?;
-        tail.to_string()
-    } else {
-        addr.to_string()
-    };
-    let parts: Vec<&str> = ports_part.split(':').collect();
-    let bracketed = addr.starts_with('[');
-    match parts.as_slice() {
-        [container] => whole_port(container),
-        [host, container] => {
-            // host-port:container-port, or (unbracketed) host-ip:container-port.
-            let host_ok =
-                whole_port(host).is_some() || (!bracketed && host.parse::<Ipv4Addr>().is_ok());
-            if host_ok { whole_port(container) } else { None }
-        }
-        [ip, host, container] if !bracketed => {
-            let ip_ok = ip.parse::<Ipv4Addr>().is_ok();
-            let host_ok = host.is_empty() || whole_port(host).is_some();
-            if ip_ok && host_ok {
-                whole_port(container)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// The ports of [`own_evidence`], without their protocol.
 fn own_ports(service: &str, svc: &Yaml) -> BTreeSet<u64> {
     own_evidence(service, svc)
@@ -867,20 +855,11 @@ fn own_ports(service: &str, svc: &Yaml) -> BTreeSet<u64> {
         .collect()
 }
 
-/// The ports compose service `service` (defined by `svc`) names in its own port-bearing
-/// places, and only there: `ports:` short syntax (`[host-ip:][host-port:]container-port[/proto]`,
-/// an IPv6 host in brackets; only the container port counts), `expose:` items, the rows of
-/// [`EVIDENCE_SOURCES`] for this service, and its own healthcheck URL
-/// `http://127.0.0.1:<port>` (then `/` and a path, or nothing). A port is a whole decimal number
-/// with no leading `0`.
+/// The listener ports compose service `service` (defined by `svc`) gives in the reviewed
+/// rows of [`EVIDENCE_SOURCES`] for this service, and nowhere else. A port is a whole decimal
+/// number with no leading `0`. `ports:` and `expose:` items give nothing.
 fn own_evidence(service: &str, svc: &Yaml) -> BTreeSet<Evidence> {
     let mut out = BTreeSet::new();
-    for item in yaml_words(&svc["ports"]) {
-        out.extend(container_port_of(&item));
-    }
-    for item in yaml_words(&svc["expose"]) {
-        out.extend(container_port_of(&item).filter(|_| !item.contains(':')));
-    }
     let args = command_args(&svc["command"]);
     let env: Vec<(String, String)> = match &svc["environment"] {
         Yaml::Hash(h) => h
@@ -897,6 +876,7 @@ fn own_evidence(service: &str, svc: &Yaml) -> BTreeSet<Evidence> {
             .collect(),
         _ => Vec::new(),
     };
+    let test = yaml_words(&svc["healthcheck"]["test"]);
     for (_, setting, grammar, proto) in EVIDENCE_SOURCES.iter().filter(|(s, ..)| *s == service) {
         match setting {
             // One argument at a time: a flag's value is never read across two arguments.
@@ -917,12 +897,19 @@ fn own_evidence(service: &str, svc: &Yaml) -> BTreeSet<Evidence> {
                     }
                 }
             }
-        }
-    }
-    let url = Regex::new(r"^http://127\.0\.0\.1:([0-9]+)(?:/[^\s]*)?$").unwrap();
-    for word in yaml_words(&svc["healthcheck"]["test"]) {
-        if let Some(c) = url.captures(&word) {
-            out.extend(whole_port(&c[1]).map(|port| (port, TCP)));
+            Setting::Healthcheck(command) => {
+                // `["CMD", <command>, ..., <URL>]`: the command word and the URL's position.
+                if test.len() >= 3
+                    && test.first().map(String::as_str) == Some("CMD")
+                    && test.get(1).map(String::as_str) == Some(*command)
+                {
+                    out.extend(
+                        test.last()
+                            .and_then(|u| parse_setting(u, *grammar))
+                            .map(|p| (p, *proto)),
+                    );
+                }
+            }
         }
     }
     out
@@ -4747,7 +4734,15 @@ fn the_seed_rule_reads_runs_the_way_the_loader_did() {
         let build = if label == "escaped newline" { 0 } else { line };
         assert_eq!(catalog::raw_credential_line(&text), build, "wrong seed guard line for {label}");
         let result = catalog::scan_secret_shapes(&text);
-        if line == 0 {
+        if label == "trailing hyphen" {
+            // Round 19: the key `note` and the eleven words after `=` are one run in the decoded
+            // stream (a false refusal the loader accepts); the byte layer, which breaks the run at
+            // `=`, still sees nothing.
+            assert!(
+                matches!(result, Err(e) if e.to_string().contains("seed-phrase-like words")),
+                "the stream scan missed the key and eleven words"
+            );
+        } else if line == 0 {
             assert!(result.is_ok(), "seed loader refused {label}");
         } else {
             assert!(matches!(result, Err(e) if e.to_string().contains("seed-phrase-like words")), "wrong seed refusal for {label}");
@@ -4787,7 +4782,13 @@ fn a_key_block_header_may_be_split_by_any_whitespace() {
             "wrong key block guard line for case {i}"
         );
         let result = catalog::scan_secret_shapes(&text);
-        if line == 0 && i != 1 {
+        if i == 4 {
+            // Round 19: the joined view reads `BEGIN RSA PRIVATEKEY` as a header (a false refusal).
+            assert!(
+                matches!(result, Err(e) if e.to_string().contains("secret shape")),
+                "the stream scan missed a joined key header"
+            );
+        } else if line == 0 && i != 1 {
             assert!(result.is_ok(), "key block loader refused case {i}");
         } else {
             assert!(
@@ -4995,7 +4996,7 @@ fn credential_line_finds_every_shape() {
     // The same, with a value line and a blank line between the comment lines.
     let spread = "# abandon ability able about\nid = \"x\"\n# above absent absorb abstract\n\n# absurd abuse access accident\n";
     // The byte layer reads no TOML, so the `id = "x"` line keeps the words apart; the loader
-    // blanks every key and value and reads the comments as one text.
+    // drops every key and value (by the `toml` crate's spans) and reads the comments as one text.
     assert_eq!(catalog::raw_credential_line(spread), 0);
     // A numbered list of twelve words.
     let numbered: String = WORDS
@@ -6042,54 +6043,101 @@ fn the_lab_port_judge_reads_only_port_fields() {
 
 #[test]
 fn lab_ports_come_only_from_the_compose_grammar() {
-    // Round 14 (Codex M3, Opus LOW 3, NIT 1, NIT 2): a port is evidence only from a reviewed
-    // grammar. Only the container port of a `ports:` item counts; another service's port
-    // comes only from a reviewed flag, never an environment value; no leading zero.
+    // Rounds 14 and 19 (Codex M3, Opus LOW 3, Codex r18 MEDIUM): a port is evidence only from a
+    // reviewed row. `ports:` and `expose:` items describe container networking, never a listener.
     let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
-    let ports_of = |item: &str| own_ports("lnd", &yaml(&format!("ports:\n  - \"{item}\"\n")));
-    let v6 = ports_of("[fd00:12::1]:18080:8080");
-    assert!(v6.contains(&8080) && !v6.contains(&12) && !v6.contains(&18080));
-    let mapped = ports_of("18444:18443");
-    assert!(mapped.contains(&18443) && !mapped.contains(&18444));
-    let with_ip = ports_of("127.0.0.1:18444:18443/tcp");
-    assert!(with_ip.contains(&18443) && !with_ip.contains(&18444));
-    assert!(ports_of("18443").contains(&18443));
-    // Not the grammar: no evidence at all.
-    for bad in [
-        "bitcoind:18443",
-        "18444:18443/ftp",
-        "1:2:3:4",
-        "[fd00::1]18443",
-        "a:b:18443",
+    for item in [
+        "18443",
+        "18444:18443",
+        "127.0.0.1:18444:18443/tcp",
+        "[fd00:12::1]:18080:8080",
+        "15432/tcp",
     ] {
+        let ports = yaml(&format!("ports:\n  - \"{item}\"\n"));
         assert!(
-            ports_of(bad).is_empty(),
-            "an item outside the grammar counted"
+            own_evidence("lnd", &ports).is_empty(),
+            "a `ports:` item credited a port"
+        );
+    }
+    for item in ["15432/tcp", "8080", "9735/tcp"] {
+        let expose = yaml(&format!("expose:\n  - \"{item}\"\n"));
+        assert!(
+            own_evidence("lnd", &expose).is_empty(),
+            "an `expose:` item credited a port"
         );
     }
     // A leading zero is not a port.
     assert!(whole_port("018443").is_none() && whole_port("18443") == Some(18443));
-    assert!(ports_of("018443").is_empty());
-    // `expose:` items: a string scalar counts; an integer scalar never does (its spelling is
-    // gone: `018443` reads as 18443).
-    let exposed = own_ports("lnd", &yaml("expose:\n  - \"8080/tcp\"\n  - \"9735\"\n"));
-    assert!(exposed.len() == 2 && exposed.contains(&8080) && exposed.contains(&9735));
-    assert!(own_ports("lnd", &yaml("expose:\n  - 018443\n  - 8080\n")).is_empty());
-    assert!(own_ports("lnd", &yaml("ports:\n  - 8080\n")).is_empty());
-    // Round 15 (Codex M6): a host address is parsed as an address, never by character class.
-    assert!(
-        ports_of("[dead]:18080:50").is_empty(),
-        "`dead` is not an IPv6 address"
-    );
-    let only_8080 = ports_of("[fd00:12::1]:18080:8080");
-    assert!(only_8080.len() == 1 && only_8080.contains(&8080));
-    for bad in ["999.1.1.1:18080:50", "1.2.3:18080:50", "[1.2.3.4]:18080:50"] {
+    // Whole values: an address is parsed as an address, a hostname label by label.
+    for (value, ok) in [
+        ("0.0.0.0:9735", true),
+        ("[fd00::1]:9735", true),
+        ("lnd:9735", true),
+        ("node.example.test:9735", true),
+        ("999.1.1.1:9735", false),
+        ("1.2.3:9735", false),
+        ("[1.2.3.4]:9735", false),
+        ("[dead]:9735", false),
+        ("node..invalid:15432", false),
+        (".node:9735", false),
+        ("node.:9735", false),
+        ("-node:9735", false),
+        ("node-:9735", false),
+        ("no_de:9735", false),
+        ("a.-b.c:9735", false),
+    ] {
         assert!(
-            ports_of(bad).is_empty(),
-            "an invalid address certified a port"
+            parse_setting(value, Grammar::HostPort).is_some() == ok,
+            "wrong host:port reading for `{value}`"
         );
     }
+    let long = "a".repeat(64);
+    assert!(parse_setting(&format!("{long}:9735"), Grammar::HostPort).is_none());
+    assert!(parse_setting(&format!("{}:9735", &long[..63]), Grammar::HostPort).is_some());
     // Every shipped lab-sourced port still passes.
+    check_lab_ports(&entries(), &lab_texts()).unwrap();
+}
+
+#[test]
+fn round_19_a_malformed_listener_host_credits_nothing() {
+    // Codex catalog r18 MEDIUM: an empty DNS label is no listener.
+    let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
+    let bad = yaml("command:\n  - --listen=node..invalid:15432\n");
+    assert!(
+        own_evidence("lnd", &bad).is_empty(),
+        "an empty label credited a port"
+    );
+    let good = yaml("command:\n  - --listen=node.invalid:15432\n");
+    assert!(own_evidence("lnd", &good) == BTreeSet::from([(15432, "tcp")]));
+}
+
+#[test]
+fn round_19_a_healthcheck_credits_a_port_only_by_the_reviewed_command_shape() {
+    // Codex catalog r18 MEDIUM: printing a URL is no connection.
+    let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
+    let echo = yaml("healthcheck:\n  test: [\"CMD\", \"echo\", \"http://127.0.0.1:15432/\"]\n");
+    assert!(
+        own_evidence("strfry", &echo).is_empty(),
+        "an `echo` healthcheck credited a port"
+    );
+    // The shipped `wget` shape still does; the URL must be the last argument.
+    let wget = yaml(
+        "healthcheck:\n  test: [\"CMD\", \"wget\", \"-qO\", \"/dev/null\", \"http://127.0.0.1:7777/\"]\n",
+    );
+    assert!(own_evidence("strfry", &wget) == BTreeSet::from([(7777, "tcp")]));
+    let moved = yaml(
+        "healthcheck:\n  test: [\"CMD\", \"wget\", \"http://127.0.0.1:7777/\", \"-qO\", \"/dev/null\"]\n",
+    );
+    assert!(
+        own_evidence("strfry", &moved).is_empty(),
+        "a URL not last credited a port"
+    );
+    // Another service's `wget` healthcheck is no row of the table.
+    assert!(own_evidence("lnd", &wget).is_empty());
+    // Compose `ports:` and `expose:` on LND credit nothing.
+    let lnd = yaml("expose:\n  - \"15432/tcp\"\nports:\n  - \"15432:15432\"\n");
+    assert!(own_evidence("lnd", &lnd).is_empty());
+    // Every shipped port passes.
     check_lab_ports(&entries(), &lab_texts()).unwrap();
 }
 
@@ -6312,15 +6360,8 @@ fn lab_port_evidence_carries_its_protocol() {
         ),
     );
     assert!(
-        evidence
-            == BTreeSet::from([
-                (5353, "udp"),
-                (8080, "tcp"),
-                (9735, "tcp"),
-                (9736, "tcp"),
-                (10009, "tcp")
-            ]),
-        "the compose evidence has the wrong protocols"
+        evidence == BTreeSet::from([(9736, "tcp"), (10009, "tcp")]),
+        "the compose evidence is not only the reviewed listen settings"
     );
 }
 
@@ -6408,6 +6449,14 @@ fn a_port_is_credited_only_from_the_services_own_listen_setting() {
             }),
             Setting::Env(name) => {
                 own_evidence(service, svc).contains(&(3338, "tcp")) && name == "MINT_LISTEN_PORT"
+            }
+            Setting::Healthcheck(command) => {
+                let test = yaml_words(&svc["healthcheck"]["test"]);
+                test.get(1).map(String::as_str) == Some(command)
+                    && test
+                        .last()
+                        .and_then(|u| parse_setting(u, grammar))
+                        .is_some()
             }
         };
         assert!(

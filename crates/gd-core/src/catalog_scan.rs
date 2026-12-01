@@ -1,14 +1,18 @@
 //! The credential-shape scan that runs at compile time on every embedded
-//! catalog file (`catalog_files.rs`) and again, on decoded values, when an entry
-//! is loaded.
+//! catalog file (`catalog_files.rs`) and again, on decoded values and on the decoded
+//! document stream, when an entry is loaded.
 //!
-//! This layer is a byte-level backstop, not a TOML reader. It catches long hex,
-//! seed-word runs and key or invoice prefixes however they are split by quotes,
-//! `#`, escapes or line breaks, and may refuse harmless text. It does not decode
-//! TOML escapes, so a secret written with `\u` escapes inside a string is caught
-//! by the run-time loader and the CI test that loads every embedded file, not
-//! here. Someone who builds from a modified copy without running the tests could
-//! embed such a file.
+//! This layer is a byte-level backstop, not a TOML reader, and the run-time loader is the line
+//! of defence. It joins exactly two things across separators: hex digits (in the folded view,
+//! pieces of 4 or more) and seed words (rule S: whitespace, quotes, `#`, `\`, brackets, braces,
+//! `:`, `,` and `;` separate words). Key and invoice prefixes (`nsec1`, `xpub`, `lnbc`, ...) and
+//! the other token shapes are matched only where they sit contiguously, in any case (in the
+//! folded view with one separator in place of any other byte, so `ghp_` still reads); a prefix cut
+//! by a quote, a `#` or an escape is not seen here, and a base58 or Bech32 body split that way
+//! is not either. It may refuse harmless text. It does not decode TOML escapes, so a secret
+//! written with `\u` escapes inside a string is caught by the run-time loader and the CI test
+//! that loads every embedded file, not here. Someone who builds from a modified copy without
+//! running the tests could embed such a file.
 //!
 //! Everything here is a `const fn` over bytes: no regex, no allocation, no
 //! indexing, no slicing, so the compiler itself can run it. A catalog file with
@@ -23,16 +27,19 @@
 //!    words, so a seed split by a quote, a trailing comment or a line break is one run);
 //! 2. the *folded view*, a copy in ASCII lower case in which every byte that is
 //!    not `[a-z0-9]` (quotes, `#`, `\`, newlines, any other byte) is one single
-//!    space. Long hex joined over separators and key or invoice prefixes are
-//!    checked here, so case and punctuation cannot hide them. A match for a
-//!    case-sensitive format such as base58 is a deliberate over-match.
+//!    space. Long hex is joined over separators here; key and invoice prefixes are
+//!    matched here without regard to case, but only contiguously (a separator inside
+//!    the prefix, or between the prefix and its body other than the single one the
+//!    format has, ends the match). A match for a case-sensitive format such as base58
+//!    is a deliberate over-match.
 //!
 //! Rule S stays on the raw view: in the folded view every `=` and `.` would
 //! separate words too, and the ordinary words of a TOML file (`repo = "https://...`)
 //! would add up to twelve in every catalog file.
 //!
 //! The rules are in `catalog/README.md`. The loader shares the seed, long-hex,
-//! `nsec` and private-key-header functions. Each rule is linear.
+//! `nsec` and private-key-header functions, and scans its decoded document stream with
+//! [`joined_prefix`], [`joined_hex_run`] and [`has_seed_run`]. Each rule is linear.
 
 /// Largest text this scan accepts, in bytes; a bigger text reports line 1.
 pub const MAX_SCAN_BYTES: usize = 32 * 1024;
@@ -697,6 +704,95 @@ pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
     let mut f = [0u8; MAX_SCAN_BYTES];
     let (n, _) = build_folded(v, &mut f, NONE);
     folded_hex_end(head(&f, n)) != NONE
+}
+
+// ---------- the joined view (the loader's decoded document stream) ----------
+
+/// Does the joined view `j` (the decoded document stream with every byte that is not
+/// `[A-Za-z0-9]` removed, case kept) hold a key, invoice or token prefix with enough body after
+/// it? Every prefix is matched at any position and in any case (case-sensitive only where the
+/// format is: `cashuA`, `cashuB`, `AKIA`, `AgE`, `AgF`, base58 bodies), because the joined view has no word
+/// boundaries. This over-matches on purpose. Not checked here: `sk-` keys, `ghp_`-style GitHub tokens (every entry has a `ghsa` key) and runs
+/// of 40 mixed-case characters, which cannot be told from joined prose (the loader checks them
+/// on each value).
+pub(crate) const fn joined_prefix(j: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(c) = at(j, i) {
+        if joined_prefix_at(j, i, c) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn joined_prefix_at(j: &[u8], i: usize, c: u8) -> bool {
+    if nsec_end(j, i) != NONE {
+        return true;
+    }
+    // An extended key.
+    if matches!(
+        c.to_ascii_lowercase(),
+        b'x' | b'y' | b'z' | b't' | b'u' | b'v'
+    ) && (starts_with(j, i + 1, b"pub", true) || starts_with(j, i + 1, b"prv", true))
+        && count_class(j, i + 4, B58, 20) == 20
+    {
+        return true;
+    }
+    // A Lightning invoice: `ln`, the network, a digit.
+    if starts_with(j, i, b"ln", true) {
+        let mut k = 0;
+        while k < 5 {
+            let net: &[u8] = match k {
+                0 => b"bcrt",
+                1 => b"bc",
+                2 => b"tbs",
+                3 => b"tb",
+                _ => b"sb",
+            };
+            if starts_with(j, i + 2, net, true) && count_class(j, i + 2 + net.len(), DIGIT, 1) == 1
+            {
+                return true;
+            }
+            k += 1;
+        }
+    }
+    // A Cashu token.
+    if (starts_with(j, i, b"cashuA", false) || starts_with(j, i, b"cashuB", false))
+        && count_class(j, i + 6, ALNUM, 10) == 10
+    {
+        return true;
+    }
+    // A macaroon.
+    if (starts_with(j, i, b"AgE", false) || starts_with(j, i, b"AgF", false))
+        && count_class(j, i + 3, ALNUM, 30) == 30
+    {
+        return true;
+    }
+    // An AWS access key id.
+    if starts_with(j, i, b"AKIA", false) && count_class(j, i + 4, UPPER_DIGIT, 16) == 16 {
+        return true;
+    }
+    if starts_with(j, i, b"githubpat", false) && count_class(j, i + 9, ALNUM, 20) == 20 {
+        return true;
+    }
+    // A private key block header: `begin`, then `private key` within a few words.
+    if starts_with(j, i, b"begin", true) {
+        let mut k = i + 5;
+        while k < i + 45 {
+            if starts_with(j, k, b"privatekey", true) {
+                return true;
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
+/// Does the joined view `j` hold a run of `need` hex digits? (`need` is 64 for a key, 40 for a
+/// fingerprint-shaped string.)
+pub(crate) const fn joined_hex_run(j: &[u8], need: usize) -> bool {
+    hex_end(j, need) != NONE
 }
 
 /// T0: the first byte below 0x20 other than tab, newline and carriage return.
