@@ -807,6 +807,7 @@ name = "guard-dog"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "gd-scan",
 ]
 
 [[package]]
