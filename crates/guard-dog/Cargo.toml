@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+gd-scan = { path = "../gd-scan" }
