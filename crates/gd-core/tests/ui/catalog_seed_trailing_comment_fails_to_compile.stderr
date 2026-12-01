@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: credential-shaped line
- --> tests/ui/catalog_seed_unicode_escape_fails_to_compile.rs:6:15
+ --> tests/ui/catalog_seed_trailing_comment_fails_to_compile.rs:6:15
   |
 6 |   const _: () = assert!(
   |  _______________^

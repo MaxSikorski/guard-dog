@@ -28,7 +28,7 @@ port = 18443
 proto = "tcp"
 what = "RPC (regtest, lab only)"
 exposure = "never-public"
-source = "lab/compose.yml"
+source = "https://github.com/bitcoin/bitcoin/blob/v32.1/src/chainparamsbase.cpp"
 
 [[recognize.probes]]
 kind = "rpc"
@@ -74,7 +74,7 @@ todo = [
   "licence: the lab comment says (MIT); confirm against the upstream COPYING file",
   "images: docker.io/bitcoin/bitcoin is an unofficial build by a third party (willcl-ark/bitcoin-core-docker); Bitcoin Core publishes no image",
   "release_feed: confirm Core publishes through GitHub releases (the release assets list is empty)",
-  "ports: the real RPC and P2P defaults are not recorded in the repo; 18443 is the lab's regtest RPC port only, so no version.endpoint_port is set",
+  "ports: the real RPC and P2P defaults are not recorded in the repo; 18443 is the regtest RPC default (cited from upstream chainparamsbase.cpp at v32.1, since the lab compose file names no listen setting for it), so no version.endpoint_port is set",
   "units: RaspiBlitz and myNode systemd unit names",
   "regex: the pre-22 (0.x.y) form is matched but has no recorded reply; release candidates do not show in the subversion and are not read",
   "signing.min_signatures: how many Guix attestations make a release trustworthy",

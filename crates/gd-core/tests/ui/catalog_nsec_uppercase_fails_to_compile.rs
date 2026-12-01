@@ -5,7 +5,7 @@ const TEXT: &str = concat!(
     "format = 1\nsummary = \"",
     "NSEC1",
     "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L",
-    "QPZRY9X8GF2TVDW0S3JN54KHC",
+    "QPZRY9X8GF2TVDW0S3JN54KHCE",
     "\"\n"
 );
 

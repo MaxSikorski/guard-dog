@@ -1,5 +1,5 @@
 error[E0080]: evaluation panicked: credential-shaped line
-  --> tests/ui/catalog_hash_in_string_comment_fails_to_compile.rs:13:15
+  --> tests/ui/catalog_hex_split_by_quote_and_hash_fails_to_compile.rs:13:15
    |
 13 |   const _: () = assert!(
    |  _______________^

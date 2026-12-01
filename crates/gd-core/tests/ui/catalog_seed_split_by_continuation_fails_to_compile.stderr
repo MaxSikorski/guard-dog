@@ -1,9 +1,0 @@
-error[E0080]: evaluation panicked: credential-shaped line
-  --> tests/ui/catalog_seed_split_by_continuation_fails_to_compile.rs:8:15
-   |
- 8 |   const _: () = assert!(
-   |  _______________^
- 9 | |     gd_core::catalog::raw_credential_line(TEXT) == 0,
-10 | |     "credential-shaped line"
-11 | | );
-   | |_^ evaluation of `_` failed here

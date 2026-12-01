@@ -1800,7 +1800,9 @@ const SHAPES: [(&str, Shape<&str>); 15] = [
     ("private key block", Shape::Shared(has_key_block)),
     (
         "Lightning invoice",
-        Shape::Regex(r"\b[Ll][Nn](?:[Bb][Cc]|[Tt][Bb]|[Bb][Cc][Rr][Tt])[0-9]"),
+        Shape::Regex(
+            r"\b[Ll][Nn](?:[Bb][Cc][Rr][Tt]|[Bb][Cc]|[Tt][Bb][Ss]|[Tt][Bb]|[Ss][Bb])[0-9]",
+        ),
     ),
     (
         "Cashu token",
@@ -2410,6 +2412,36 @@ fn is_public_ipv6(token: &str) -> bool {
     }
 }
 
+/// The longest text the address check tries every start and end in; a longer run of hex
+/// digits and colons is no address (and 64 hex digits are refused as long hex anyway).
+const MAX_IPV6_CANDIDATE: usize = 64;
+
+/// Does this candidate (a run of hex digits and colons, which may carry a label's colon, as
+/// in `Endpoint:fd00::1`) hold a real IPv6 address outside the documentation range? Every
+/// plausible start (the beginning, or just after a `:`) is tried with every end (the end, or
+/// just before a `:`), longest first; the first one that parses as an address decides.
+fn candidate_has_public_ipv6(candidate: &str) -> bool {
+    if candidate.len() > MAX_IPV6_CANDIDATE {
+        return false;
+    }
+    let b = candidate.as_bytes();
+    let starts = (0..b.len()).filter(|&i| i == 0 || b.get(i - 1) == Some(&b':'));
+    for start in starts {
+        let ends = (start + 1..=b.len())
+            .rev()
+            .filter(|&j| j == b.len() || b.get(j) == Some(&b':'));
+        for end in ends {
+            let Some(part) = candidate.get(start..end) else {
+                continue;
+            };
+            if part.matches(':').count() >= 2 && part.parse::<Ipv6Addr>().is_ok() {
+                return is_public_ipv6(part);
+            }
+        }
+    }
+    false
+}
+
 /// Deepest TOML nesting the loader will walk. Entries are flat; anything deeper is refused.
 const MAX_DEPTH: usize = 32;
 
@@ -2432,6 +2464,8 @@ fn collect_strings(path: &str, v: &Value, depth: usize, out: &mut Vec<(String, S
                 } else {
                     format!("{path}.{label}")
                 };
+                // A key is text too (a quoted key can hold anything).
+                out.push((format!("{next} (key)"), k.clone()));
                 collect_strings(&next, x, depth + 1, out)?;
             }
         }
@@ -2460,7 +2494,7 @@ fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> 
         };
         for m in re.find_iter(s) {
             let flagged = match *name {
-                "IPv6 candidate" => is_public_ipv6(m.as_str()),
+                "IPv6 candidate" => candidate_has_public_ipv6(m.as_str()),
                 "IPv4 address" => !["192.0.2.", "198.51.100.", "203.0.113."]
                     .iter()
                     .any(|p| m.as_str().starts_with(p)),
@@ -2492,6 +2526,12 @@ fn no_secret_shapes(t: &Table) -> R<()> {
         collect_strings(&key_label(k), v, 0, &mut all)?;
     }
     for (path, s) in all {
+        // The byte layer sees a control byte only as written; an escape (`\e`) is decoded here.
+        if s.bytes()
+            .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            return Err(format!("{path} has a secret shape: control byte"));
+        }
         if let Some(name) = shape_hit(fx, &s, true) {
             return Err(format!("{path} has a secret shape: {name}"));
         }
@@ -2504,11 +2544,66 @@ fn no_secret_shapes(t: &Table) -> R<()> {
     Ok(())
 }
 
+/// The source text with every key and value blanked out (same length, same line breaks), so
+/// what is left is the comments and the punctuation between them. The `toml` crate says where
+/// every key and value is (its spans); nothing here lexes TOML. `None` when the text does not
+/// parse (the parse error is reported on its own).
+fn comment_text(text: &str) -> Option<String> {
+    fn blank(bytes: &mut [u8], span: std::ops::Range<usize>) {
+        for b in bytes.get_mut(span).unwrap_or_default() {
+            if !matches!(*b, b'\n' | b'\r') {
+                *b = b' ';
+            }
+        }
+    }
+    fn walk(table: &toml::de::DeTable<'_>, bytes: &mut [u8], depth: usize) {
+        for (k, v) in table.iter() {
+            blank(bytes, k.span());
+            match v.get_ref() {
+                toml::de::DeValue::Table(t) if depth < MAX_DEPTH => walk(t, bytes, depth + 1),
+                toml::de::DeValue::Array(a) if depth < MAX_DEPTH => {
+                    for item in a.iter() {
+                        match item.get_ref() {
+                            toml::de::DeValue::Table(t) => walk(t, bytes, depth + 1),
+                            _ => blank(bytes, item.span()),
+                        }
+                    }
+                }
+                toml::de::DeValue::Table(_) | toml::de::DeValue::Array(_) => {}
+                _ => blank(bytes, v.span()),
+            }
+        }
+    }
+    let doc = toml::de::DeTable::parse(text).ok()?;
+    let mut bytes = text.as_bytes().to_vec();
+    walk(doc.get_ref(), &mut bytes, 0);
+    // With every key and value gone, a `#` is a comment's start; blank what comes before it on
+    // its line (the `=` and the brackets), so comments on neighbouring lines read as one text.
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = bytes
+            .get(start..)
+            .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
+            .map_or(bytes.len(), |p| start + p);
+        let hash = bytes
+            .get(start..end)
+            .and_then(|line| line.iter().position(|b| *b == b'#'))
+            .map_or(end, |p| start + p);
+        for b in bytes.get_mut(start..hash).unwrap_or_default() {
+            if *b != b'\r' {
+                *b = b' ';
+            }
+        }
+        start = end + 1;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// The same scan over the raw source text, line by line, comments included: a
-/// comment is never parsed, but `include_str!` ships it. A 40-hex string in a
-/// comment, and every other comment rule, is the shared scan's (`credential_line`),
-/// which finds comments with the TOML lexer, never by the first `#` on a line; a
-/// key fingerprint may sit in a value, and the decoded-value scan covers values.
+/// comment is never parsed into a value, but `include_str!` ships it. The shared
+/// byte-level scan (`credential_line`) runs over the whole text, and again over the comments
+/// alone (the text with every key and value blanked by the `toml` crate's spans), so a
+/// secret split between a value and its comment, or over several comments, is one run.
 /// The error names the line number only.
 fn raw_secret_shapes(text: &str) -> R<()> {
     let fx = fixed()?;
@@ -2518,11 +2613,19 @@ fn raw_secret_shapes(text: &str) -> R<()> {
             return Err(format!("line {n} has a secret shape"));
         }
     }
-    // The shared guard covers seed runs, long hex and key blocks on the raw
-    // text as well as the decoded view and comment stream.
     let n = credential_line(text);
     if n != 0 {
         return Err(format!("line {n} has a secret shape"));
+    }
+    if let Some(comments) = comment_text(text) {
+        let n = credential_line(&comments);
+        if n != 0 {
+            return Err(format!("line {n} has a secret shape"));
+        }
+        // A 40-hex string in a comment (a fingerprint is only allowed as a value).
+        if let Some(i) = comments.lines().position(|l| fx.forty_hex.is_match(l)) {
+            return Err(format!("line {} has a secret shape", i + 1));
+        }
     }
     Ok(())
 }
@@ -3963,20 +4066,19 @@ mod tests {
     }
 
     /// Does the production loader path (`scanned`, which [`load`] runs before it validates an
-    /// entry) refuse this text for one of the shared rules: seed words, long hex or a key
-    /// block? Its message names the rule when the decoded-value scan finds it, or is the
-    /// raw-text guard's own line message. IP, onion and other regex checks are outside
-    /// this comparison. Nothing here rebuilds the scan.
+    /// entry) refuse this text for one of the shared rules: seed words, long hex, a key
+    /// block or an `nsec` key? Its message names the rule when the decoded-value scan finds
+    /// it, or is a line message from the raw-text scan. IP, onion and other regex checks are
+    /// outside this comparison. Nothing here rebuilds the scan.
     fn loader_refuses(text: &str) -> bool {
         let Err(e) = scanned(text) else {
             return false;
         };
-        let raw = credential_line(text);
         e.contains(SEED_SHAPE)
             || e.contains("long hex")
             || e.contains("private key block")
             || e.ends_with(": nsec")
-            || (raw != 0 && e == format!("line {raw} has a secret shape"))
+            || (e.starts_with("line ") && e.ends_with(" has a secret shape"))
     }
 
     #[test]
@@ -4005,13 +4107,14 @@ mod tests {
                         return Ok(());
                     };
                     prop_assert!(parsed.get("note").is_some(), "generated seed has no note");
+                    // The build layer reads no TOML escapes, so it may miss a spelling the
+                    // loader refuses; it never refuses what the loader accepts.
                     let detected = credential_line(text) != 0;
                     prop_assert!(
-                        detected == loader_refuses(text),
-                        "seed build and loader disagree"
+                        !detected || loader_refuses(text),
+                        "the build refused a seed the loader accepts"
                     );
                     if !negative {
-                        prop_assert!(detected, "the seed guard missed a spelling of the fixture");
                         prop_assert!(
                             loader_refuses(text),
                             "the loader accepted a spelling of the fixture"
@@ -4036,7 +4139,7 @@ mod tests {
             matches!(scanned(&plain), Err(e) if e.contains("long hex")),
             "the loader did not refuse a plain 64-hex note as long hex"
         );
-        let control = Container::Basic.document(&format!("{left} {right}"));
+        let control = Container::Basic.document(&format!("{left} xyz {right}"));
         assert!(
             credential_line(&control) == 0 && scanned(&control).is_ok(),
             "plain split hex was refused"
@@ -4053,11 +4156,10 @@ mod tests {
                     prop_assert!(parsed.get("note").is_some(), "generated hex has no note");
                     let detected = credential_line(text) != 0;
                     prop_assert!(
-                        detected == loader_refuses(text),
-                        "hex build and loader disagree"
+                        !detected || loader_refuses(text),
+                        "the build refused hex the loader accepts"
                     );
                     if !negative {
-                        prop_assert!(detected, "the hex guard missed a 64-hex spelling");
                         prop_assert!(
                             loader_refuses(text),
                             "the loader accepted a 64-hex spelling"
@@ -4343,22 +4445,42 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_inside_a_string_does_not_hide_a_comment() {
-        // Codex catalog r17 HIGH 2: the first 32 hex digits of a synthetic key in a comment
-        // after `name = "LND"`, the last 32 in a comment after a string holding `#`.
+    fn a_key_split_by_a_quote_and_a_hash_is_refused() {
+        // Codex catalog r17 HIGH: the first 32 hex digits of a synthetic key in a quoted
+        // value, the last 32 in the comment after it. Both layers refuse it.
+        let key = "0123456789abcdef".repeat(4);
+        let (left, right) = key.split_at(32);
+        let doc = format!("format = 1\nsummary = \"{left}\" # {right}\n");
+        assert!(
+            credential_line(&doc) == 2,
+            "the byte layer missed a key split by a quote and a hash"
+        );
+        assert!(
+            scanned(&doc).is_err(),
+            "the loader accepted a key split by a quote and a hash"
+        );
+        // The same line with plain words is clean.
+        let plain = "format = 1\nsummary = \"a note\" # another note\n";
+        assert!(
+            credential_line(plain) == 0 && scanned(plain).is_ok(),
+            "a plain trailing comment was refused"
+        );
+    }
+
+    #[test]
+    fn a_key_split_over_two_trailing_comments_is_refused_by_the_loader() {
+        // Codex catalog r12: a key in comments after `name = "LND"` and after a string holding
+        // a `#`. The byte layer reads no TOML, so the words between the two halves keep it from
+        // joining them; the loader blanks every key and value with the `toml` crate's spans
+        // and finds the comments joined.
         let key = "0123456789abcdef".repeat(4);
         let (left, right) = key.split_at(32);
         let doc =
             format!("format = 1\nname = \"LND\" # {left}\nsummary = \"Issue #1\" # {right}\n");
         assert!(
-            credential_line(&doc) == 3,
-            "the guard missed a key split over two comments"
-        );
-        assert!(
-            scanned(&doc).is_err(),
+            matches!(scanned(&doc), Err(e) if e == "line 2 has a secret shape" || e.starts_with("line ")),
             "the loader accepted a key split over two comments"
         );
-        // The same lines with plain comments are clean.
         let plain = "format = 1\nname = \"LND\" # a note\nsummary = \"Issue #1\" # another\n";
         assert!(
             credential_line(plain) == 0 && scanned(plain).is_ok(),
@@ -4367,7 +4489,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_are_the_ones_the_toml_lexer_finds() {
+    fn comments_are_the_ones_the_toml_crate_finds() {
         for negative in [false, true] {
             let result =
                 TestRunner::new(proptest_config(2048)).run(&comment_documents(negative), |doc| {
@@ -4376,20 +4498,80 @@ mod tests {
                         toml::from_str::<Table>(text).is_ok(),
                         "generated comment TOML did not parse"
                     );
-                    let detected = credential_line(text) != 0;
                     prop_assert!(
-                        detected == loader_refuses(text),
-                        "comment build and loader disagree"
+                        loader_refuses(text) != negative,
+                        "the loader got a comment document wrong"
                     );
                     prop_assert!(
-                        detected != negative,
-                        "the comment guard got a document wrong"
+                        credential_line(text) == 0 || loader_refuses(text),
+                        "the build refused a comment the loader accepts"
                     );
                     Ok(())
                 });
             assert!(
                 result.is_ok(),
                 "comment property failed with negative={negative}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_text_refuses_a_private_address_after_a_label() {
+        // Codex catalog r17 MEDIUM 2: the candidate `:fd00::1` does not parse, the address in it does.
+        for text in ["Endpoint:fd00::1", "Endpoint: fd00::1", "see:fd00::1:note"] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(
+                matches!(scanned(&doc), Err(e) if e.contains("IPv6")),
+                "a private address after a label was accepted"
+            );
+        }
+        // The documentation range stays allowed, with or without a label; so do times and versions.
+        for text in ["Endpoint:2001:db8::1", "2001:db8::1", "At 12:30:45 on v1:2"] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(scanned(&doc).is_ok(), "a documentation address was refused");
+        }
+        let doc = "format = 1\nsummary = \"::1 and 2606:4700::1111\"\n";
+        assert!(scanned(doc).is_err(), "a public address was accepted");
+    }
+
+    #[test]
+    fn signet_invoices_are_refused_in_any_case() {
+        // Codex catalog r17 MEDIUM 1: `lntbs` is the signet prefix; the build and the loader
+        // refuse it, lower and upper case.
+        for invoice in ["lntbs1pabcdefghj", "LNTBS1PABCDEFGHJ", "lnsb1pabcdefghj"] {
+            let doc = format!("format = 1\nsummary = \"{invoice}\"\n");
+            assert!(
+                credential_line(&doc) == 2,
+                "the byte layer accepted a signet invoice"
+            );
+            assert!(
+                matches!(scanned(&doc), Err(e) if e.contains("Lightning invoice")),
+                "the loader accepted a signet invoice"
+            );
+        }
+    }
+
+    #[test]
+    fn what_needs_a_toml_decoder_is_the_loaders_job() {
+        // The byte layer does not decode escapes or continuations, so these are caught only at
+        // load time (and by the CI test that loads every embedded file).
+        for (label, doc) in [
+            (
+                "a unicode escape inside a word",
+                "format = 1\nnote = \"abandon ability able about above ab\\u0073ent absorb abstract absurd abuse access accident\"\n",
+            ),
+            (
+                "a line continuation inside a word",
+                "format = 1\nlicence = \"\"\"abandon ability able about above ab\\\nsent absorb abstract absurd abuse access accident\"\"\"\n",
+            ),
+        ] {
+            assert!(
+                credential_line(doc) == 0,
+                "{label}: the byte layer is not meant to decode this"
+            );
+            assert!(
+                matches!(scanned(doc), Err(e) if e.contains("seed-phrase-like words")),
+                "{label}: the loader accepted a seed"
             );
         }
     }

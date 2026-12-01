@@ -1,5 +1,14 @@
 //! The credential-shape scan that runs at compile time on every embedded
-//! catalog file (`catalog_files.rs`) and again when an entry is loaded.
+//! catalog file (`catalog_files.rs`) and again, on decoded values, when an entry
+//! is loaded.
+//!
+//! This layer is a byte-level backstop, not a TOML reader. It catches long hex,
+//! seed-word runs and key or invoice prefixes however they are split by quotes,
+//! `#`, escapes or line breaks, and may refuse harmless text. It does not decode
+//! TOML escapes, so a secret written with `\u` escapes inside a string is caught
+//! by the run-time loader and the CI test that loads every embedded file, not
+//! here. Someone who builds from a modified copy without running the tests could
+//! embed such a file.
 //!
 //! Everything here is a `const fn` over bytes: no regex, no allocation, no
 //! indexing, no slicing, so the compiler itself can run it. A catalog file with
@@ -7,15 +16,23 @@
 //! not anyone runs the tests. The fixed message of the build error never shows
 //! file text; the line number is reported when an entry is loaded (the catalog test).
 //!
-//! The *raw view* is the file as written. The *decoded view* reads strings as
-//! TOML does. The whole-text seed rule S runs on both views, with
-//! whitespace, newlines, `\`, quotes, brackets, braces, `:`, `,` and `;` as
-//! separators. The *comment stream* is the text of every comment the TOML lexer finds (a `#` inside a
-//! string of any of the four kinds is string content, not a comment), all
-//! comments joined in file order, so a secret split across several comment lines
-//! (with value lines or blank lines between them) is one token again. The
-//! rules (T0 to T13 and S) are in `catalog/README.md`. The loader shares S,
-//! the long-hex rule and the private-key header rule. Each rule is linear.
+//! Two views of the bytes, and a finding in either one fails the build:
+//! 1. the *raw view*, the file as written: control bytes, 64 hex digits in a row,
+//!    the token shapes in `prefix_hit`, and rule S (twelve seed-like words in a
+//!    row; whitespace, quotes, `#`, `\`, brackets, braces, `:`, `,` and `;` separate
+//!    words, so a seed split by a quote, a trailing comment or a line break is one run);
+//! 2. the *folded view*, a copy in ASCII lower case in which every byte that is
+//!    not `[a-z0-9]` (quotes, `#`, `\`, newlines, any other byte) is one single
+//!    space. Long hex joined over separators and key or invoice prefixes are
+//!    checked here, so case and punctuation cannot hide them. A match for a
+//!    case-sensitive format such as base58 is a deliberate over-match.
+//!
+//! Rule S stays on the raw view: in the folded view every `=` and `.` would
+//! separate words too, and the ordinary words of a TOML file (`repo = "https://...`)
+//! would add up to twelve in every catalog file.
+//!
+//! The rules are in `catalog/README.md`. The loader shares the seed, long-hex,
+//! `nsec` and private-key-header functions. Each rule is linear.
 
 /// Largest text this scan accepts, in bytes; a bigger text reports line 1.
 pub const MAX_SCAN_BYTES: usize = 32 * 1024;
@@ -237,11 +254,13 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
             // T11: Lightning invoices (BOLT 11 may be spelled in upper case).
             if boundary_before(v, i) && starts_with(v, i, b"ln", true) {
                 let mut k = 0;
-                while k < 3 {
+                while k < 5 {
                     let net: &[u8] = match k {
-                        0 => b"bc",
-                        1 => b"tb",
-                        _ => b"bcrt",
+                        0 => b"bcrt",
+                        1 => b"bc",
+                        2 => b"tbs",
+                        3 => b"tb",
+                        _ => b"sb",
                     };
                     if starts_with(v, i + 2, net, true)
                         && count_class(v, i + 2 + net.len(), DIGIT, 1) == 1
@@ -279,10 +298,6 @@ const fn hex_end(v: &[u8], need: usize) -> usize {
     NONE
 }
 
-pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
-    hex_end(v, 64) != NONE
-}
-
 /// Does `v` hold an `nsec1` key in any case? The loader's check is this function.
 pub(crate) const fn has_nsec(v: &[u8]) -> bool {
     let mut i = 0;
@@ -296,9 +311,9 @@ pub(crate) const fn has_nsec(v: &[u8]) -> bool {
 }
 
 /// The end of the earliest-ending token credential (T1 or T2, T3 to T13) in
-/// `v`, or `NONE`. `hexmin` is 64 on the line view and 40 on the comment stream.
-const fn scan_tokens(v: &[u8], hexmin: usize) -> usize {
-    let mut best = hex_end(v, hexmin);
+/// `v`, or `NONE`.
+const fn scan_tokens(v: &[u8]) -> usize {
+    let mut best = hex_end(v, 64);
     let mut i = 0;
     let mut mix = 0;
     let (mut up, mut lo, mut dg) = (false, false, false);
@@ -421,10 +436,16 @@ pub(crate) const fn has_key_block(v: &[u8]) -> bool {
     false
 }
 
+// ---------- rule S: seed-word runs ----------
+
+/// Separators of rule S. `#` is one, so a seed split by a trailing comment or written as `#`-led
+/// lines inside a string is still one run. Every other punctuation byte (`=`, `.`, `-`, `/`)
+/// stays inside its token and breaks the run, so TOML's own `key = "value"` lines never
+/// add up to twelve words.
 const fn is_sep(c: u8) -> bool {
     matches!(
         c,
-        b'\\' | b',' | b';' | b'"' | b'\'' | b'[' | b']' | b'{' | b'}' | b':' | 0
+        b'\\' | b',' | b';' | b'"' | b'\'' | b'[' | b']' | b'{' | b'}' | b':' | b'#' | 0
     )
 }
 
@@ -489,215 +510,193 @@ pub(crate) const fn has_seed_run(v: &[u8]) -> bool {
     seed_end(v) != NONE
 }
 
-#[derive(Clone, Copy)]
-enum StringState {
-    Normal,
-    Comment,
-    Basic,
-    MlBasic,
-    Literal,
-    MlLiteral,
-}
+// ---------- the folded view ----------
 
-const fn hex_value(t: &[u8], start: usize, count: usize) -> Option<u32> {
-    let mut value = 0;
-    let mut i = 0;
-    while i < count {
-        let digit = match at(t, start + i) {
-            Some(b @ b'0'..=b'9') => b - b'0',
-            Some(b @ b'a'..=b'f') => b - b'a' + 10,
-            Some(b @ b'A'..=b'F') => b - b'A' + 10,
-            _ => return None,
-        };
-        value = (value << 4) | digit as u32;
-        i += 1;
-    }
-    Some(value)
-}
+/// The shortest hex run that may be one piece of a long hex split by separators. A split key
+/// is joined only when every piece is at least this long, so a version string, a date or a
+/// short word (`a`, `be`, `2026`) ends a chain instead of adding to it. Four catches a key
+/// cut into pieces of four digits or more. No shipped catalog file holds even a 12-digit chain
+/// (checked by hand when the value was chosen), so prose does not come near 64.
+pub(crate) const HEX_PIECE_MIN: usize = 4;
 
-const fn push_utf8(out: &mut [u8], mut n: usize, cp: u32) -> usize {
-    if cp <= 0x7f {
-        set(out, n, cp as u8);
-        return n + 1;
-    }
-    let mut shift = if cp <= 0x7ff {
-        6
-    } else if cp <= 0xffff {
-        12
-    } else {
-        18
-    };
-    let lead = if shift == 6 {
-        0xc0
-    } else if shift == 12 {
-        0xe0
-    } else {
-        0xf0
-    };
-    set(out, n, lead | (cp >> shift) as u8);
-    while shift > 0 {
-        shift -= 6;
-        n += 1;
-        set(out, n, 0x80 | ((cp >> shift) & 0x3f) as u8);
-    }
-    n + 1
-}
-
-/// The code point and source width of a valid basic-string escape.
-const fn basic_escape(t: &[u8], i: usize) -> Option<(u32, usize)> {
-    let Some(e) = at(t, i + 1) else { return None };
-    let cp = match e {
-        b'b' => 0x08,
-        b't' => 0x09,
-        b'n' => 0x0a,
-        b'f' => 0x0c,
-        b'r' => 0x0d,
-        b'e' => 0x1b,
-        b'"' | b'\\' => e as u32,
-        b'u' | b'U' | b'x' => {
-            let count = match e {
-                b'u' => 4,
-                b'U' => 8,
-                _ => 2,
-            };
-            return match hex_value(t, i + 2, count) {
-                Some(cp) if cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) => Some((cp, count + 2)),
-                _ => None,
-            };
-        }
-        _ => return None,
-    };
-    Some((cp, 2))
-}
-
-/// The input byte after a multiline continuation, if there is one.
-const fn continuation_end(t: &[u8], i: usize) -> Option<usize> {
-    let mut k = i + 1;
-    while matches!(at(t, k), Some(b' ' | b'\t' | b'\r')) {
-        k += 1;
-    }
-    if !matches!(at(t, k), Some(b'\n')) {
-        return None;
-    }
-    k += 1;
-    while matches!(at(t, k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        k += 1;
-    }
-    Some(k)
-}
-
-/// In a basic string, the escape or line-ending backslash at `i`: the code point it
-/// decodes to (none for a continuation) and the input index after it.
-const fn skip_escape(t: &[u8], i: usize, state: StringState) -> Option<(Option<u32>, usize)> {
-    use StringState::{Basic, MlBasic};
-
-    if !matches!(state, Basic | MlBasic) || !matches!(at(t, i), Some(b'\\')) {
-        return None;
-    }
-    if matches!(state, MlBasic)
-        && let Some(end) = continuation_end(t, i)
-    {
-        return Some((None, end));
-    }
-    match basic_escape(t, i) {
-        Some((cp, width)) => Some((Some(cp), i + width)),
-        None => None,
-    }
-}
-
-/// The one TOML lexer step for byte `b` at `i`, outside an escape: the next state, the
-/// width of the token (a multi-line opener or closer is three to five bytes), and whether a
-/// newline right after a multi-line opener is dropped. `build_decoded` and `next_comment`
-/// both walk the text with this step, so they always agree on where a string or a comment is.
-const fn lex_step(t: &[u8], i: usize, b: u8, state: StringState) -> (StringState, usize, bool) {
-    use StringState::{Basic, Comment, Literal, MlBasic, MlLiteral, Normal};
-
-    let mut state = state;
-    let mut width = 1;
-    let mut drop_newline = false;
-    match state {
-        Normal if b == b'#' => state = Comment,
-        Normal if matches!(b, b'"' | b'\'') => {
-            let multiline = matches!(at(t, i + 1), Some(q) if q == b)
-                && matches!(at(t, i + 2), Some(q) if q == b);
-            state = match (b, multiline) {
-                (b'"', true) => MlBasic,
-                (b'"', false) => Basic,
-                (_, true) => MlLiteral,
-                (_, false) => Literal,
-            };
-            if multiline {
-                width = 3;
-                drop_newline = true;
-            }
-        }
-        Comment if b == b'\n' => state = Normal,
-        Basic if matches!(b, b'"' | b'\n') => state = Normal,
-        Literal if matches!(b, b'\'' | b'\n') => state = Normal,
-        MlBasic | MlLiteral
-            if (matches!(state, MlBasic) && b == b'"')
-                || (matches!(state, MlLiteral) && b == b'\'') =>
-        {
-            while width < 5 && matches!(at(t, i + width), Some(q) if q == b) {
-                width += 1;
-            }
-            if width >= 3 {
-                state = Normal;
-            }
-        }
-        _ => {}
-    }
-    (state, width, drop_newline)
-}
-
-/// The length of the one newline (`\n` or `\r\n`) at `i`, or zero.
-const fn newline_len(t: &[u8], i: usize) -> usize {
-    if matches!(at(t, i), Some(b'\n')) {
-        1
-    } else if matches!(at(t, i), Some(b'\r')) && matches!(at(t, i + 1), Some(b'\n')) {
-        2
-    } else {
-        0
-    }
-}
-
-/// Writes the decoded view and returns its length and the input byte that
-/// produced view byte `target` (`NONE` when out of range). All bytes of a decoded
-/// escape map to its backslash.
-const fn build_decoded(t: &[u8], out: &mut [u8], target: usize) -> (usize, usize) {
+/// Writes the folded view of `t` into `out` and returns its length and the input byte that
+/// produced folded byte `target` (`NONE` when out of range). A run of bytes that are not
+/// `[a-z0-9]` is one space (it maps to the run's first byte); leading separators are dropped.
+const fn build_folded(t: &[u8], out: &mut [u8], target: usize) -> (usize, usize) {
     let mut i = 0;
     let mut n = 0;
     let mut orig = NONE;
-    let mut state = StringState::Normal;
+    let mut sep = true;
     while let Some(b) = at(t, i) {
-        if let Some((cp, next)) = skip_escape(t, i, state) {
-            if let Some(cp) = cp {
-                let end = push_utf8(out, n, cp);
-                if n <= target && target < end {
-                    orig = i;
-                }
-                n = end;
-            }
-            i = next;
-            continue;
-        }
-
-        let (next, width, drop_newline) = lex_step(t, i, b, state);
-        state = next;
-        let end = i + width;
-        while i < end {
-            set(out, n, b);
+        let c = b.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            set(out, n, c);
             if n == target {
                 orig = i;
             }
             n += 1;
-            i += 1;
+            sep = false;
+        } else if !sep {
+            set(out, n, b' ');
+            if n == target {
+                orig = i;
+            }
+            n += 1;
+            sep = true;
         }
-        if drop_newline {
-            i += newline_len(t, i);
-        }
+        i += 1;
     }
     (n, orig)
+}
+
+/// Is `i` the first byte of a space-separated token in the folded view?
+const fn token_start(f: &[u8], i: usize) -> bool {
+    match i.checked_sub(1) {
+        None => true,
+        Some(p) => matches!(at(f, p), Some(b' ')),
+    }
+}
+
+/// Is the folded byte at `j` a token end (a space or the end)?
+const fn token_end(f: &[u8], j: usize) -> bool {
+    matches!(at(f, j), None | Some(b' '))
+}
+
+/// The end of the first hex run of at least 64 digits in the folded view, counting pieces
+/// joined over single separators when each piece has at least [`HEX_PIECE_MIN`] digits, or `NONE`.
+const fn folded_hex_end(f: &[u8]) -> usize {
+    let mut i = 0;
+    let mut total = 0; // digits in the finished pieces of the current chain
+    let mut cur = 0; // digits in the piece being read
+    while let Some(c) = at(f, i) {
+        if c.is_ascii_hexdigit() {
+            cur += 1;
+            if total + cur >= 64 {
+                return i;
+            }
+        } else if c == b' ' {
+            total = if cur >= HEX_PIECE_MIN { total + cur } else { 0 };
+            cur = 0;
+        } else {
+            total = 0;
+            cur = 0;
+        }
+        i += 1;
+    }
+    NONE
+}
+
+/// A private key block header in the folded view: `begin`, up to three more words, then
+/// `private key`. The end of the header, or `NONE`.
+const fn folded_key_block_at(f: &[u8], i: usize) -> usize {
+    if !token_start(f, i) || !starts_with(f, i, b"begin ", false) {
+        return NONE;
+    }
+    let mut pos = i + 6;
+    let mut words = 0;
+    while words < 4 {
+        if starts_with(f, pos, b"private key", false) && token_end(f, pos + 11) {
+            return pos + 10;
+        }
+        while !token_end(f, pos) {
+            pos += 1;
+        }
+        if at(f, pos).is_none() {
+            return NONE;
+        }
+        pos += 1;
+        words += 1;
+    }
+    NONE
+}
+
+/// Key and invoice prefixes at `i` in the folded view (see the module doc): the end of the
+/// match, or `NONE`.
+const fn folded_prefix_at(f: &[u8], i: usize) -> usize {
+    let mut best = min(NONE, nsec_end(f, i));
+    best = min(best, folded_key_block_at(f, i));
+    // An extended key: x, y, z, t, u or v, then `pub` or `prv`, then 20 letters or digits.
+    if let Some(c) = at(f, i)
+        && matches!(c, b'x' | b'y' | b'z' | b't' | b'u' | b'v')
+        && (starts_with(f, i + 1, b"pub", false) || starts_with(f, i + 1, b"prv", false))
+        && count_class(f, i + 4, ALNUM, 20) == 20
+    {
+        best = min(best, i + 23);
+    }
+    if !token_start(f, i) {
+        return best;
+    }
+    // A Lightning invoice: `ln`, the network, a digit.
+    if starts_with(f, i, b"ln", false) {
+        let mut k = 0;
+        while k < 5 {
+            let net: &[u8] = match k {
+                0 => b"bcrt",
+                1 => b"bc",
+                2 => b"tbs",
+                3 => b"tb",
+                _ => b"sb",
+            };
+            if starts_with(f, i + 2, net, false) && count_class(f, i + 2 + net.len(), DIGIT, 1) == 1
+            {
+                best = min(best, i + 2 + net.len());
+            }
+            k += 1;
+        }
+    }
+    // A Cashu token.
+    if (starts_with(f, i, b"cashua", false) || starts_with(f, i, b"cashub", false))
+        && count_class(f, i + 6, ALNUM, 8) == 8
+    {
+        best = min(best, i + 13);
+    }
+    // An AWS access key id.
+    if starts_with(f, i, b"akia", false)
+        && count_class(f, i + 4, ALNUM, 16) == 16
+        && token_end(f, i + 20)
+    {
+        best = min(best, i + 19);
+    }
+    // A GitHub token (`ghp_` and its family; the `_` is a separator here).
+    if starts_with(f, i, b"gh", false)
+        && matches!(at(f, i + 2), Some(b'p' | b'o' | b's' | b'u'))
+        && matches!(at(f, i + 3), Some(b' '))
+        && count_class(f, i + 4, ALNUM, 30) == 30
+    {
+        best = min(best, i + 33);
+    }
+    // An `sk-` key.
+    if starts_with(f, i, b"sk ", false) && count_class(f, i + 3, ALNUM, 20) == 20 {
+        best = min(best, i + 22);
+    }
+    best
+}
+
+/// The end of the earliest finding in the folded view, or `NONE`.
+const fn folded_end(f: &[u8]) -> usize {
+    let mut best = folded_hex_end(f);
+    let mut i = 0;
+    while i < f.len() {
+        if i > best {
+            break;
+        }
+        best = min(best, folded_prefix_at(f, i));
+        i += 1;
+    }
+    best
+}
+
+/// Does `v` hold long hex, as written or in the folded view? The loader's check is this function.
+pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
+    if hex_end(v, 64) != NONE {
+        return true;
+    }
+    if v.len() > MAX_SCAN_BYTES {
+        return true;
+    }
+    let mut f = [0u8; MAX_SCAN_BYTES];
+    let (n, _) = build_folded(v, &mut f, NONE);
+    folded_hex_end(head(&f, n)) != NONE
 }
 
 /// T0: the first byte below 0x20 other than tab, newline and carriage return.
@@ -725,92 +724,6 @@ const fn line_of(t: &[u8], idx: usize) -> usize {
     line
 }
 
-/// The first comment the TOML lexer finds at or after `from` (a point outside every string
-/// and comment): the comment's text `(start, end)` (leading blanks after the `#` and
-/// trailing blanks and `\r` dropped) and the index of its line's end (the `\n`, or the
-/// text's end). A `#` inside any of the four string kinds is string content, not a comment.
-const fn next_comment(t: &[u8], from: usize) -> Option<(usize, usize, usize)> {
-    let mut i = from;
-    let mut state = StringState::Normal;
-    while let Some(b) = at(t, i) {
-        if let Some((_, next)) = skip_escape(t, i, state) {
-            i = next;
-            continue;
-        }
-        if matches!(state, StringState::Normal) && b == b'#' {
-            let mut le = i;
-            while let Some(c) = at(t, le) {
-                if c == b'\n' {
-                    break;
-                }
-                le += 1;
-            }
-            let mut cs = i + 1;
-            while cs < le && matches!(at(t, cs), Some(b' ' | b'\t')) {
-                cs += 1;
-            }
-            let mut ce = le;
-            while ce > cs && matches!(at(t, ce - 1), Some(b' ' | b'\t' | b'\r')) {
-                ce -= 1;
-            }
-            return Some((cs, ce, le));
-        }
-        let (next, width, drop_newline) = lex_step(t, i, b, state);
-        state = next;
-        i += width;
-        if drop_newline {
-            i += newline_len(t, i);
-        }
-    }
-    None
-}
-
-/// Builds the comment stream twice: `a` with a JOIN byte (0) after each comment
-/// part, `b` with no JOIN at all. Returns both lengths.
-const fn build_streams(t: &[u8], a: &mut [u8], b: &mut [u8]) -> (usize, usize) {
-    let (mut la, mut lb) = (0, 0);
-    let mut pos = 0;
-    while let Some((cs, ce, le)) = next_comment(t, pos) {
-        let mut k = cs;
-        while k < ce {
-            let Some(c) = at(t, k) else { break };
-            set(a, la, c);
-            set(b, lb, c);
-            la += 1;
-            lb += 1;
-            k += 1;
-        }
-        set(a, la, 0);
-        la += 1;
-        pos = le + 1;
-    }
-    (la, lb)
-}
-
-/// The line holding stream byte `idx`; `join` is 1 for the stream with JOIN
-/// bytes and 0 for the one without.
-const fn stream_line(t: &[u8], idx: usize, join: usize) -> usize {
-    let mut line = 1;
-    let mut counted = 0;
-    let mut acc = 0;
-    let mut pos = 0;
-    while let Some((cs, ce, le)) = next_comment(t, pos) {
-        while counted < cs {
-            if matches!(at(t, counted), Some(b'\n')) {
-                line += 1;
-            }
-            counted += 1;
-        }
-        let len = ce - cs;
-        if idx < acc + len {
-            return line;
-        }
-        acc += len + join;
-        pos = le + 1;
-    }
-    1
-}
-
 const fn earliest(best: usize, line: usize) -> usize {
     if line != 0 && (best == 0 || line < best) {
         line
@@ -821,7 +734,7 @@ const fn earliest(best: usize, line: usize) -> usize {
 
 /// The 1-based line of the first credential-shaped text in `text`, or 0 when none.
 /// A `const fn`, so `catalog_files.rs` runs it at compile time on every embedded file.
-/// At run time it uses three 32 KiB buffers on the stack (96 KiB).
+/// At run time it uses one 32 KiB buffer on the stack.
 #[must_use]
 pub const fn credential_line(text: &str) -> usize {
     let t = text.as_bytes();
@@ -829,34 +742,18 @@ pub const fn credential_line(text: &str) -> usize {
         return 1;
     }
     let mut best = 0;
-    // The line view.
-    let end = min(min(control_byte(t), scan_tokens(t, 64)), seed_end(t));
+    // The raw view.
+    let end = min(min(control_byte(t), scan_tokens(t)), seed_end(t));
     if end != NONE {
         best = earliest(best, line_of(t, end));
     }
-    // The decoded view.
-    let mut c = [0u8; MAX_SCAN_BYTES];
-    let (lc, _) = build_decoded(t, &mut c, NONE);
-    let decoded = head(&c, lc);
-    let end = min(
-        min(control_byte(decoded), scan_tokens(decoded, 64)),
-        seed_end(decoded),
-    );
+    // The folded view.
+    let mut f = [0u8; MAX_SCAN_BYTES];
+    let (n, _) = build_folded(t, &mut f, NONE);
+    let end = folded_end(head(&f, n));
     if end != NONE {
-        let (_, orig) = build_decoded(t, &mut c, end);
+        let (_, orig) = build_folded(t, &mut f, end);
         best = earliest(best, line_of(t, orig));
-    }
-    // The comment stream, with and without JOIN bytes.
-    let mut a = [0u8; MAX_SCAN_BYTES];
-    let mut b = [0u8; MAX_SCAN_BYTES];
-    let (la, lb) = build_streams(t, &mut a, &mut b);
-    let end = scan_tokens(head(&b, lb), 40);
-    if end != NONE {
-        best = earliest(best, stream_line(t, end, 0));
-    }
-    let end = seed_end(head(&a, la));
-    if end != NONE {
-        best = earliest(best, stream_line(t, end, 1));
     }
     best
 }
@@ -884,33 +781,10 @@ mod tests {
     }
 
     #[test]
-    fn the_decoded_view_matches_the_toml_crate() {
+    fn the_folded_view_is_lower_case_alphanumerics_split_by_single_spaces() {
         let mut out = [0; MAX_SCAN_BYTES];
-        for (n, (literal, d)) in [
-            ("\"plain\"", "\""),
-            (r#""a\"b\\c""#, "\""),
-            (r#""\u0061\U00000062\x63\t\e""#, "\""),
-            ("\"\"\"\nline1\\\n   line2\"\"\"", "\"\"\""),
-            ("\"\"\"a\\\\\nb\"\"\"", "\"\"\""),
-            ("'lit\\d'", "'"),
-            ("'''\nml\\\nlit'''", "'''"),
-            ("\"\"\"x\"\"\"\"\"", "\"\"\""),
-            ("'''y''''", "'''"),
-            ("\"caf\\u00e9\"", "\""),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let doc = format!("v = {literal}\n");
-            let parsed = toml::from_str::<toml::Table>(&doc)
-                .unwrap_or_else(|_| panic!("TOML rejected case {n}"));
-            let value = parsed.get("v").and_then(toml::Value::as_str).unwrap();
-            let expected = format!("v = {d}{value}{d}\n");
-            let (len, _) = build_decoded(doc.as_bytes(), &mut out, NONE);
-            assert!(
-                head(&out, len) == expected.as_bytes(),
-                "decoded view differs for case {n}"
-            );
-        }
+        let (len, orig) = build_folded(b"--Ab,\n\"C1\" # d_e\xc2\xa0f", &mut out, 2);
+        assert!(head(&out, len) == b"ab c1 d e f", "wrong folded view");
+        assert_eq!(orig, 4, "the separator after `ab` maps to its first byte");
     }
 }

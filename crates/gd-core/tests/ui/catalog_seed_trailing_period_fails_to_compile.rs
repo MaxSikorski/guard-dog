@@ -1,5 +1,5 @@
-// A catalog file with a 12-word seed phrase split inside a word by a TOML
-// Unicode escape fails the build itself. These are public test words.
+// A catalog file with a 12-word seed phrase, two spaces between two words and a full
+// stop after the last, fails the build itself. These are public test words.
 const TEXT: &str =
     "format = 1\nsummary = \"abandon ability able about above absent  absorb abstract absurd abuse access accident.\"\n";
 
