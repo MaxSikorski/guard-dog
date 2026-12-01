@@ -7,6 +7,9 @@
 //! strfry has one fixed address in the lab subnet, 172.29.208.13 (set in
 //! `lab/compose.yml`; a test keeps the lab's five fixed addresses in step), and
 //! the name is looked up in this crate's own table only.
+//! Guard Dog trusts the host's routing to reach that fixed address. If the lab
+//! is down and a VPN routes 172.29.208.0/24, the connection attempt and any
+//! inbox query, which names the recipient's public key, go over the VPN.
 //!
 //! Before any event is sent, one `REQ` asks the relay for the recipient's
 //! kind-10050 direct-message inbox list on the same connection; nothing is
@@ -444,6 +447,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
     #[test]
     fn the_inbox_relay_tag_is_compared_without_case() {
@@ -503,6 +507,8 @@ mod tests {
         Reject,
         Silent,
         NoiseThenAccept,
+        /// Sends text frames and closes with the given reason after an EVENT.
+        CloseWithReason(&'static str),
         /// Answers the handshake with a redirect to 127.0.0.1 on this port.
         Redirect(u16),
         Huge,
@@ -706,6 +712,24 @@ mod tests {
                 }
                 let id = v[1]["id"].as_str().unwrap().to_owned();
                 ids.push(id.clone());
+                if let Mode::CloseWithReason(reason) = mode {
+                    for text in ["first notice", reason] {
+                        let notice = serde_json::json!(["NOTICE", text]);
+                        assert!(
+                            ws.send(Message::text(notice.to_string())).is_ok(),
+                            "fake relay could not send a notice"
+                        );
+                    }
+                    assert!(
+                        ws.close(Some(CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: reason.into(),
+                        }))
+                        .is_ok(),
+                        "fake relay could not send a close frame"
+                    );
+                    return;
+                }
                 if matches!(mode, Mode::FiveFields) {
                     let ack = serde_json::json!(["OK", id, false, "blocked: spam", "extra"]);
                     let _ = ws.send(Message::text(ack.to_string()));
@@ -744,6 +768,7 @@ mod tests {
                     Mode::Reject => serde_json::json!(["OK", id, false, "blocked: \u{1b}[31mnope"]),
                     Mode::Huge => serde_json::json!(["NOTICE", "x".repeat(100_000)]),
                     Mode::Silent
+                    | Mode::CloseWithReason(_)
                     | Mode::Redirect(_)
                     | Mode::Conflicting
                     | Mode::Pings
@@ -823,6 +848,50 @@ mod tests {
                 "message {i} did not round-trip"
             );
         }
+    }
+
+    #[test]
+    fn a_relays_close_reason_never_reaches_a_log() {
+        struct Capture(Mutex<Vec<String>>);
+
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+
+            fn flush(&self) {}
+        }
+
+        static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
+        const MARKER: &str = "jvqmxzhtlpskbnwr";
+
+        assert!(
+            log::STATIC_MAX_LEVEL <= log::LevelFilter::Info,
+            "dependency logs are not capped at INFO"
+        );
+        log::set_logger(&CAPTURE).expect("could not install the capturing logger");
+        log::set_max_level(log::LevelFilter::Trace);
+        let (_, events) = wraps(1);
+        let (port, _, handle) = fake_relay(Mode::CloseWithReason(MARKER), Inbox::Listed);
+        let result = publish(&RelayUrl::loopback_for_test(port), &rpk(), &events);
+        handle.join().expect("fake relay failed");
+        assert!(matches!(
+            result,
+            Err(NotifyError::Relay("the relay closed the connection early"))
+        ));
+        assert!(
+            !CAPTURE
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains(MARKER)),
+            "a log record held relay text"
+        );
     }
 
     #[test]

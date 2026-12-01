@@ -30,6 +30,12 @@
 //!
 //! ZFS and overlay are allowed above the state folder only; the state folder itself is never on them.
 //!
+//! Guard Dog trusts the host with swap and disk backing. The key in Guard Dog's
+//! memory can be paged to swap and can leave the machine if swap is on a network
+//! device. Locking that memory is on the backlog. The local-disk check proves how
+//! the machine reaches the disk. A USB gadget plugged into a real port or a
+//! virtual machine disk can still keep its bytes in a network file.
+//!
 //! A mount made inside the state folder after it was checked needs root, which is outside this threat model; the link step re-checks that the key landed on the folder's own filesystem.
 //!
 //! What this does not prove is listed in the pull request and in `crates/README.md`.

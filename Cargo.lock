@@ -623,6 +623,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "k256",
+ "log",
  "rustix",
  "serde_json",
  "sha2",

@@ -15,8 +15,8 @@
 //!
 //! # Logging
 //!
-//! Nothing here logs. An app that installs a logger must not enable TRACE for
-//! `tungstenite`: at that level it prints frame contents. Keep it at WARN.
+//! Builds that link `gd-notify` cap the `log` crate at INFO at compile time.
+//! This removes `tungstenite`'s DEBUG and TRACE logs, which can contain relay text.
 //!
 //! # No sender copy
 //!
@@ -69,6 +69,11 @@ mod sources;
 pub use error::NotifyError;
 pub use keys::Keys;
 pub use sources::{Clock, Entropy, OsEntropy, SystemClock};
+
+const _: () = assert!(
+    log::STATIC_MAX_LEVEL as usize <= log::LevelFilter::Info as usize,
+    "dependency logs must be capped at INFO"
+);
 
 /// Test-only access to message building, for this crate's integration tests.
 /// It builds events on this machine and never touches the network; the only

@@ -26,6 +26,9 @@ getrandom = "=0.4.3"
 zeroize = "=1.9.1"
 # WebSocket client for ws:// (lab relay). No TLS, no extras.
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+# Cargo unifies log features, so this caps every crate using log in a binary that
+# links gd-notify. Tungstenite logs relay text only at DEBUG and TRACE.
+log = { version = "=0.4.35", default-features = false, features = ["max_level_info", "release_max_level_info"] }
 
 # Linux-only key store: openat2, statx, fstatfs and geteuid without `unsafe`.
 # Already locked through tempfile; permissive (Apache-2.0 / MIT).
