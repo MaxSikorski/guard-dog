@@ -13,10 +13,39 @@ use zeroize::Zeroizing;
 ///
 /// ```compile_fail,E0624
 /// let _ = gd_notify::Keys::generate(&mut gd_notify::OsEntropy);
+/// ```
+///
+/// ```compile_fail,E0624
 /// let _ = gd_notify::Keys::from_secret_hex(&"01".repeat(32));
 /// ```
 pub struct Keys {
     signing: SigningKey,
+}
+
+/// Guard Dog's sender key, obtained from [`crate::keyfile::load_or_create`].
+///
+/// ```compile_fail,E0423
+/// use gd_notify::{OsEntropy, SenderKey, test_support};
+/// let keys = test_support::keys_generate(&mut OsEntropy).unwrap();
+/// let _ = SenderKey(keys);
+/// ```
+pub struct SenderKey(Keys);
+
+impl SenderKey {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new(keys: Keys) -> Self {
+        Self(keys)
+    }
+
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SenderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SenderKey(<redacted>)")
+    }
 }
 
 impl Keys {

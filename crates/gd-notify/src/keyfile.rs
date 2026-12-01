@@ -45,7 +45,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::{Entropy, Keys, NotifyError};
+use crate::{Entropy, NotifyError, SenderKey};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -760,13 +760,19 @@ mod linux;
 /// an absolute path whose folders above it are not open to other users.
 /// `state_dir` must be the folder's real path: no symlink anywhere on it.
 #[cfg(target_os = "linux")]
-pub fn load_or_create(state_dir: &Path, entropy: &mut dyn Entropy) -> Result<Keys, NotifyError> {
-    linux::load_or_create(state_dir, entropy)
+pub fn load_or_create(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+) -> Result<SenderKey, NotifyError> {
+    linux::load_or_create(state_dir, entropy).map(SenderKey::new)
 }
 
 /// The key store is available on Linux only.
 #[cfg(not(target_os = "linux"))]
-pub fn load_or_create(_state_dir: &Path, _entropy: &mut dyn Entropy) -> Result<Keys, NotifyError> {
+pub fn load_or_create(
+    _state_dir: &Path,
+    _entropy: &mut dyn Entropy,
+) -> Result<SenderKey, NotifyError> {
     Err(NotifyError::UnsupportedPlatform)
 }
 

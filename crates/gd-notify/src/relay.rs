@@ -981,7 +981,7 @@ mod tests {
         let sender = Keys::generate(&mut Seq(1)).unwrap();
         // Nothing listens on this port; the refusal must come first.
         let relay = RelayUrl::loopback_for_test(1);
-        let err = crate::send_alerts(
+        let err = crate::send_alerts_with(
             &relay,
             &sender,
             &[7u8; 32],
@@ -1021,7 +1021,7 @@ mod tests {
             alert("sent-one", Severity::High),
         ];
         let (port, seen, handle) = fake_relay(Mode::Accept, Inbox::Listed);
-        let out = crate::send_alerts(
+        let out = crate::send_alerts_with(
             &RelayUrl::loopback_for_test(port),
             &sender,
             &recipient.public_x().unwrap(),
@@ -1333,7 +1333,7 @@ mod tests {
             let (port, seen, handle) = fake_relay(Mode::Accept, Inbox::Listed);
             // The node set is fine, but this one alert is on another chain: it is
             // never sent, the good one still is, and the summary counts it.
-            let out = crate::send_alerts(
+            let out = crate::send_alerts_with(
                 &RelayUrl::loopback_for_test(port),
                 &sender,
                 &recipient.public_x().unwrap(),
@@ -1373,7 +1373,7 @@ mod tests {
         let sender = Keys::generate(&mut Seq(1)).unwrap();
         let relay = RelayUrl::loopback_for_test(1);
         for chains in [vec![Chain::Mainnet], vec![Chain::Unknown], vec![]] {
-            let err = crate::send_alerts(
+            let err = crate::send_alerts_with(
                 &relay,
                 &sender,
                 &[7u8; 32],
@@ -1474,7 +1474,7 @@ mod tests {
         .unwrap();
         let sender = Keys::generate(&mut Seq(1)).unwrap();
         // Nothing listens on this port either: a connection would be an error.
-        let err = crate::send_alerts(
+        let err = crate::send_alerts_with(
             &RelayUrl::loopback_for_test(1),
             &sender,
             &[7u8; 32],
@@ -1490,7 +1490,7 @@ mod tests {
     #[test]
     fn an_empty_alert_list_sends_nothing_and_is_not_an_error() {
         let sender = Keys::generate(&mut Seq(1)).unwrap();
-        let result = crate::send_alerts(
+        let result = crate::send_alerts_with(
             &RelayUrl::loopback_for_test(1),
             &sender,
             &[7u8; 32],

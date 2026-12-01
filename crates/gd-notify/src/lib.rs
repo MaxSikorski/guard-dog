@@ -6,8 +6,9 @@
 //! depends on libsecp256k1, which `deny.toml` refuses): NIP-44 v2 encryption,
 //! NIP-59 seal and gift wrap, NIP-17 kind-14 rumors, and BIP-340 signatures.
 //!
-//! Time and randomness come only through [`Clock`] and [`Entropy`], so tests
-//! are deterministic. Guard Dog's own key pair is never the user's `nsec`; it
+//! The only production send entry point is [`send_alerts`]. It requires the
+//! key store's [`SenderKey`] and uses [`OsEntropy`] and [`SystemClock`].
+//! Guard Dog's own key pair is never the user's `nsec`; it
 //! lives in `<state_dir>/notify.key`. That key store runs only on Linux (extended
 //! ACLs on macOS and the BSDs are not visible in the mode bits); elsewhere it
 //! returns `NotifyError::UnsupportedPlatform`. No key and no message text ever reaches
@@ -38,7 +39,18 @@
 //! # Sending
 //!
 //! ```
-//! use gd_notify::send_alerts;
+//! use gd_notify::alert::{Alert, Chain};
+//! use gd_notify::relay::{PublishOutcome, RelayUrl};
+//! use gd_notify::{NotifyError, SenderKey, send_alerts};
+//! let _: fn(&RelayUrl, &SenderKey, &[u8; 32], &[Alert], &[Chain])
+//!     -> Result<Vec<PublishOutcome>, NotifyError> = send_alerts;
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use gd_notify::{OsEntropy, relay::RelayUrl, send_alerts, test_support};
+//! let sender = test_support::keys_generate(&mut OsEntropy).unwrap();
+//! let relay = RelayUrl::parse("ws://strfry:7777").unwrap();
+//! let _ = send_alerts(&relay, &sender, &[0; 32], &[], &[]);
 //! ```
 //!
 //! # The raw publisher is private
@@ -67,7 +79,7 @@ mod error;
 mod sources;
 
 pub use error::NotifyError;
-pub use keys::Keys;
+pub use keys::{Keys, SenderKey};
 pub use sources::{Clock, Entropy, OsEntropy, SystemClock};
 
 const _: () = assert!(
@@ -75,9 +87,7 @@ const _: () = assert!(
     "dependency logs must be capped at INFO"
 );
 
-/// Test-only access to key construction and message building, for this crate's integration tests.
-/// It builds events on this machine and never touches the network; the only
-/// way to send is [`send_alerts`].
+/// Test helpers for fixture keys, message building and deterministic sends.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
@@ -91,6 +101,19 @@ pub mod test_support {
     /// Reads a test key from 64 lowercase hex characters.
     pub fn keys_from_secret_hex(text: &str) -> Result<Keys, NotifyError> {
         Keys::from_secret_hex(text)
+    }
+
+    /// Sends with a fixture key and caller-supplied time and randomness.
+    pub fn send_alerts_with(
+        relay: &crate::relay::RelayUrl,
+        sender: &Keys,
+        recipient: &[u8; 32],
+        alerts: &[crate::alert::Alert],
+        chains: &[crate::alert::Chain],
+        clock: &dyn crate::Clock,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Vec<crate::relay::PublishOutcome>, NotifyError> {
+        crate::send_alerts_with(relay, sender, recipient, alerts, chains, clock, entropy)
     }
 
     /// Builds the gift wrap for one direct message (no network).
@@ -122,6 +145,8 @@ pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest o
 /// Plans the direct messages for `alerts` (policy, cap and summary included),
 /// wraps each for `recipient`, and publishes them to the lab relay.
 ///
+/// Uses the key store's sender key, the OS random generator and the system clock.
+///
 /// Only the chain refusals happen before touching the network: it refuses
 /// unless [`notify_allowed`] says the node's chains are regtest or signet only.
 /// An alert about any other chain (or one the node did not report) is dropped
@@ -134,6 +159,24 @@ pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest o
 /// newest validly signed one lists that relay; otherwise nothing is sent and
 /// the error says why.
 pub fn send_alerts(
+    relay: &RelayUrl,
+    sender: &SenderKey,
+    recipient: &[u8; 32],
+    alerts: &[Alert],
+    chains: &[Chain],
+) -> Result<Vec<PublishOutcome>, NotifyError> {
+    send_alerts_with(
+        relay,
+        sender.keys(),
+        recipient,
+        alerts,
+        chains,
+        &SystemClock,
+        &mut OsEntropy,
+    )
+}
+
+pub(crate) fn send_alerts_with(
     relay: &RelayUrl,
     sender: &Keys,
     recipient: &[u8; 32],

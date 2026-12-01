@@ -46,14 +46,19 @@ fn mode(p: &Path) -> u32 {
 #[test]
 fn first_use_creates_a_0600_key_and_later_use_reads_it() {
     let dir = Dir::new("create");
-    let first = load_or_create(dir.path(), &mut SeqEntropy(1)).unwrap();
+    let _: gd_notify::SenderKey = load_or_create(dir.path(), &mut SeqEntropy(1)).unwrap();
     let file = dir.path().join(KEY_FILE_NAME);
     assert_eq!(mode(&file), 0o600);
     let text = fs::read_to_string(&file).unwrap();
     assert_eq!(text.trim().len(), 64);
     // A second call with different entropy must read, not regenerate.
-    let second = load_or_create(dir.path(), &mut SeqEntropy(2)).unwrap();
-    assert_eq!(first.public_hex().unwrap(), second.public_hex().unwrap());
+    let mut entropy = SeqEntropy(2);
+    load_or_create(dir.path(), &mut entropy).unwrap();
+    assert_eq!(entropy.0, 2, "reading the key used entropy");
+    assert!(
+        fs::read_to_string(&file).unwrap() == text,
+        "key file changed"
+    );
 }
 
 #[cfg(target_os = "linux")]
