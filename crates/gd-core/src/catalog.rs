@@ -17,6 +17,13 @@
 //!
 //! # The secret scan
 //!
+//! The scan exists to catch honest accidents: a contributor pasting a real seed phrase, private
+//! key, nsec, xprv-style key, macaroon, API token, long hex secret or private IP address into a
+//! catalog file. Deliberate obfuscation by a contributor of their own secret (TOML escapes inside a
+//! secret, splitting it across a value and a comment or across several keys, repeated dotted-key
+//! tricks) is out of scope: only that contributor could be harmed, and every catalog PR is
+//! reviewed. A repeated dotted-key prefix is not decoded.
+//!
 //! The loader is the line of defence. It parses with the real `toml` crate and scans one decoded
 //! stream of the whole document (keys, values and comments in byte order, with every key and
 //! string decoded), joined across every boundary, in two views (see `stream_secret_shapes`):
@@ -36,8 +43,8 @@ use toml::{Table, Value};
 use crate::Untrusted;
 use crate::catalog_files::FILES;
 use crate::catalog_scan::{
-    credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run, joined_hex_run,
-    joined_prefix,
+    credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run, has_token,
+    joined_hex_run, joined_prefix,
 };
 
 /// The 1-based line of the first credential-shaped text in `text` (comments
@@ -1798,7 +1805,7 @@ const FORTY_HEX: &str = r"\b[0-9a-fA-F]{40}\b";
 /// [`FORTY_HEX`]; see [`builtin_patterns`]). Test builds unify extra regex features from
 /// dev-dependencies, so a pattern that needs them would pass here and fail in a normal
 /// build; keep built-ins inside std + unicode-perl: no inline flags, no `\p{..}` classes.
-const SHAPES: [(&str, Shape<&str>); 15] = [
+const SHAPES: [(&str, Shape<&str>); 12] = [
     (
         "extended key (xpub/xprv family)",
         Shape::Regex(r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}"),
@@ -1810,8 +1817,8 @@ const SHAPES: [(&str, Shape<&str>); 15] = [
         Shape::Shared(has_long_hex),
     ),
     (
-        "base64 macaroon",
-        Shape::Regex(r"Ag[EF][A-Za-z0-9+/_=-]{30,}"),
+        "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key)",
+        Shape::Shared(has_token),
     ),
     ("onion address", Shape::Regex(r"\.[Oo][Nn][Ii][Oo][Nn]\b")),
     ("private key block", Shape::Shared(has_key_block)),
@@ -1825,13 +1832,7 @@ const SHAPES: [(&str, Shape<&str>); 15] = [
         "Cashu token",
         Shape::Regex(r"\bcashu[AB][A-Za-z0-9_-]{10,}"),
     ),
-    (
-        "GitHub token",
-        Shape::Regex(r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"),
-    ),
-    ("AWS access key", Shape::Regex(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("API key (sk-)", Shape::Regex(r"\bsk-[A-Za-z0-9_-]{20,}")),
-    ("IPv4 address", Shape::Regex(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")),
+    ("IPv4 address", Shape::Shared(has_public_ipv4)),
     ("IPv6 candidate", Shape::Regex(r"[0-9A-Fa-f:]{2,}")),
     // A rune or other high-entropy token: only when it mixes cases and digits.
     ("high-entropy token", Shape::Regex(r"[A-Za-z0-9+=_-]{40,}")),
@@ -2429,6 +2430,56 @@ fn is_public_ipv6(token: &str) -> bool {
     }
 }
 
+/// Does `v` hold a dotted-decimal address (four groups of one to three digits) outside the three
+/// documentation ranges? A candidate starts at any digit that is not preceded by a digit or a
+/// `.` (not at a regex word boundary, so `peer_10.0.0.1` is read), is parsed whole, and must not
+/// run on into another digit; the documentation ranges apply to that whole parse.
+fn has_public_ipv4(v: &[u8]) -> bool {
+    let digits_at = |i: usize| {
+        v.get(i..).map_or(0, |r| {
+            r.iter().take(3).take_while(|c| c.is_ascii_digit()).count()
+        })
+    };
+    let mut i = 0;
+    while i < v.len() {
+        let starts = v.get(i).is_some_and(u8::is_ascii_digit)
+            && !i
+                .checked_sub(1)
+                .and_then(|p| v.get(p))
+                .is_some_and(|c| c.is_ascii_digit() || *c == b'.');
+        if starts {
+            let mut pos = i;
+            let mut groups = 0;
+            while groups < 4 {
+                let n = digits_at(pos);
+                if n == 0 {
+                    break;
+                }
+                pos += n;
+                groups += 1;
+                if groups < 4 {
+                    if v.get(pos) == Some(&b'.') {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if groups == 4 && !v.get(pos).is_some_and(u8::is_ascii_digit) {
+                let text = v.get(i..pos).unwrap_or(&[]);
+                if !["192.0.2.", "198.51.100.", "203.0.113."]
+                    .iter()
+                    .any(|p| text.starts_with(p.as_bytes()))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The longest address text tried from one start: a full IPv6 literal of hex digits and colons
 /// is at most 39 bytes (45 with an embedded IPv4 address, which this alphabet cannot spell).
 const MAX_IPV6_FROM_START: usize = 45;
@@ -2461,8 +2512,14 @@ fn candidate_has_public_ipv6(candidate: &str) -> bool {
             if is_public_ipv6(part) {
                 return true;
             }
-            // Documentation range: resume after the shortest parse.
-            start = shortest_end.map_or(start + 1, |e| e + 1);
+            // A complete documentation literal is no finding, and its own tail (`db8::1`) is
+            // not read again. The next start is just after its `::` (so `2001:db8::fd00::1`
+            // still shows `fd00::1`), or after its shortest parse when it has none.
+            let after = shortest_end.map_or(start + 1, |e| e + 1);
+            start = candidate
+                .get(start..after)
+                .and_then(|t| t.find("::"))
+                .map_or(after, |p| start + p + 2);
             continue;
         }
         // The next start: just after the next `:`.
@@ -2530,9 +2587,6 @@ fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> 
         for m in re.find_iter(s) {
             let flagged = match *name {
                 "IPv6 candidate" => candidate_has_public_ipv6(m.as_str()),
-                "IPv4 address" => !["192.0.2.", "198.51.100.", "203.0.113."]
-                    .iter()
-                    .any(|p| m.as_str().starts_with(p)),
                 // Same rule as the compile-time scan (T13).
                 "high-entropy token" => {
                     let t = m.as_str();
@@ -2811,6 +2865,10 @@ fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
 ///   dropped) every non-letter byte is a separator.
 ///
 /// False refusals are accepted. The error names a rule, never the text.
+///
+/// Out of scope (honest pastes only): a phrase split between an escaped value and the next comment
+/// line, an escape in a repeated dotted-key prefix, and a token or macaroon split across two
+/// comments are not caught; each needs a deliberate obfuscation of one's own secret.
 fn stream_secret_shapes(text: &str) -> R<()> {
     let views = document_views(text)?;
     let mut comment_words = Vec::with_capacity(views.comments.len());
@@ -5034,6 +5092,104 @@ mod tests {
         for text in ["2001:db8::1", "Endpoint:2001:db8::1"] {
             let doc = format!("format = 1\nsummary = \"{text}\"\n");
             assert!(scanned(&doc).is_ok(), "the documentation range was refused");
+        }
+    }
+
+    // ---- Round 20: the scan's job is honest pastes ----
+
+    /// Synthetic pasted tokens, one per well-known format (built from a fake body; no real key).
+    fn pasted_tokens() -> Vec<String> {
+        let q = |n: usize| "q".repeat(n);
+        let uq = |n: usize| "Q".repeat(n);
+        let mut v = vec![
+            format!("sk-{}", q(24)),
+            format!("SK-{}", q(24)),
+            format!("sk_live_{}", q(24)),
+            format!("sk_test_{}", q(24)),
+            format!("rk_live_{}", q(24)),
+            format!("SK_LIVE_{}", q(24)),
+            format!("github_pat_{}", q(30)),
+            format!("glpat-{}", q(20)),
+            format!("AKIA{}", uq(16)),
+            format!("ASIA{}", uq(16)),
+            format!("AIza{}", q(35)),
+            format!("AgE{}", q(30)),
+            format!("AgF{}", q(29) + "/"),
+        ];
+        for k in ["ghp", "gho", "ghs", "ghu", "ghr"] {
+            v.push(format!("{k}_{}", q(36)));
+        }
+        v.push(format!("GHP_{}", q(36)));
+        for k in ["a", "b", "p", "r"] {
+            v.push(format!("xox{k}-{}", q(12)));
+        }
+        v
+    }
+
+    #[test]
+    fn round_20_a_pasted_token_is_refused_by_load_and_by_the_build_scan() {
+        for token in pasted_tokens() {
+            let docs = [
+                (
+                    "summary",
+                    lnd_with_summary(&format!("summary = \"{token}\"")),
+                ),
+                ("comment", format!("{LND}\n# {token}\n")),
+                (
+                    "array element",
+                    format!("{LND}\nnest = [\"x\", \"{token}\"]\n"),
+                ),
+                ("key", format!("\"{token}\" = 1\n{LND}")),
+            ];
+            for (place, doc) in docs {
+                assert!(
+                    load_refuses_as_secret(&doc),
+                    "load accepted a pasted token (place: {place}, length {})",
+                    token.len()
+                );
+                assert!(
+                    credential_line(&doc) != 0,
+                    "the build scan accepted a pasted token (place: {place}, length {})",
+                    token.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_20_text_that_resembles_a_token_prefix_is_accepted() {
+        for text in [
+            "risk-free and task-list",
+            "ghost_town",
+            "Ghost_town of the north",
+            "a risk-averse flask-lite approach",
+        ] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n# {text}\n");
+            assert!(scanned(&doc).is_ok(), "ordinary text was refused");
+            assert_eq!(credential_line(&doc), 0, "ordinary text was refused");
+        }
+    }
+
+    #[test]
+    fn round_20_display_text_refuses_every_address_start_and_complete_parses_only() {
+        for text in ["2001:db8::fd00::1", "peer_10.0.0.1", "x:10.0.0.1"] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(
+                matches!(scanned(&doc), Err(e) if e.contains("IPv6") || e.contains("IPv4")),
+                "a private address was accepted"
+            );
+        }
+        for text in [
+            "2001:db8::1",
+            "203.0.113.7",
+            "Endpoint:2001:db8::1",
+            "1.2.3.4.5 is not an address",
+        ] {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            let ok = scanned(&doc).is_ok();
+            // `1.2.3.4.5` holds a dotted quad at its start, so it is refused: false refusals are
+            // accepted. The other three are documentation literals.
+            assert_eq!(ok, !text.starts_with("1.2.3.4"), "wrong verdict for a case");
         }
     }
 

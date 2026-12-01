@@ -2,11 +2,19 @@
 //! catalog file (`catalog_files.rs`) and again, on decoded values and on the decoded
 //! document stream, when an entry is loaded.
 //!
+//! **The job of this scan is to catch honest accidents:** a contributor pasting a real seed phrase,
+//! private key, nsec, xprv-style key, macaroon, API token, long hex secret or private address into a
+//! catalog file. Deliberate obfuscation of one's own secret (TOML escapes inside it, splitting it
+//! across a value and a comment or across several keys, repeated dotted-key tricks) is out of scope:
+//! only that contributor could be harmed, and every catalog PR is reviewed.
+//!
 //! This layer is a byte-level backstop, not a TOML reader, and the run-time loader is the line
 //! of defence. It joins exactly two things across separators: hex digits (in the folded view,
 //! pieces of 4 or more) and seed words (rule S: whitespace, quotes, `#`, `\`, brackets, braces,
 //! `:`, `,` and `;` separate words). Key and invoice prefixes (`nsec1`, `xpub`, `lnbc`, ...) and
-//! the other token shapes are matched only where they sit contiguously, in any case (in the
+//! the other token shapes (see [`has_token`]: macaroon bodies, `sk-`, Stripe, GitHub, GitLab, Slack,
+//! AWS and Google keys, one function for both layers) are matched only where they sit contiguously
+//! in the raw view, in any case where the format allows it (in the
 //! folded view with one separator in place of any other byte, so `ghp_` still reads); a prefix cut
 //! by a quote, a `#` or an escape is not seen here, and a base58 or Bech32 body split that way
 //! is not either. It may refuse harmless text. It does not decode TOML escapes, so a secret
@@ -196,28 +204,112 @@ const fn nsec_end(v: &[u8], i: usize) -> usize {
     }
 }
 
-/// The end of the earliest-ending prefix-shaped credential that starts at `i`
-/// (rules T3 to T12), or `NONE`.
-const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
+/// `prefix` (given in lower case) at `i` in any case, then at least `need` bytes of `class`: the
+/// index of the byte that completes the minimal match, or `NONE`.
+const fn prefix_run_any_case(v: &[u8], i: usize, prefix: &[u8], class: u8, need: usize) -> usize {
+    if !starts_with(v, i, prefix, true) {
+        return NONE;
+    }
+    let after = i + prefix.len();
+    if count_class(v, after, class, need) == need {
+        after + need - 1
+    } else {
+        NONE
+    }
+}
+
+/// The well-known pasted token shapes (rules T3 and T8 to T10 and the later formats), matched
+/// contiguously at `i`: the index of the byte that completes the minimal match, or `NONE`.
+/// Both layers use this one function (the loader through [`has_token`]), so they agree.
+///
+/// - macaroon body: `AgE` or `AgF`, then 30 of `[A-Za-z0-9+/_=-]` (case kept);
+/// - OpenAI-style `sk-`, then 20 of `[A-Za-z0-9_-]`, after a non-word byte, any case;
+/// - Stripe-style `sk_live_`, `sk_test_`, `rk_live_`, then 20 letters or digits, any case;
+/// - GitHub `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, then 30 letters or digits, and `github_pat_`,
+///   then 20 of `[A-Za-z0-9_]`, any case;
+/// - GitLab `glpat-`, then 20 of `[A-Za-z0-9_-]`, any case;
+/// - Slack `xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, then 10 of `[A-Za-z0-9_-]`;
+/// - AWS `AKIA` or `ASIA`, then exactly 16 capitals or digits, on word boundaries;
+/// - Google `AIza`, then 35 of `[A-Za-z0-9_-]`.
+const fn token_end_at(v: &[u8], i: usize) -> usize {
     let mut best = NONE;
+    let Some(c) = at(v, i) else { return NONE };
     match c {
         b'A' => {
-            // T3: Ag then E or F, then 30 of base64-ish.
-            if starts_with(v, i, b"AgE", false) {
-                best = min(best, prefix_run(v, i, b"AgE", B64, 30));
-            }
-            if starts_with(v, i, b"AgF", false) {
-                best = min(best, prefix_run(v, i, b"AgF", B64, 30));
-            }
-            // T9: AKIA, exactly 16, then a boundary.
+            best = min(best, prefix_run(v, i, b"AgE", B64, 30));
+            best = min(best, prefix_run(v, i, b"AgF", B64, 30));
+            best = min(best, prefix_run(v, i, b"AIza", TOKEN_DASH, 35));
             if boundary_before(v, i)
-                && starts_with(v, i, b"AKIA", false)
+                && (starts_with(v, i, b"AKIA", false) || starts_with(v, i, b"ASIA", false))
                 && count_class(v, i + 4, UPPER_DIGIT, 16) == 16
                 && boundary_after(v, i + 20)
             {
                 best = min(best, i + 19);
             }
         }
+        b'x' => {
+            let mut k = 0;
+            while k < 4 {
+                let kind: &[u8] = match k {
+                    0 => b"xoxa-",
+                    1 => b"xoxb-",
+                    2 => b"xoxp-",
+                    _ => b"xoxr-",
+                };
+                best = min(best, prefix_run(v, i, kind, TOKEN_DASH, 10));
+                k += 1;
+            }
+        }
+        b'g' | b'G' => {
+            let mut k = 0;
+            while k < 5 {
+                let kind: &[u8] = match k {
+                    0 => b"ghp_",
+                    1 => b"gho_",
+                    2 => b"ghs_",
+                    3 => b"ghu_",
+                    _ => b"ghr_",
+                };
+                best = min(best, prefix_run_any_case(v, i, kind, ALNUM, 30));
+                k += 1;
+            }
+            best = min(
+                best,
+                prefix_run_any_case(v, i, b"github_pat_", ALNUM_UNDER, 20),
+            );
+            best = min(best, prefix_run_any_case(v, i, b"glpat-", TOKEN_DASH, 20));
+        }
+        b's' | b'S' | b'r' | b'R' => {
+            if boundary_before(v, i) {
+                best = min(best, prefix_run_any_case(v, i, b"sk-", TOKEN_DASH, 20));
+            }
+            best = min(best, prefix_run_any_case(v, i, b"sk_live_", ALNUM, 20));
+            best = min(best, prefix_run_any_case(v, i, b"sk_test_", ALNUM, 20));
+            best = min(best, prefix_run_any_case(v, i, b"rk_live_", ALNUM, 20));
+        }
+        _ => {}
+    }
+    best
+}
+
+/// Does `v` hold a pasted token of a well-known format (see [`token_end_at`])? The loader's
+/// check on every decoded value and key is this function.
+pub(crate) const fn has_token(v: &[u8]) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if token_end_at(v, i) != NONE {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The end of the earliest-ending prefix-shaped credential that starts at `i`
+/// (rules T3 to T12), or `NONE`.
+const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
+    let mut best = token_end_at(v, i);
+    match c {
         b'x' | b'y' | b'z' | b't' | b'u' | b'v' | b'X' | b'Y' | b'Z' | b'T' | b'U' | b'V' => {
             // T4: extended keys.
             let kind_ok =
@@ -239,22 +331,6 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
             if boundary_before(v, i) {
                 best = min(best, prefix_run(v, i, b"cashuA", TOKEN_DASH, 10));
                 best = min(best, prefix_run(v, i, b"cashuB", TOKEN_DASH, 10));
-            }
-        }
-        b'g' => {
-            // T8: GitHub tokens.
-            if boundary_before(v, i) {
-                best = min(best, prefix_run(v, i, b"ghp_", ALNUM, 30));
-                best = min(best, prefix_run(v, i, b"gho_", ALNUM, 30));
-                best = min(best, prefix_run(v, i, b"ghs_", ALNUM, 30));
-                best = min(best, prefix_run(v, i, b"ghu_", ALNUM, 30));
-            }
-            best = min(best, prefix_run(v, i, b"github_pat_", ALNUM_UNDER, 20));
-        }
-        b's' => {
-            // T10: sk- keys.
-            if boundary_before(v, i) {
-                best = min(best, prefix_run(v, i, b"sk-", TOKEN_DASH, 20));
             }
         }
         b'l' | b'L' => {
