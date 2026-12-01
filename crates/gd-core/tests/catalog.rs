@@ -2827,6 +2827,76 @@ fn round_30_repeated_members_are_not_evidence() {
 }
 
 #[test]
+fn round_31_failed_rpc_replies_are_not_evidence() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let core = cat.get("bitcoin-core").expect("case 0: entry");
+    let key = ep();
+    let file = "bitcoind/getnetworkinfo.json";
+    let document =
+        recorded_document_at(&root(), file).unwrap_or_else(|_| panic!("case 0: recording"));
+    let original =
+        parse_json(&document, "bitcoin-core").unwrap_or_else(|_| panic!("case 0: document"));
+
+    let (identity, version) = core.identify_and_read_reply(&key, &u(&document));
+    assert!(identity.is_read(), "case 4: identity");
+    assert!(
+        version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
+        "case 4: version"
+    );
+
+    let cases = [
+        (
+            "error",
+            serde_json::json!({"code": -1, "message": "failed"}),
+        ),
+        ("error", serde_json::json!("failed")),
+        ("result", serde_json::Value::Null),
+        ("result", serde_json::json!([original["result"]])),
+    ]
+    .map(|(field, value)| {
+        let mut copy = original.clone();
+        copy[field] = value;
+        copy.to_string()
+    });
+    for (i, copy) in cases.iter().enumerate() {
+        let (identity, version) = core.identify_and_read_reply(&key, &u(copy));
+        assert!(
+            matches!(
+                identity,
+                ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+            ),
+            "case {i}: identity"
+        );
+        assert!(version.is_none(), "case {i}: version");
+    }
+
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let n = rec
+        .iter()
+        .position(|recording| recording.id == "bitcoin-core")
+        .expect("case 0: recording index");
+    let Err(e) = check_recordings_with_documents(&entries(), &rec, |name| {
+        if name == file {
+            Ok(cases[0].clone())
+        } else {
+            recorded_document_at(&root(), name)
+        }
+    }) else {
+        panic!("case 0: recording judge");
+    };
+    assert!(
+        e == format!(
+            "recording {n} (bitcoin-core): the recorded probe reply does not identify the entry"
+        ),
+        "case 0: recording error"
+    );
+    assert!(
+        !e.contains("failed") && !e.contains("32.1"),
+        "case 0: recording error contents"
+    );
+}
+
+#[test]
 fn round_30_one_request_entries_refuse_a_probe_on_another_request() {
     let text = replaced(
         &text_of("strfry"),
