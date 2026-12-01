@@ -12,6 +12,7 @@ mod common;
 use common::SeqEntropy;
 use gd_notify::encoding::{hex_decode, hex_encode, hex32};
 use gd_notify::nip44;
+use gd_notify::test_support::keys_from_secret_hex;
 use gd_notify::{Entropy, NotifyError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,7 +27,7 @@ fn s(v: &Value, key: &str) -> String {
 }
 
 fn secret_to_pub_x(secret_hex: &str) -> [u8; 32] {
-    gd_notify::Keys::from_secret_hex(secret_hex)
+    keys_from_secret_hex(secret_hex)
         .unwrap()
         .public_x()
         .unwrap()

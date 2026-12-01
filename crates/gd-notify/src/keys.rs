@@ -1,6 +1,6 @@
 //! Guard Dog's own Nostr key pair.
 
-use crate::encoding::{hex_encode, hex32_secret};
+use crate::encoding::hex_encode;
 use crate::{Entropy, NotifyError};
 use k256::schnorr::SigningKey;
 use std::fmt;
@@ -8,13 +8,20 @@ use zeroize::Zeroizing;
 
 /// A BIP-340 key pair. The secret never leaves this type except to be written
 /// to the 0600 key file, and `Debug` shows nothing.
+///
+/// Production code gets the sender key only from the key store.
+///
+/// ```compile_fail,E0624
+/// let _ = gd_notify::Keys::generate(&mut gd_notify::OsEntropy);
+/// let _ = gd_notify::Keys::from_secret_hex(&"01".repeat(32));
+/// ```
 pub struct Keys {
     signing: SigningKey,
 }
 
 impl Keys {
     /// A fresh key pair from `entropy` (the OS generator in production).
-    pub fn generate(entropy: &mut dyn Entropy) -> Result<Keys, NotifyError> {
+    pub(crate) fn generate(entropy: &mut dyn Entropy) -> Result<Keys, NotifyError> {
         for _ in 0..16 {
             let mut bytes = Zeroizing::new([0u8; 32]);
             entropy.fill(bytes.as_mut_slice())?;
@@ -26,14 +33,16 @@ impl Keys {
     }
 
     /// From 64 lowercase hex characters. Zero and out-of-range values are refused.
-    pub fn from_secret_hex(text: &str) -> Result<Keys, NotifyError> {
+    #[cfg(any(feature = "test-support", all(test, target_os = "linux")))]
+    pub(crate) fn from_secret_hex(text: &str) -> Result<Keys, NotifyError> {
         let bad = NotifyError::Invalid("not a valid secret key");
-        let bytes = hex32_secret(text).map_err(|_| bad)?;
+        let bytes = crate::encoding::hex32_secret(text).map_err(|_| bad)?;
         Keys::from_secret_bytes(&bytes)
     }
 
     /// From the 32 secret bytes, already decoded once. Zero and out-of-range
     /// values are refused.
+    #[cfg(any(target_os = "linux", feature = "test-support"))]
     pub(crate) fn from_secret_bytes(bytes: &[u8; 32]) -> Result<Keys, NotifyError> {
         let signing = SigningKey::from_slice(bytes.as_slice())
             .map_err(|_| NotifyError::Invalid("not a valid secret key"))?;

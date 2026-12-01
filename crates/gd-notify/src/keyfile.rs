@@ -6,7 +6,9 @@
 //! that is not exactly 0700. The folder and the file must both belong to the
 //! user running Guard Dog, so a key planted by anyone else (root included) is
 //! refused.
-//! Before it reads or makes the key, the notifier marks itself not dumpable, so a crash dump never holds the key.
+//!
+//! Before it reads or makes the key, the notifier marks itself not dumpable, so
+//! a core dump of the notifier never holds the key.
 //!
 //! Linux only. The entry points ([`load_or_create`]) refuse on every other
 //! system with [`NotifyError::UnsupportedPlatform`], before touching the

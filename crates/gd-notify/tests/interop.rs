@@ -8,8 +8,8 @@
     clippy::panic
 )]
 
-use gd_notify::Keys;
 use gd_notify::event::{Event, UnsignedEvent, unwrap_any, unwrap_dm};
+use gd_notify::test_support::keys_from_secret_hex;
 use serde_json::Value;
 
 /// The canonical array is written out by hand below (never built by
@@ -41,7 +41,7 @@ fn examples() -> Value {
 fn open(name: &str, any_kind: bool) {
     let all = examples();
     let case = &all[name];
-    let recipient = Keys::from_secret_hex(case["recipient_secret"].as_str().unwrap()).unwrap();
+    let recipient = keys_from_secret_hex(case["recipient_secret"].as_str().unwrap()).unwrap();
     let wrap = Event::from_json(&case["wrap"].to_string()).unwrap();
     wrap.verify().unwrap();
     let opened = if any_kind {
@@ -67,7 +67,7 @@ fn we_open_the_gift_wrap_printed_in_nip_59() {
     // It is a kind-1 rumor, not a direct message, so the DM opener refuses it.
     let all = examples();
     let case = &all["nip59_example"];
-    let recipient = Keys::from_secret_hex(case["recipient_secret"].as_str().unwrap()).unwrap();
+    let recipient = keys_from_secret_hex(case["recipient_secret"].as_str().unwrap()).unwrap();
     let wrap = Event::from_json(&case["wrap"].to_string()).unwrap();
     assert!(unwrap_dm(&recipient, &wrap).is_err());
 }

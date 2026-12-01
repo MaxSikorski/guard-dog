@@ -75,12 +75,24 @@ const _: () = assert!(
     "dependency logs must be capped at INFO"
 );
 
-/// Test-only access to message building, for this crate's integration tests.
+/// Test-only access to key construction and message building, for this crate's integration tests.
 /// It builds events on this machine and never touches the network; the only
 /// way to send is [`send_alerts`].
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
+    use crate::{Entropy, Keys, NotifyError};
+
+    /// Generates a fresh key pair for a test.
+    pub fn keys_generate(entropy: &mut dyn Entropy) -> Result<Keys, NotifyError> {
+        Keys::generate(entropy)
+    }
+
+    /// Reads a test key from 64 lowercase hex characters.
+    pub fn keys_from_secret_hex(text: &str) -> Result<Keys, NotifyError> {
+        Keys::from_secret_hex(text)
+    }
+
     /// Builds the gift wrap for one direct message (no network).
     pub fn gift_wrap_dm(
         sender: &crate::Keys,

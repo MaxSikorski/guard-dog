@@ -11,13 +11,13 @@ mod common;
 
 use common::{FixedClock, NOW, SeqEntropy};
 use gd_notify::event::{Event, unwrap_dm};
-use gd_notify::test_support::gift_wrap_dm;
+use gd_notify::test_support::{gift_wrap_dm, keys_generate};
 use gd_notify::{Keys, nip44};
 
 const TWO_DAYS: u64 = 2 * 24 * 60 * 60;
 
 fn keys(seed: u64) -> Keys {
-    Keys::generate(&mut SeqEntropy(seed)).unwrap()
+    keys_generate(&mut SeqEntropy(seed)).unwrap()
 }
 
 #[test]

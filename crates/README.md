@@ -14,7 +14,7 @@ One line per crate: what it owns. A new crate arrives only when its first real c
 
 The key store reads procfs and sysfs before checking the root. A mount made between the mount table read and the crossing can be entered before the mount ID check catches it. Refusal at a mount name relies on the kernel's `RESOLVE_NO_XDEV` behavior. CI cannot try a real network or bind mount. The sysfs controller rule is checked against fixtures and the two Linux CI runners. A tmpfs state folder must be mounted with `noswap`, so its pages never go to swap. An overlay or ZFS ancestor backed by remote storage can pass, while the state folder itself still has to pass the strict check; above the state folder only a filesystem's main disk is checked. A mount made inside the state folder after it was checked needs root, which is outside this threat model; the link step re-checks that the key landed on the folder's own filesystem.
 
-Before it reads or makes the key, the notifier marks itself not dumpable, so a crash dump never holds the key.
+Before it reads or makes the key, the notifier marks itself not dumpable, so a core dump of the notifier never holds the key.
 
 Guard Dog trusts the host with swap, disk backing and routing. The key in Guard Dog's memory can be paged to swap and can leave the machine if swap is on a network device. Locking that memory is on the backlog. The local-disk check proves how the machine reaches the disk. A USB gadget plugged into a real port or a virtual machine disk can still keep its bytes in a network file. The lab relay's fixed address uses the host's normal routing. If the lab is down and a VPN routes 172.29.208.0/24, the connection attempt and any inbox query, which names the recipient's public key, go over the VPN.
 

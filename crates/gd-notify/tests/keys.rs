@@ -11,8 +11,8 @@
 mod common;
 
 use common::SeqEntropy;
-use gd_notify::Keys;
 use gd_notify::keyfile::{KEY_FILE_NAME, load_or_create};
+use gd_notify::test_support::keys_from_secret_hex;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -141,22 +141,22 @@ fn a_missing_or_symlinked_state_dir_is_refused() {
 #[test]
 fn nothing_secret_reaches_debug_or_error_text() {
     let secret = "1f".repeat(32);
-    let keys = Keys::from_secret_hex(&secret).unwrap();
+    let keys = keys_from_secret_hex(&secret).unwrap();
     let shown = format!("{keys:?} {keys:#?}");
     assert!(shown.contains("<redacted>"));
     assert!(!shown.contains(&secret));
     assert!(!shown.contains(&keys.public_hex().unwrap()));
     // Error values for a bad key never echo the text they were given.
-    let err = Keys::from_secret_hex(&"zz".repeat(32)).unwrap_err();
+    let err = keys_from_secret_hex(&"zz".repeat(32)).unwrap_err();
     let text = format!("{err} {err:?}");
     assert!(!text.contains("zz"));
 }
 
 #[test]
 fn zero_and_out_of_range_secrets_are_refused() {
-    assert!(Keys::from_secret_hex(&"00".repeat(32)).is_err());
-    assert!(Keys::from_secret_hex(&"ff".repeat(32)).is_err());
-    assert!(Keys::from_secret_hex("abcd").is_err());
+    assert!(keys_from_secret_hex(&"00".repeat(32)).is_err());
+    assert!(keys_from_secret_hex(&"ff".repeat(32)).is_err());
+    assert!(keys_from_secret_hex("abcd").is_err());
 }
 
 #[cfg(not(target_os = "linux"))]
