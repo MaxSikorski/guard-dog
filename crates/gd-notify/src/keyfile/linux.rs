@@ -12,6 +12,7 @@ use rustix::fs::{
     open, openat2, readlinkat, statx, unlinkat,
 };
 use rustix::io::Errno;
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -529,10 +530,15 @@ fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+fn dumpability_error(_: Errno) -> NotifyError {
+    refuse("could not stop this process from being dumped")
+}
+
 pub(super) fn load_or_create(
     state_dir: &Path,
     entropy: &mut dyn Entropy,
 ) -> Result<Keys, NotifyError> {
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(dumpability_error)?;
     check_path_text(state_dir)?;
     let proc = open_proc()?;
     let table = read_mount_table(proc.as_fd())?;
@@ -632,6 +638,24 @@ mod tests {
     fn make_dir(path: &Path, mode: u32) {
         fs::create_dir(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn loading_or_creating_a_key_leaves_the_process_not_dumpable() {
+        let dir = temp_dir("not-dumpable");
+        let keys = load_or_create(&dir, &mut crate::OsEntropy);
+        assert!(keys.is_ok(), "key store must open");
+        assert!(
+            matches!(
+                rustix::process::dumpable_behavior(),
+                Ok(rustix::process::DumpableBehavior::NotDumpable)
+            ),
+            "the process must be not dumpable while it holds the key"
+        );
+        assert!(
+            fs::remove_dir_all(&dir).is_ok(),
+            "must remove the test folder"
+        );
     }
 
     #[test]
@@ -816,6 +840,14 @@ mod tests {
                 "shared memory without noswap must be refused"
             );
         }
+    }
+
+    #[test]
+    fn a_dumpability_error_maps_to_a_fixed_refusal() {
+        assert!(matches!(
+            dumpability_error(Errno::PERM),
+            NotifyError::KeyFile("could not stop this process from being dumped")
+        ));
     }
 
     #[test]
