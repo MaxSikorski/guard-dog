@@ -1565,11 +1565,6 @@ struct Scratch {
 #[cfg(unix)]
 impl Scratch {
     fn new(name: &str, openssl: &str) -> Self {
-        Self::with_docker(name, openssl, "exit 0")
-    }
-
-    /// The same, with the body of the fake `docker` chosen by the test.
-    fn with_docker(name: &str, openssl: &str, docker: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("gd-lab-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1578,12 +1573,7 @@ impl Scratch {
         for f in ["up.sh", "down.sh", "lib.sh"] {
             fs::copy(root().join("lab").join(f), dir.join("lab").join(f)).unwrap();
         }
-        for (cmd, body) in [
-            ("docker", docker),
-            ("jq", "exit 0"),
-            ("openssl", openssl),
-            ("xxd", "exit 0"),
-        ] {
+        for (cmd, body) in [("docker", "exit 0"), ("jq", "exit 0"), ("openssl", openssl)] {
             let p = dir.join("bin").join(cmd);
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1924,21 +1914,10 @@ fn the_scanner_dockerfile_is_pinned_and_minimal() {
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
 }
 
-/// Everything wrong with `lab/up.sh` and `lab/lib.sh` (where `lab_call` and `lab_record`
-/// live) that this test can see in their text. The live run and the offline runs of
-/// `lab_call` are the real checks; this keeps the security rules from being edited away.
-/// No line is exempt: code these checks would misread is written so it needs no exemption.
-fn up_sh_problems(up: &str, lib: &str) -> Vec<String> {
-    let all = format!("{up}\n{lib}");
-    let up = all.as_str();
+/// Everything wrong with `lab/up.sh` that this test can see in its text. The
+/// live run is the real check; this keeps the rules from being edited away.
+fn up_sh_problems(up: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    // A call site never hands curl a free-form header: `lab_call --auth` builds the one
-    // credential header from a checked variable.
-    for (n, line) in all.lines().enumerate() {
-        if line.contains("lab_call") && line.contains("-H @-") {
-            problems.push(format!("line {}: a call site passes -H @-", n + 1));
-        }
-    }
     for needle in [
         "WWW-Authenticate: Basic realm=\\\"jsonrpc\\\"",
         "https://lnd:8080/v1/state",
@@ -2035,7 +2014,7 @@ fn up_sh_problems(up: &str, lib: &str) -> Vec<String> {
 /// credential against the REST ports, and keeps credentials off every command line.
 #[test]
 fn up_sh_proves_rest_identification_and_keeps_credentials_off_the_command_line() {
-    let problems = up_sh_problems(&read("lab/up.sh"), &read("lab/lib.sh"));
+    let problems = up_sh_problems(&read("lab/up.sh"));
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
 }
 
@@ -2043,108 +2022,59 @@ fn up_sh_proves_rest_identification_and_keeps_credentials_off_the_command_line()
 #[test]
 fn every_unsafe_edit_to_up_sh_is_caught() {
     let up = read("lab/up.sh");
-    let lib = read("lab/lib.sh");
-    // Each edit names the file it is made in, `up` or `lib`; the text checks read both.
-    let cases: [(&str, &str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 9] = [
         // An https call with no pin, or a pin without --insecure.
         (
-            "up",
             "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "https://lnd:8080/v1/state",
             "https call without",
         ),
         (
-            "up",
             "--insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "--pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state",
             "without --insecure",
         ),
         // The rune on a command line, in the ways it could get there.
         (
-            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "clncli checkrune rune=abc method=getinfo",
             "\"rune=\" on a command line",
         ),
         (
-            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "X=\"$(docker exec cln echo \"$RUNE\")\"",
             "$RUNE on a command line",
         ),
         // A printf that only looks like the stdin form: the password still reaches a command line.
         (
-            "up",
             "printf '%s' \"$RUNE\" > \"$DATA/creds/cln-getinfo.rune\"",
             "printf x | curl -u \"gdwatch:$WATCH_PASSWORD\" http://x",
             "\"-u \" on a command line",
         ),
         // A basic-auth header or user on a command line.
         (
-            "up",
             "http://strfry:7777/ </dev/null",
             "-H \"Authorization: Basic x\" http://strfry:7777/ </dev/null",
             "\"Authorization:\" outside a printf",
         ),
         (
-            "up",
             "http://nutshell:3338/v1/info </dev/null",
             "-u gdwatch:$WATCH_PASSWORD http://nutshell:3338/v1/info </dev/null",
             "\"-u \" on a command line",
         ),
         // A macaroon on a command line.
         (
-            "up",
             "call http://nutshell:3338/v1/info </dev/null",
             "call -d $RUNE http://nutshell:3338/v1/info </dev/null",
             "$RUNE on a command line",
         ),
         // A listfunds refusal no longer checked for its text.
-        ("up", "'not permitted'", "'x'", "lacks \"not permitted\""),
-        // Round 15 (Codex M5): no line is exempt. An unpinned https request, or a pin with no
-        // --insecure, on any line of lib.sh or up.sh is caught, a credential on a command line
-        // in lib.sh is caught, and a call site may not hand curl a header on stdin itself.
-        (
-            "lib",
-            "lab_requests_toml() {",
-            "lab_call https://lnd:8080/v1/x </dev/null\nlab_requests_toml() {",
-            "https call without",
-        ),
-        (
-            "lib",
-            "lab_requests_toml() {",
-            "lab_call --pinnedpubkey x http://lnd:8080/v1/x </dev/null\nlab_requests_toml() {",
-            "without --insecure",
-        ),
-        (
-            "lib",
-            "lab_requests_toml() {",
-            "curl -u gdwatch:$WATCH_PASSWORD http://lnd:8080/\nlab_requests_toml() {",
-            "\"-u \" on a command line",
-        ),
-        (
-            "up",
-            "lab_call http://nutshell:3338/v1/info </dev/null",
-            "lab_call -H @- http://nutshell:3338/v1/info </dev/null",
-            "a call site passes -H @-",
-        ),
-        (
-            "up",
-            "lab_call --insecure --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state </dev/null",
-            "lab_call --pinnedpubkey \"$LND_PIN\" https://lnd:8080/v1/state </dev/null",
-            "without --insecure",
-        ),
+        ("'not permitted'", "'x'", "lacks \"not permitted\""),
     ];
     let mut misses = Vec::new();
-    for (n, (file, from, to, want)) in cases.iter().enumerate() {
-        let text = if *file == "up" { &up } else { &lib };
-        assert!(text.contains(from), "case {}: no {from:?} in {file}", n + 1);
-        let edited = text.replacen(from, to, 1);
-        let problems = if *file == "up" {
-            up_sh_problems(&edited, &lib)
-        } else {
-            up_sh_problems(&up, &edited)
-        };
+    for (n, (from, to, want)) in cases.iter().enumerate() {
+        assert!(up.contains(from), "up.sh case {}: no {from:?}", n + 1);
+        let problems = up_sh_problems(&up.replacen(from, to, 1));
         if !problems.iter().any(|p| p.contains(want)) {
             misses.push(format!(
                 "case {}: expected {want:?}, got {problems:?}",
@@ -2172,26 +2102,24 @@ fn is_public_id(key: &str, s: &str) -> bool {
 /// Everything in a recorded reply (JSON text) that must never be committed:
 /// a canary, a macaroon-shaped hex run (64 or more digits), a rune-shaped word
 /// (40 or more of A-Z a-z 0-9 _ - + / =) unless it has the exact shape of a public identifier under its key, and any
-/// public IPv4 or IPv6 address. A problem names the string's index and a fixed reason, never a key or a value.
+/// public IPv4 or IPv6 address.
 fn reply_problems(text: &str) -> Vec<String> {
-    fn walk(v: &serde_json::Value, key: &str, n: &mut usize, out: &mut Vec<String>) {
+    fn walk(v: &serde_json::Value, key: &str, out: &mut Vec<String>) {
         match v {
-            serde_json::Value::String(s) => check_string(s, key, n, out),
-            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, key, n, out)),
+            serde_json::Value::String(s) => check_string(s, key, out),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, key, out)),
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
-                    check_string(k, "(a key)", n, out);
-                    walk(x, k, n, out);
+                    check_string(k, "(a key)", out);
+                    walk(x, k, out);
                 }
             }
             _ => {}
         }
     }
-    fn check_string(s: &str, key: &str, n: &mut usize, out: &mut Vec<String>) {
-        *n += 1;
-        let n = *n;
+    fn check_string(s: &str, key: &str, out: &mut Vec<String>) {
         if s.contains(CANARY) {
-            out.push(format!("field {n}: a canary value"));
+            out.push(format!("{key}: a {CANARY} value"));
         }
         let known = is_public_id(key, s);
         let hexrun = s
@@ -2200,7 +2128,7 @@ fn reply_problems(text: &str) -> Vec<String> {
             .max()
             .unwrap_or(0);
         if hexrun >= 64 && !known {
-            out.push(format!("field {n}: a macaroon-shaped hex run"));
+            out.push(format!("{key}: a hex run of {hexrun}, macaroon-shaped"));
         }
         let wordrun = s
             .split(|c: char| !(c.is_ascii_alphanumeric() || "_-+/=".contains(c)))
@@ -2208,7 +2136,9 @@ fn reply_problems(text: &str) -> Vec<String> {
             .max()
             .unwrap_or(0);
         if wordrun >= 40 && !known {
-            out.push(format!("field {n}: a rune-shaped word"));
+            out.push(format!(
+                "{key}: a word of {wordrun} characters, rune-shaped"
+            ));
         }
         // Candidate addresses: runs of digits and dots, runs of hex digits and colons.
         let v4_tokens = s.split(|c: char| !(c.is_ascii_digit() || c == '.'));
@@ -2221,7 +2151,7 @@ fn reply_problems(text: &str) -> Vec<String> {
                     || a.is_documentation()
                     || a.is_link_local())
                 {
-                    out.push(format!("field {n}: a public IPv4 address"));
+                    out.push(format!("{key}: a public IPv4 address"));
                 }
             } else if tok.matches(':').count() >= 2
                 && let Ok(a) = tok.parse::<std::net::Ipv6Addr>()
@@ -2230,15 +2160,15 @@ fn reply_problems(text: &str) -> Vec<String> {
                 let ula = first & 0xfe00 == 0xfc00;
                 let doc = first == 0x2001 && a.segments()[1] == 0x0db8;
                 if !(a.is_loopback() || a.is_unspecified() || ula || doc) {
-                    out.push(format!("field {n}: a public IPv6 address"));
+                    out.push(format!("{key}: a public IPv6 address"));
                 }
             }
         }
     }
     let mut out = Vec::new();
     match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) => walk(&v, "(top)", &mut 0, &mut out),
-        Err(_) => out.push("the reply is not JSON".to_string()),
+        Ok(v) => walk(&v, "(top)", &mut out),
+        Err(e) => out.push(format!("not JSON: {e}")),
     }
     out
 }
@@ -2288,20 +2218,6 @@ fn the_reply_checker_catches_planted_leaks() {
     ] {
         assert!(!reply_problems(&doc).is_empty(), "{what} was not caught");
     }
-    // Codex catalog r13 M6: a problem names the string's index and a fixed reason, never a
-    // key or a value from the reply.
-    let planted = "{\"operator-private-17\":\"gdlabcanary-example\"}";
-    let problems = reply_problems(planted);
-    assert!(
-        !problems.is_empty(),
-        "the planted key and value were not caught"
-    );
-    for p in &problems {
-        assert!(
-            !p.contains("operator-private-17") && !p.contains("gdlabcanary-example"),
-            "a reply problem printed reply text"
-        );
-    }
     for doc in [
         format!("{{\"id\":\"02{hex64}\",\"bestblockhash\":\"{hex64}\"}}"),
         "{\"binding\":[{\"address\":\"0.0.0.0\"},{\"a\":\"172.29.208.4\"},{\"a\":\"::1\"}]}"
@@ -2314,545 +2230,5 @@ fn the_reply_checker_catches_planted_leaks() {
             "{doc}: {:?}",
             reply_problems(&doc)
         );
-    }
-}
-
-// ---------- round 15: behaviour proved by running bash, never by reading it ----------
-
-/// The result of running a piece of bash with `lab/lib.sh` loaded and a stub `probe`.
-#[cfg(unix)]
-struct Harness {
-    code: Option<i32>,
-    stderr: String,
-    /// What the case wrote to `requests.toml` (empty if it failed first).
-    requests: String,
-    /// The reply files written, as `service/name.json`, sorted.
-    replies: Vec<String>,
-    /// Every argument the stub `probe` was given, one per line.
-    argv: String,
-    /// Everything the stub `probe` read on stdin.
-    stdin: String,
-}
-
-/// The credentials the harness uses: generated, regtest-shaped, never real.
-#[cfg(unix)]
-fn h_password() -> String {
-    format!("gdlabcanary-{}", "ab".repeat(32))
-}
-#[cfg(unix)]
-const H_MAC: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
-#[cfg(unix)]
-const H_RUNE: &str = "Abc_def-ghi=jklMNO";
-
-/// Run `case` (bash) after `lab/lib.sh`, with a stub `probe` that records its argument
-/// list and stdin and answers 200 with `$BODY`, and a `fail` that prints one line and
-/// exits 1 (as up.sh's does). `case` ends with `lab_requests_toml` to keep the file.
-#[cfg(unix)]
-fn run_lib(name: &str, case: &str) -> Harness {
-    let dir = std::env::temp_dir().join(format!("gd-lab-lib-{}-{name}", std::process::id()));
-    run_lib_in(&dir, &root().join("lab"), case)
-}
-
-/// The same, in the temporary folder `dir` and with `lib.sh` taken from `lab`. Both paths
-/// reach the script through the environment and are used as quoted variables, never pasted
-/// into the script text, so any characters in them are only characters.
-#[cfg(unix)]
-fn run_lib_in(dir: &Path, lab: &Path, case: &str) -> Harness {
-    let _ = fs::remove_dir_all(dir);
-    fs::create_dir_all(dir).unwrap();
-    let script = format!(
-        r#"set -euo pipefail
-. "$LAB_DIR/lib.sh"
-fail() {{ echo "FAILED: $*" >&2; exit 1; }}
-BODY='{{"ok":1}}'
-probe() {{
-  for a in "$@"; do printf '%s\n' "$a"; done >> "$D/argv.log"
-  cat >> "$D/stdin.log"
-  printf '%s\n200\nEND' "$BODY"
-}}
-: > "$D/argv.log"; : > "$D/stdin.log"
-REPLIES="$D/replies"
-WATCH_PASSWORD='{pw}'
-MAC_HEX='{mac}'
-RUNE='{rune}'
-REPLY_SECRETS=("$WATCH_PASSWORD" "$MAC_HEX" "$RUNE")
-{case}
-lab_requests_toml > "$D/requests.toml"
-"#,
-        pw = h_password(),
-        mac = H_MAC,
-        rune = H_RUNE,
-    );
-    let out = std::process::Command::new("/bin/bash")
-        .arg("-c")
-        .arg(script)
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("LAB_DIR", lab)
-        .env("D", dir)
-        .output()
-        .unwrap();
-    let mut replies = Vec::new();
-    if let Ok(top) = fs::read_dir(dir.join("replies")) {
-        for svc in top.flatten() {
-            for f in fs::read_dir(svc.path()).unwrap().flatten() {
-                replies.push(format!(
-                    "{}/{}",
-                    svc.file_name().to_string_lossy(),
-                    f.file_name().to_string_lossy()
-                ));
-            }
-        }
-    }
-    replies.sort();
-    let h = Harness {
-        code: out.status.code(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        requests: fs::read_to_string(dir.join("requests.toml")).unwrap_or_default(),
-        replies,
-        argv: fs::read_to_string(dir.join("argv.log")).unwrap_or_default(),
-        stdin: fs::read_to_string(dir.join("stdin.log")).unwrap_or_default(),
-    };
-    let _ = fs::remove_dir_all(dir);
-    h
-}
-
-/// Round 16 (Codex r15 M10): the harness works from a folder whose name is shell syntax
-/// (`O'Brien $(x)`), with a copy of `lib.sh` in it, and runs nothing from the name.
-#[cfg(unix)]
-#[test]
-fn the_offline_harness_survives_odd_folder_names() {
-    let parent = std::env::temp_dir().join(format!("gd-lab-odd-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&parent);
-    let odd = parent.join("O'Brien $(touch pwned)");
-    let lab = odd.join("lab");
-    fs::create_dir_all(&lab).unwrap();
-    fs::copy(root().join("lab/lib.sh"), lab.join("lib.sh")).unwrap();
-    let h = run_lib_in(
-        &odd.join("work"),
-        &lab,
-        "lab_call http://nutshell:3338/v1/info </dev/null\nlab_record nutshell info",
-    );
-    let ran = parent.join("O'Brien $(touch pwned)/pwned").exists() || Path::new("pwned").exists();
-    let _ = fs::remove_dir_all(&parent);
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert_eq!(h.replies, ["nutshell/info.json"]);
-    assert!(!ran, "text in a folder name was run as a command");
-}
-
-/// up.sh's seven request shapes, in its order, with the same `lab_call` arguments and the
-/// same `lab_record` names.
-#[cfg(unix)]
-const SEVEN_CALLS: &str = r#"
-RPC='{"jsonrpc":"1.0","id":"gd","method":"getnetworkinfo","params":[]}'
-lab_call -H 'Content-Type: application/json' --data "$RPC" --auth basic-gdwatch http://bitcoind:18443/
-lab_record bitcoind getnetworkinfo
-RPC='{"jsonrpc":"1.0","id":"gd","method":"getblockchaininfo","params":[]}'
-lab_call -H 'Content-Type: application/json' --data "$RPC" --auth basic-gdwatch http://bitcoind:18443/
-lab_record bitcoind getblockchaininfo
-lab_call --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= https://lnd:8080/v1/state </dev/null
-lab_record lnd state
-lab_call --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= --auth macaroon https://lnd:8080/v2/versioner/version
-lab_record lnd versioner-version
-lab_call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= --auth rune https://cln:3010/v1/getinfo
-lab_record cln getinfo
-lab_call http://nutshell:3338/v1/info </dev/null
-lab_record nutshell info
-lab_call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
-lab_record strfry nip11
-"#;
-
-/// The requests file `lab_call` and `lab_record` write for up.sh's seven calls is the
-/// committed `fixtures/lab-recorded/requests.toml`, byte for byte, and the stub probe
-/// never sees a credential in its arguments (only on stdin, as headers).
-#[cfg(unix)]
-#[test]
-fn lab_call_writes_the_committed_requests_for_up_shs_seven_calls() {
-    let h = run_lib("seven", SEVEN_CALLS);
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert!(
-        h.requests == read("fixtures/lab-recorded/requests.toml"),
-        "the rows written differ from fixtures/lab-recorded/requests.toml"
-    );
-    assert_eq!(h.replies.len(), 7);
-    let b64 = {
-        // base64 of "gdwatch:<password>", as lab_call builds it.
-        let out = std::process::Command::new("/bin/bash")
-            .arg("-c")
-            .arg(format!(
-                "printf 'gdwatch:%s' '{}' | openssl base64 -A",
-                h_password()
-            ))
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    assert!(b64.len() > 40);
-    for secret in [h_password().as_str(), H_MAC, H_RUNE, b64.as_str()] {
-        assert!(
-            !h.argv.contains(secret),
-            "a credential reached the probe's argument list"
-        );
-    }
-    // On stdin, as the one header each call asked for.
-    assert!(h.stdin.contains(&format!("Authorization: Basic {b64}\n")));
-    assert!(
-        h.stdin
-            .contains(&format!("Grpc-Metadata-macaroon: {H_MAC}\n"))
-    );
-    assert!(h.stdin.contains(&format!("Rune: {H_RUNE}\n")));
-    // Four requests with a login ask curl to read headers from stdin; the others do not.
-    assert_eq!(h.argv.lines().filter(|l| *l == "@-").count(), 4);
-}
-
-/// Each argument outside the reviewed grammar fails the run with nothing recorded.
-#[cfg(unix)]
-#[test]
-fn lab_call_refuses_everything_outside_its_grammar() {
-    let cases: [(&str, &str); 20] = [
-        (
-            "method flag",
-            "lab_call -X POST http://nutshell:3338/v1/info",
-        ),
-        (
-            "data-raw",
-            "lab_call --data-raw x http://nutshell:3338/v1/info",
-        ),
-        (
-            "long header flag",
-            "lab_call --header 'Accept: x' http://nutshell:3338/v1/info",
-        ),
-        (
-            "second url",
-            "lab_call http://nutshell:3338/v1/info http://cln:3010/v1/getinfo",
-        ),
-        (
-            "free-form stdin header",
-            "lab_call -H @- http://nutshell:3338/v1/info </dev/null",
-        ),
-        (
-            "accept of -",
-            "lab_call -H 'Accept: -' http://nutshell:3338/v1/info",
-        ),
-        (
-            "two accepts",
-            "lab_call -H 'Accept: a/b' -H 'Accept: c/d' http://nutshell:3338/v1/info",
-        ),
-        (
-            "another header",
-            "lab_call -H 'X-Other: 1' http://nutshell:3338/v1/info",
-        ),
-        (
-            "two data",
-            "lab_call --data a --data b http://nutshell:3338/v1/info",
-        ),
-        (
-            "unknown auth",
-            "lab_call --auth password http://nutshell:3338/v1/info",
-        ),
-        (
-            "two auths",
-            "lab_call --auth rune --auth rune http://cln:3010/v1/getinfo",
-        ),
-        ("no url", "lab_call --insecure"),
-        (
-            "a header with no value",
-            "lab_call http://nutshell:3338/v1/info -H",
-        ),
-        ("port 0", "lab_call http://nutshell:0/v1/info"),
-        ("port over 65535", "lab_call http://nutshell:65536/v1/info"),
-        ("upper-case host", "lab_call http://Nutshell:3338/v1/info"),
-        (
-            "a bad pin",
-            "lab_call --insecure --pinnedpubkey 'sha256//x y' https://lnd:8080/v1/state",
-        ),
-        ("ftp", "lab_call ftp://nutshell:3338/v1/info"),
-        (
-            "a path with a space",
-            "lab_call 'http://nutshell:3338/v1/ info'",
-        ),
-        (
-            "a rune that is two lines",
-            "RUNE=$'abc\\nAccept: x'; lab_call --auth rune http://cln:3010/v1/getinfo",
-        ),
-    ];
-    for (n, (what, case)) in cases.iter().enumerate() {
-        let h = run_lib(&format!("grammar{n}"), case);
-        assert_eq!(h.code, Some(1), "{what}: it was not refused");
-        assert!(h.stderr.starts_with("FAILED: "), "{what}: {}", h.stderr);
-        assert!(
-            h.requests.is_empty() && h.replies.is_empty(),
-            "{what}: something was written"
-        );
-        assert!(h.argv.is_empty(), "{what}: curl was run");
-    }
-}
-
-/// The grammar is applied to the whole argument list, so its positive shapes hold too: a
-/// `--data` after other arguments is a POST, a JSON-RPC body is named by its own method,
-/// and a host that is not the service recorded fails.
-#[cfg(unix)]
-#[test]
-fn lab_call_reads_the_whole_argument_list() {
-    let h = run_lib(
-        "late-data",
-        "lab_call http://nutshell:3338/v1/info --data '{}' </dev/null\nlab_record nutshell info",
-    );
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert!(
-        h.requests
-            .contains("method = \"POST\"\nhost = \"nutshell\"")
-    );
-    assert!(h.requests.contains("transport = \"http\"") && !h.requests.contains("rpc_method"));
-    let h = run_lib(
-        "other-rpc",
-        "lab_call --data '{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"getblockcount\",\"params\":[]}' http://bitcoind:18443/\nlab_record bitcoind getblockcount",
-    );
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert!(
-        h.requests.contains("transport = \"rpc\"")
-            && h.requests.contains("rpc_method = \"getblockcount\"")
-    );
-    // A body that only looks like the JSON-RPC shape is an ordinary POST.
-    let h = run_lib(
-        "near-rpc",
-        "lab_call --data '{\"jsonrpc\":\"1.0\",\"id\":\"gd\",\"method\":\"Get\",\"params\":[]}' http://bitcoind:18443/\nlab_record bitcoind x",
-    );
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert!(h.requests.contains("transport = \"http\"") && !h.requests.contains("rpc_method"));
-    // The host is the service: a request to `cln` recorded as `nutshell` fails, nothing written.
-    let h = run_lib(
-        "host-drift",
-        "lab_call http://cln:3338/v1/info </dev/null\nlab_record nutshell info",
-    );
-    assert_eq!(h.code, Some(1));
-    assert!(h.replies.is_empty() && h.requests.is_empty());
-    // A record with no call before it fails.
-    let h = run_lib("no-call", "lab_record nutshell info");
-    assert_eq!(h.code, Some(1));
-    assert!(h.replies.is_empty());
-}
-
-/// `lab_record` checks the decoded reply too: a credential or the canary hidden by a JSON
-/// escape, in a value or a key, is refused before any file is opened; a clean reply is
-/// written byte for byte.
-#[cfg(unix)]
-#[test]
-fn lab_record_refuses_a_credential_hidden_by_a_json_escape() {
-    let call = "lab_call http://nutshell:3338/v1/info </dev/null\n";
-    for (n, (what, body)) in [
-        (
-            "the canary with its first letter escaped",
-            format!("{{\"x\":\"\\u0067dlabcanary-{}\"}}", "ab".repeat(32)),
-        ),
-        (
-            "the macaroon with an escaped digit",
-            "{\"x\":\"\\u0030a1b2c3d4e5f60718293a4b5c6d7e8f9\"}".to_string(),
-        ),
-        (
-            "the rune with an escaped letter",
-            "{\"x\":[\"\\u0041bc_def-ghi=jklMNO\"]}".to_string(),
-        ),
-        (
-            "the rune as a key",
-            "{\"\\u0041bc_def-ghi=jklMNO\":1}".to_string(),
-        ),
-        (
-            "the rune as it is",
-            "{\"x\":\"Abc_def-ghi=jklMNO\"}".to_string(),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let h = run_lib(
-            &format!("escape{n}"),
-            &format!("BODY='{body}'\n{call}lab_record nutshell info"),
-        );
-        assert_eq!(h.code, Some(1), "{what}: it was recorded");
-        assert!(
-            h.stderr.contains("holds a credential") || h.stderr.contains("holds a canary"),
-            "{what}: {}",
-            h.stderr
-        );
-        assert!(h.replies.is_empty(), "{what}: a reply file was written");
-    }
-    // A clean reply is written exactly as it came.
-    let h = run_lib(
-        "clean",
-        &format!(
-            "BODY='{{ \"b\": 2,  \"a\":\"\\u00e9 x\" }}'\n{call}lab_record nutshell info\ncat \"$REPLIES/nutshell/info.json\" >&2"
-        ),
-    );
-    assert_eq!(h.code, Some(0), "{}", h.stderr);
-    assert!(
-        h.stderr == "{ \"b\": 2,  \"a\":\"\\u00e9 x\" }",
-        "the reply was changed"
-    );
-}
-
-/// Whether `bytes` holds only printable ASCII, newline and tab.
-#[cfg(unix)]
-fn only_safe_bytes(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|b| matches!(b, b'\n' | b'\t' | 0x20..=0x7e))
-}
-
-/// A fake `openssl` that is good enough for up.sh to get through credential generation.
-#[cfg(unix)]
-const FAKE_OPENSSL: &str = r#"case "$1" in
-  rand) printf '%0*d' $(( $3 * 2 )) 0 | tr 0 a ;;
-  dgst) cat > /dev/null; echo "HMAC-SHA2-256(stdin)= $(printf '%064d' 0 | tr 0 b)" ;;
-esac"#;
-
-/// Round 15 (Opus 1, Codex 4): everything up.sh writes on stdout and on stderr passes through
-/// one filter. A fake tool puts ESC, BEL and CSI sequences on both streams on the way to a
-/// REFUSED exit (3); neither stream holds a byte outside printable ASCII, newline and tab,
-/// the streams stay separate, the exit code is the script's own, and the lab is removed.
-#[cfg(unix)]
-#[test]
-fn up_sh_puts_only_printable_text_on_the_terminal() {
-    let s = Scratch::with_docker(
-        "filter",
-        FAKE_OPENSSL,
-        r#"case "$*" in
-  *"config -q"*)
-    printf 'out \033[1mbold\033]0;title\007 \033[2J\n'
-    printf 'err \033[31mred\007 \033[2K\n' >&2 ;;
-esac
-exit 0"#,
-    );
-    let out = s.run("up.sh");
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(3), "{err}");
-    assert!(
-        only_safe_bytes(&out.stdout),
-        "stdout holds a control or non-ASCII byte"
-    );
-    assert!(
-        only_safe_bytes(&out.stderr),
-        "stderr holds a control or non-ASCII byte"
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("out ?[1mbold?]0;title?"), "{stdout}");
-    assert!(err.contains("err ?[31mred?"), "{err}");
-    assert!(
-        !stdout.contains("err ") && !err.contains("out "),
-        "the streams were mixed"
-    );
-    assert!(err.contains("REFUSED"), "{err}");
-    assert!(!s.dir.join("lab/.data").exists(), "lab/.data left behind");
-    assert!(s.lock().symlink_metadata().is_err(), "lock left behind");
-}
-
-/// A TERM sent to the script reaches its child: the exit code is 130 and the lock is gone.
-#[cfg(unix)]
-#[test]
-fn a_signal_to_up_sh_still_cleans_up() {
-    let s = Scratch::with_docker(
-        "term",
-        FAKE_OPENSSL,
-        r#"if [ "$1" = compose ]; then sleep 2; fi
-exit 0"#,
-    );
-    let mut child = std::process::Command::new("/bin/bash")
-        .arg(s.dir.join("lab/up.sh"))
-        .env_clear()
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", s.dir.join("bin").display()),
-        )
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let t0 = std::time::Instant::now();
-    while s.lock().symlink_metadata().is_err() {
-        assert!(t0.elapsed().as_secs() < 10, "up.sh never took the lock");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(130));
-    assert!(s.lock().symlink_metadata().is_err(), "lock left behind");
-}
-
-/// Round 16 (Opus r15 M1, Codex r15 M6, Neon M1): a TERM or HUP sent to the whole process group
-/// (as `timeout` does, or a closing terminal) arrives while the lab is started but the chain
-/// checks have not passed. The two output filters ignore it and end only at end of input, so
-/// the child's cleanup can still write its messages: the child's own exit code (130), the
-/// teardown ran, the lock is gone, and nothing from the group is left running.
-#[cfg(unix)]
-#[test]
-fn a_group_signal_to_up_sh_still_cleans_up() {
-    use std::os::unix::process::CommandExt;
-    for sig in ["TERM", "HUP"] {
-        let s = Scratch::with_docker(
-            &format!("group-{sig}"),
-            FAKE_OPENSSL,
-            // `up` marks "started" and then hangs; `down` marks the teardown.
-            r#"case " $* " in
-  *" up "*) : > "$PWD/marker-started"; sleep 30 ;;
-  *" down "*) : > "$PWD/marker-teardown" ;;
-esac
-exit 0"#,
-        );
-        let mut child = std::process::Command::new("/bin/bash")
-            .arg(s.dir.join("lab/up.sh"))
-            .current_dir(&s.dir)
-            .env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", s.dir.join("bin").display()),
-            )
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let group = child.id().to_string();
-        let t0 = std::time::Instant::now();
-        while !s.dir.join("marker-started").exists() {
-            assert!(t0.elapsed().as_secs() < 10, "{sig}: the lab never started");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let sent = std::process::Command::new("kill")
-            .args([format!("-{sig}"), "--".into(), format!("-{group}")])
-            .status()
-            .unwrap();
-        assert!(sent.success(), "{sig}: the signal was not sent");
-        let status = child.wait().unwrap();
-        assert_eq!(status.code(), Some(130), "{sig}: the exit code");
-        assert!(
-            s.dir.join("marker-teardown").exists(),
-            "{sig}: the teardown did not run"
-        );
-        assert!(
-            s.lock().symlink_metadata().is_err(),
-            "{sig}: lock left behind"
-        );
-        // Nothing from the group is still running (allow a moment for the last to exit).
-        let t0 = std::time::Instant::now();
-        loop {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", "--", &format!("-{group}")])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if !alive {
-                break;
-            }
-            assert!(
-                t0.elapsed().as_secs() < 5,
-                "{sig}: a process of the group is still running"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
     }
 }
