@@ -2652,13 +2652,13 @@ fn ck() -> EndpointKey {
 
 /// The key of the one endpoint the tests observe.
 fn ep() -> EndpointKey {
-    EndpointKey::new("host-a.test", 7777)
+    EndpointKey::new("host-a.test", 7777, "host-a.test")
 }
 
 #[test]
 fn endpoint_keys_keep_ipv6_zone_ids_exact() {
     // Codex catalog r9 MEDIUM 1: a zone id (an interface name) is case-sensitive.
-    let key = |h: &str| EndpointKey::new(h, 7777);
+    let key = |h: &str| EndpointKey::new(h, 7777, "relay.test");
     assert!(
         key("fe80::1%labA") != key("fe80::1%laba"),
         "zone ids were case folded"
@@ -2670,8 +2670,14 @@ fn endpoint_keys_keep_ipv6_zone_ids_exact() {
     // Controls: the address and a DNS name fold, the zone does not.
     assert!(key("FE80::1%labA") == key("fe80::1%labA"));
     assert!(key("[FE80::1%labA]") == key("fe80::1%labA"));
-    assert!(EndpointKey::new("Example.COM", 443) == EndpointKey::new("example.com", 443));
-    assert!(EndpointKey::new("example.com", 443) != EndpointKey::new("example.com", 444));
+    assert!(
+        EndpointKey::new("Example.COM", 443, "relay.test")
+            == EndpointKey::new("example.com", 443, "relay.test")
+    );
+    assert!(
+        EndpointKey::new("example.com", 443, "relay.test")
+            != EndpointKey::new("example.com", 444, "relay.test")
+    );
     // IPv4-mapped IPv6: today's behaviour, pinned so it cannot drift.
     assert!(key("::FFFF:127.0.0.1") == key("::ffff:127.0.0.1"));
     assert!(key("::ffff:127.0.0.1") != key("127.0.0.1"));
@@ -4409,11 +4415,11 @@ fn identity_is_bound_to_one_observation() {
     // Opus r3 LOW 3 and Codex r3 MED 2: proof from one endpoint is not used for another's reply.
     let cat = catalog::embedded().unwrap();
     let fry = cat.get("strfry").unwrap();
-    let a = EndpointKey::new("relay-a.test", 7777);
-    let b = EndpointKey::new("relay-b.test", 7777);
-    assert!(a == EndpointKey::new("RELAY-A.test", 7777));
+    let a = EndpointKey::new("relay-a.test", 7777, "relay.test");
+    let b = EndpointKey::new("relay-b.test", 7777, "relay.test");
+    assert!(a == EndpointKey::new("RELAY-A.test", 7777, "relay.test"));
     assert!(a != b);
-    assert!(a != EndpointKey::new("relay-a.test", 7778));
+    assert!(a != EndpointKey::new("relay-a.test", 7778, "relay.test"));
     let proof = match fry.identify_endpoint(&a, &[u("git+https://github.com/hoytech/strfry.git")]) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
@@ -4513,14 +4519,44 @@ fn round_26_network_keys_differ_by_connected_peer() {
         .expect("case 0: probe reply");
     let version = recorded_reply("strfry/nip11.json", "", fry.version_call().call().field())
         .expect("case 0: version reply");
-    let a = EndpointKey::new("192.0.2.10", 7777);
-    let b = EndpointKey::new("192.0.2.11", 7777);
+    let a = EndpointKey::new("192.0.2.10", 7777, "relay.test");
+    let b = EndpointKey::new("192.0.2.11", 7777, "relay.test");
     let ReplyMatch::Read(proof) = fry.identify_endpoint(&a, &[probe]) else {
         panic!("case 0: identity proof");
     };
     assert!(
         proof.read_version(&b, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
         "case 0: version read"
+    );
+}
+
+#[test]
+fn round_27_network_keys_bind_the_requested_authority() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let probe = recorded_reply("strfry/nip11.json", "", fry.identity_probes()[0].field())
+        .expect("case 0: probe reply");
+    let version = recorded_reply("strfry/nip11.json", "", fry.version_call().call().field())
+        .expect("case 0: version reply");
+    let a = EndpointKey::new("192.0.2.10", 7777, "a.test");
+    let b = EndpointKey::new("192.0.2.10", 7777, "b.test");
+    let ReplyMatch::Read(proof) = fry.identify_endpoint(&a, &[probe]) else {
+        panic!("case 0: identity proof");
+    };
+    assert!(
+        matches!(
+            proof.read_version(&EndpointKey::new("192.0.2.10", 7777, "a.test"), &version),
+            VersionMatch::Read(..)
+        ),
+        "case 0: version read"
+    );
+    assert!(
+        proof.read_version(&b, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 1: version read"
+    );
+    assert!(
+        a == EndpointKey::new("192.0.2.10", 7777, "A.TEST"),
+        "case 2: key comparison"
     );
 }
 

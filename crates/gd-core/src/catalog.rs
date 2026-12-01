@@ -677,8 +677,9 @@ pub enum IdentifiedBy {
     Image,
 }
 
-/// Which observation a piece of evidence came from: the connected peer address
-/// and port, or the container on the runtime connection the scanner used.
+/// Which observation a piece of evidence came from: the connected peer address,
+/// port and requested authority, or the container on the runtime connection the
+/// scanner used.
 /// The caller builds the key where it takes the reply and passes the same key to
 /// [`Entry::identify_endpoint`] (or [`Entry::identify_image`]) and
 /// [`Identified::read_version`]. The proof only applies to replies from that
@@ -698,31 +699,39 @@ enum KeyKind {
 
 impl EndpointKey {
     /// The key of a network endpoint. The scanner passes the connected peer's
-    /// IP literal as `host`, including its zone id if any, and the peer's port.
+    /// IP literal as `peer`, including its zone id if any, and the peer's port.
+    /// DNS peer names are accepted for fixtures and tests only. `authority` is
+    /// the host requested on the connection (HTTP Host, TLS SNI or WebSocket URL
+    /// host), or the peer literal when no host was requested.
     /// Two connections to one DNS name that reach different peers get different
-    /// keys. DNS names are accepted for fixtures and tests only.
-    /// Each part is normalised by its own grammar: a DNS name is ASCII-lowercased, an IP
-    /// literal is stored in its canonical form, and an IPv6 zone id (after `%`, an
-    /// interface name) is kept byte for byte, case included. A bracketed host is unwrapped.
+    /// keys, as do two names on the same peer and port.
+    /// For both hosts, a DNS name is ASCII-lowercased, an IP literal is stored in
+    /// its canonical form, and an IPv6 zone id (after `%`, an interface name) is
+    /// kept byte for byte, case included. A bracketed host is unwrapped.
     #[must_use]
-    pub fn new(host: &str, port: u16) -> Self {
-        // TODO(C1): the scanner passes the connected peer address.
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let host = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            format!("ip:{ip}")
-        } else if let Some((addr, zone)) = host.split_once('%')
-            && let Ok(ip) = addr.parse::<std::net::Ipv6Addr>()
-        {
-            format!("ip:{ip}%{zone}")
-        } else {
-            format!("dns:{}", host.to_ascii_lowercase())
-        };
+    pub fn new(peer: &str, port: u16, authority: &str) -> Self {
+        // TODO(C1): the scanner passes the connected peer address and requested authority.
+        fn normalize_host(host: &str) -> String {
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                format!("ip:{ip}")
+            } else if let Some((addr, zone)) = host.split_once('%')
+                && let Ok(ip) = addr.parse::<std::net::Ipv6Addr>()
+            {
+                format!("ip:{ip}%{zone}")
+            } else {
+                format!("dns:{}", host.to_ascii_lowercase())
+            }
+        }
+
+        let peer = normalize_host(peer);
+        let authority = normalize_host(authority);
         Self {
             kind: KeyKind::Endpoint,
-            id: format!("ep:{host}:{port}"),
+            id: format!("{peer}\0{port}\0{authority}"),
         }
     }
 
