@@ -1,0 +1,1269 @@
+use super::{
+    ABOVE_UNREADABLE, DIR_CHANGED_INSTALL, KEY_FILE_NAME, KEY_OTHER_FS, Mount, OLD_KERNEL,
+    STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
+    ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
+    check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
+    landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
+};
+use crate::encoding::{hex_encode, hex32_secret};
+use crate::{Entropy, Keys, NotifyError};
+use rustix::fs::{
+    AtFlags, Dir, Mode, OFlags, ResolveFlags, Statx, StatxFlags, fchmod, fstatfs, fsync, linkat,
+    open, openat2, readlinkat, statx, unlinkat,
+};
+use rustix::io::Errno;
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+const SYSFS_MAGIC: u32 = 0x6265_6572;
+const PROC_MAGIC: u32 = 0x9fa0;
+const PROC_DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+const OPENAT2_BLOCKED: &str = "this system blocks the openat2 call Guard Dog needs to prove where the key lives (an old container runtime or seccomp profile)";
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFLNK: u32 = 0o120_000;
+const CROSS: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+const WALK: ResolveFlags = CROSS.union(ResolveFlags::NO_XDEV);
+const STAT_MASK: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
+const REQUIRED_STATS: StatxFlags = StatxFlags::MNT_ID
+    .union(StatxFlags::TYPE)
+    .union(StatxFlags::MODE)
+    .union(StatxFlags::UID)
+    .union(StatxFlags::INO);
+
+/// What was checked about one descriptor.
+struct Seen {
+    mnt_id: u64,
+    dev: (u32, u32),
+    ino: u64,
+    uid: u32,
+    mode: u32,
+    mtime: Option<i64>,
+}
+
+impl Seen {
+    fn from_statx(s: Statx) -> Result<Self, NotifyError> {
+        let reported = StatxFlags::from_bits_retain(s.stx_mask);
+        if !reported.contains(REQUIRED_STATS) {
+            return Err(refuse(OLD_KERNEL));
+        }
+        Ok(Self {
+            mnt_id: s.stx_mnt_id,
+            dev: (s.stx_dev_major, s.stx_dev_minor),
+            ino: s.stx_ino,
+            uid: s.stx_uid,
+            mode: u32::from(s.stx_mode),
+            mtime: reported
+                .contains(StatxFlags::MTIME)
+                .then_some(s.stx_mtime.tv_sec),
+        })
+    }
+}
+
+fn seen(fd: BorrowedFd<'_>) -> Result<Seen, NotifyError> {
+    let s = statx(
+        fd,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        STAT_MASK,
+    )
+    .map_err(|e| {
+        refuse(if e == Errno::NOSYS {
+            OLD_KERNEL
+        } else {
+            ABOVE_UNREADABLE
+        })
+    })?;
+    Seen::from_statx(s)
+}
+
+fn magic_of(fd: BorrowedFd<'_>) -> Result<u32, NotifyError> {
+    fstatfs(fd)
+        .map(|s| fs_magic(i128::from(s.f_type)))
+        .map_err(|_| NotifyError::NotLocalFilesystem)
+}
+
+/// Opens /proc once by path (the one crossing that cannot be judged first: the
+/// mount table is inside it) and requires procfs's magic on that descriptor.
+fn open_proc() -> Result<OwnedFd, NotifyError> {
+    let refused = NotifyError::NotLocalFilesystem;
+    let proc = open("/proc", PROC_DIR | OFlags::NOFOLLOW, Mode::empty()).map_err(|_| refused)?;
+    if magic_of(proc.as_fd())? != PROC_MAGIC {
+        return Err(refused);
+    }
+    Ok(proc)
+}
+
+fn bootstrap_error(e: Errno) -> NotifyError {
+    match e {
+        Errno::NOSYS => refuse(OLD_KERNEL),
+        Errno::PERM => refuse(OPENAT2_BLOCKED),
+        _ => NotifyError::NotLocalFilesystem,
+    }
+}
+
+fn read_mount_table(proc: BorrowedFd<'_>) -> Result<Vec<Mount>, NotifyError> {
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let refused = NotifyError::NotLocalFilesystem;
+    if magic_of(proc)? != PROC_MAGIC {
+        return Err(refused);
+    }
+    // Procfs resolves self to the caller's PID in this procfs's namespace.
+    // BENEATH keeps that lookup inside the checked /proc.
+    let me = openat2(
+        proc,
+        "self",
+        PROC_DIR,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(bootstrap_error)?;
+    if magic_of(me.as_fd())? != PROC_MAGIC {
+        return Err(refused);
+    }
+    let file = openat2(
+        me,
+        "mountinfo",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )
+    .map_err(|_| refused)?;
+    if magic_of(file.as_fd())? != PROC_MAGIC {
+        return Err(refused);
+    }
+    let file = fs::File::from(file);
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused)?;
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_BYTES) {
+        return Err(refused);
+    }
+    parse_mountinfo(&bytes)
+}
+
+/// Kernel filesystem views accessed through checked descriptors.
+struct RealSys {
+    sys: OwnedFd,
+    proc: OwnedFd,
+    cross_proc_fs: bool,
+}
+
+impl RealSys {
+    fn open(proc: OwnedFd, table: &[Mount]) -> Result<Self, NotifyError> {
+        let sys = open(
+            "/sys",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| NotifyError::NotLocalFilesystem)?;
+        if magic_of(sys.as_fd())? != SYSFS_MAGIC {
+            return Err(NotifyError::NotLocalFilesystem);
+        }
+        Ok(Self {
+            sys,
+            proc,
+            cross_proc_fs: proc_fs_may_be_crossed(table),
+        })
+    }
+}
+
+impl SysView for RealSys {
+    fn read_link(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let rel = OsStr::from_bytes(path.strip_prefix(b"/sys/")?);
+        let fd = open_name(self.sys.as_fd(), rel, WALK).ok()?;
+        Some(readlinkat(fd, "", Vec::new()).ok()?.into_bytes())
+    }
+
+    fn list_dir(&self, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let rel = OsStr::from_bytes(path.strip_prefix(b"/sys/")?);
+        let fd = openat2(
+            &self.sys,
+            rel,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            WALK,
+        )
+        .ok()?;
+        list_names(fd)
+    }
+
+    fn journals(&self) -> Option<Vec<Vec<u8>>> {
+        let step = if self.cross_proc_fs { CROSS } else { WALK };
+        let fs = openat2(
+            &self.proc,
+            "fs",
+            PROC_DIR | OFlags::NOFOLLOW,
+            Mode::empty(),
+            step,
+        )
+        .ok()?;
+        if magic_of(fs.as_fd()).ok()? != PROC_MAGIC {
+            return None;
+        }
+        let jbd2 = openat2(
+            &fs,
+            "jbd2",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            WALK,
+        )
+        .ok()?;
+        if magic_of(jbd2.as_fd()).ok()? != PROC_MAGIC {
+            return None;
+        }
+        list_names(jbd2)
+    }
+}
+
+fn list_names(fd: OwnedFd) -> Option<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    for entry in Dir::new(fd).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    Some(names)
+}
+
+fn open_name(dir: BorrowedFd<'_>, name: &OsStr, resolve: ResolveFlags) -> Result<OwnedFd, Errno> {
+    openat2(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        resolve,
+    )
+}
+
+fn walk_error(e: Errno, last: bool) -> NotifyError {
+    refuse(match e {
+        Errno::NOSYS => OLD_KERNEL,
+        Errno::LOOP => SYMLINK_ON_PATH,
+        Errno::NOENT if last => STATE_MISSING,
+        _ => ABOVE_UNREADABLE,
+    })
+}
+
+/// The checked state folder, open for directory sync.
+struct StateDir {
+    fd: OwnedFd,
+    mnt_id: u64,
+    dev: (u32, u32),
+    ino: u64,
+}
+
+fn open_state_dir(
+    state_dir: &Path,
+    table: &[Mount],
+    sys: &dyn SysView,
+    euid: u32,
+) -> Result<StateDir, NotifyError> {
+    check_path_text(state_dir)?;
+    let mut checked = ancestor_crossing_allowed(table, b"/", sys)?;
+    let mut cur = open(
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| refuse(ABOVE_UNREADABLE))?;
+    let mut s = seen(cur.as_fd())?;
+    landed_on(&checked, s.mnt_id, s.dev, magic_of(cur.as_fd())?)?;
+    check_passed_dir(s.uid, s.mode, euid)?;
+
+    let names = segments(state_dir.as_os_str());
+    let count = names.len();
+    if count == 0 {
+        return Err(refuse(STATE_MODE));
+    }
+    let mut text = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let last = i + 1 == count;
+        text.push(b'/');
+        text.extend_from_slice(name.as_bytes());
+        let (fd, crossed) = match open_name(cur.as_fd(), &name, WALK) {
+            Ok(fd) => {
+                let next = seen(fd.as_fd())?;
+                if next.mnt_id != s.mnt_id {
+                    return Err(NotifyError::NotLocalFilesystem);
+                }
+                s = next;
+                (fd, false)
+            }
+            Err(Errno::XDEV) => {
+                checked = if last {
+                    crossing_allowed(table, &text, sys)?
+                } else {
+                    ancestor_crossing_allowed(table, &text, sys)?
+                };
+                let fd = open_name(cur.as_fd(), &name, CROSS).map_err(|e| walk_error(e, last))?;
+                s = seen(fd.as_fd())?;
+                landed_on(&checked, s.mnt_id, s.dev, magic_of(fd.as_fd())?)?;
+                (fd, true)
+            }
+            Err(e) => return Err(walk_error(e, last)),
+        };
+        let kind = s.mode & S_IFMT;
+        if kind == S_IFLNK {
+            return Err(refuse(SYMLINK_ON_PATH));
+        }
+        if last {
+            check_state_dir_meta(kind == S_IFDIR, s.uid, s.mode, euid)?;
+            if !crossed {
+                check_state_mount(&checked, s.mnt_id, sys)?;
+            }
+        } else {
+            if kind != S_IFDIR {
+                return Err(refuse(ABOVE_UNREADABLE));
+            }
+            check_passed_dir(s.uid, s.mode, euid)?;
+        }
+        cur = fd;
+    }
+
+    let dir = StateDir {
+        fd: openat2(
+            cur,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            WALK,
+        )
+        .map_err(|_| refuse(ABOVE_UNREADABLE))?,
+        mnt_id: s.mnt_id,
+        dev: s.dev,
+        ino: s.ino,
+    };
+    let d = seen(dir.fd.as_fd())?;
+    if (d.mnt_id, d.dev, d.ino) != (dir.mnt_id, dir.dev, dir.ino) {
+        return Err(refuse(
+            "the state folder changed while it was being checked",
+        ));
+    }
+    Ok(dir)
+}
+
+const KEY_NOT_REGULAR: &str = "the key file is a symlink or not a regular file";
+
+fn key_probe_error(e: Errno) -> Result<Option<Seen>, NotifyError> {
+    Err(refuse(match e {
+        Errno::NOENT => return Ok(None),
+        Errno::XDEV => KEY_OTHER_FS,
+        Errno::LOOP => KEY_NOT_REGULAR,
+        _ => "cannot look at the key file",
+    }))
+}
+
+fn probe_key(dir: &StateDir) -> Result<Option<Seen>, NotifyError> {
+    match open_name(dir.fd.as_fd(), OsStr::new(KEY_FILE_NAME), WALK) {
+        Ok(fd) => seen(fd.as_fd()).map(Some),
+        Err(e) => key_probe_error(e),
+    }
+}
+
+const KEY_MODE: &str = "the key file must be readable and writable by its owner only (0600)";
+
+fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
+    let before = probe_key(dir)?.ok_or(refuse("cannot look at the key file"))?;
+    if before.mode & S_IFMT != S_IFREG {
+        return Err(refuse(KEY_NOT_REGULAR));
+    }
+    if before.mode & 0o7177 != 0 {
+        return Err(refuse(KEY_MODE));
+    }
+    let fd = openat2(
+        &dir.fd,
+        KEY_FILE_NAME,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )
+    .map_err(|e| {
+        refuse(if e == Errno::XDEV {
+            KEY_OTHER_FS
+        } else {
+            "cannot open the key file"
+        })
+    })?;
+    let after = seen(fd.as_fd())?;
+    if (after.mnt_id, after.ino) != (before.mnt_id, before.ino) || after.mode & S_IFMT != S_IFREG {
+        return Err(refuse("the key file changed while it was being opened"));
+    }
+    if (after.mnt_id, after.dev) != (dir.mnt_id, dir.dev) {
+        return Err(refuse(KEY_OTHER_FS));
+    }
+    if !owners_match(after.uid, euid) {
+        return Err(refuse(
+            "the key file does not belong to the user running Guard Dog",
+        ));
+    }
+    if after.mode & 0o7177 != 0 {
+        return Err(refuse(KEY_MODE));
+    }
+    let mut file = fs::File::from(fd);
+    // A fixed wiped buffer, never a growing string: 64 hex characters, an
+    // optional newline, and one byte more to notice a file that is too long.
+    let mut buf = Zeroizing::new([0u8; 66]);
+    let mut len = 0usize;
+    while len < buf.len() {
+        let room = buf
+            .get_mut(len..)
+            .ok_or(refuse("the key file is not text"))?;
+        match file.read(room) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(refuse("the key file is not text")),
+        }
+    }
+    let text = buf.get(..len).ok_or(refuse("the key file is not text"))?;
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let text = std::str::from_utf8(text).map_err(|_| refuse("the key file is not text"))?;
+    // Decoded once, into a wiped buffer; the text is never echoed.
+    let bytes = hex32_secret(text).map_err(|_| refuse("the key file does not hold a key"))?;
+    Keys::from_secret_bytes(&bytes).map_err(|_| refuse("the key file does not hold a valid key"))
+}
+
+fn remove_stale_temporaries(dir: &StateDir) {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(entries) = Dir::read_from(&dir.fd) else {
+        return;
+    };
+    for entry in entries.map_while(Result::ok) {
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if !is_temp_name(name) {
+            continue;
+        }
+        let Ok(fd) = open_name(dir.fd.as_fd(), name, WALK) else {
+            continue;
+        };
+        let Ok(s) = seen(fd.as_fd()) else {
+            continue;
+        };
+        if matches!(s.mode & S_IFMT, S_IFREG | S_IFLNK) && is_stale(s.mtime, now.as_secs()) {
+            let _ = unlinkat(&dir.fd, name, AtFlags::empty());
+        }
+    }
+}
+
+fn write_new(
+    dir: &StateDir,
+    name: &OsStr,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<(fs::File, Seen)> {
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = openat2(
+        &dir.fd,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+        WALK,
+    )
+    .map_err(io::Error::from)?;
+    let mut file = fs::File::from(fd);
+    let result = (|| {
+        fchmod(&file, mode)?;
+        let s = seen(file.as_fd()).map_err(io::Error::other)?;
+        if (s.mnt_id, s.dev) != (dir.mnt_id, dir.dev) {
+            return Err(io::Error::other("different filesystem"));
+        }
+        fill(&mut file)?;
+        Ok(s)
+    })();
+    match result {
+        Ok(s) => Ok((file, s)),
+        Err(e) => {
+            drop(file);
+            let _ = unlinkat(&dir.fd, name, AtFlags::empty());
+            Err(e)
+        }
+    }
+}
+
+fn create_temporary(
+    dir: &StateDir,
+    mut next_name: impl FnMut() -> Result<String, NotifyError>,
+    contents: &[u8],
+) -> Result<(OsString, fs::File, Seen), NotifyError> {
+    for _ in 0..4 {
+        let name = OsString::from(next_name()?);
+        match write_new(dir, &name, |file| {
+            file.write_all(contents)?;
+            file.sync_all()
+        }) {
+            Ok((file, s)) => return Ok((name, file, s)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    Err(refuse("cannot create the key file"))
+}
+
+fn verify_installed(dir: &StateDir, temp: &Seen) -> Result<(), NotifyError> {
+    fsync(&dir.fd).map_err(|_| refuse("cannot save the key file's folder entry"))?;
+    match probe_key(dir) {
+        Ok(Some(s))
+            if s.mode & S_IFMT == S_IFREG && (s.mnt_id, s.ino) == (temp.mnt_id, temp.ino) =>
+        {
+            Ok(())
+        }
+        _ => Err(refuse(DIR_CHANGED_INSTALL)),
+    }
+}
+
+fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn dumpability_error(_: Errno) -> NotifyError {
+    refuse("could not stop this process from being dumped")
+}
+
+pub(crate) fn load_or_create_with(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+) -> Result<Keys, NotifyError> {
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(dumpability_error)?;
+    check_path_text(state_dir)?;
+    let proc = open_proc()?;
+    let table = read_mount_table(proc.as_fd())?;
+    let sys = RealSys::open(proc, &table)?;
+    load_or_create_as(state_dir, entropy, euid(), &table, &sys)
+}
+
+fn load_or_create_as(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+    euid: u32,
+    table: &[Mount],
+    sys: &dyn SysView,
+) -> Result<Keys, NotifyError> {
+    let dir = open_state_dir(state_dir, table, sys, euid)?;
+    let exists = probe_key(&dir)?.is_some();
+    remove_stale_temporaries(&dir);
+    if exists {
+        return read_key(&dir, euid);
+    }
+    let keys = Keys::generate(entropy)?;
+    // Reserve 65 bytes up front so adding the newline never leaves an
+    // unwiped copy behind in a discarded allocation.
+    let mut line = Zeroizing::new(String::with_capacity(65));
+    line.push_str(&keys.secret_hex());
+    line.push('\n');
+    let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
+    let (temporary, _file, temp) = create_temporary(
+        &dir,
+        || {
+            entropy.fill(&mut suffix)?;
+            Ok(format!("{TEMP_PREFIX}{}", hex_encode(&suffix)))
+        },
+        line.as_bytes(),
+    )?;
+    // Install the complete, synced file without replacing another run's key.
+    let linked = linkat(
+        &dir.fd,
+        &temporary,
+        &dir.fd,
+        KEY_FILE_NAME,
+        AtFlags::empty(),
+    );
+    let installed = if linked.is_ok() {
+        let checked = statx(&dir.fd, KEY_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW, STAT_MASK)
+            .map_err(|_| refuse(DIR_CHANGED_INSTALL))
+            .and_then(Seen::from_statx)
+            .and_then(|s| {
+                check_new_link((dir.mnt_id, dir.dev), temp.ino, (s.mnt_id, s.dev, s.ino))
+            });
+        if checked.is_err() {
+            let _ = unlinkat(&dir.fd, KEY_FILE_NAME, AtFlags::empty());
+        }
+        checked.map_err(|_| refuse(DIR_CHANGED_INSTALL))
+    } else {
+        Ok(())
+    };
+    let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
+    installed?;
+    match linked {
+        Ok(()) => {
+            verify_installed(&dir, &temp)?;
+            Ok(keys)
+        }
+        Err(Errno::EXIST) => read_key(&dir, euid),
+        Err(_) => Err(refuse("cannot create the key file")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
+
+    use super::super::{
+        ABOVE_OPEN, STATE_NOT_DIR, ancestor_verdict, has_flag, key_mount_verdict, mounts_at,
+    };
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+
+    fn real() -> (Vec<Mount>, RealSys) {
+        let proc = open_proc().unwrap();
+        let table = read_mount_table(proc.as_fd()).unwrap();
+        let sys = RealSys::open(proc, &table).unwrap();
+        (table, sys)
+    }
+
+    fn state(p: &Path, uid: u32) -> Result<StateDir, NotifyError> {
+        let (table, sys) = real();
+        open_state_dir(p, &table, &sys, uid)
+    }
+
+    fn make_dir(path: &Path, mode: u32) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn loading_or_creating_a_key_leaves_the_process_not_dumpable() {
+        let dir = temp_dir("not-dumpable");
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy);
+        assert!(keys.is_ok(), "key store must open");
+        assert!(
+            matches!(
+                rustix::process::dumpable_behavior(),
+                Ok(rustix::process::DumpableBehavior::NotDumpable)
+            ),
+            "the process must be not dumpable while it holds the key"
+        );
+        assert!(
+            fs::remove_dir_all(&dir).is_ok(),
+            "must remove the test folder"
+        );
+    }
+
+    #[test]
+    fn the_mount_table_is_read_only_through_a_checked_proc_descriptor() {
+        let proc = open_proc().unwrap();
+        assert!(!read_mount_table(proc.as_fd()).unwrap().is_empty());
+
+        let dir = temp_dir("not-proc");
+        let fd = open(dir.as_path(), PROC_DIR, Mode::empty()).unwrap();
+        assert!(matches!(
+            read_mount_table(fd.as_fd()),
+            Err(NotifyError::NotLocalFilesystem)
+        ));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let me = openat2(
+            proc,
+            "self",
+            PROC_DIR,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+        )
+        .unwrap();
+        // NO_SYMLINKS alone refuses this trailing link.
+        assert!(
+            openat2(
+                &me,
+                "cwd",
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                WALK
+            )
+            .is_err()
+        );
+        let result = openat2(
+            me,
+            "cwd",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        );
+        // In nd_jump_link, the kernel checks NO_MAGICLINKS (ELOOP) before the
+        // BENEATH scope check (EXDEV), so ELOOP proves NO_MAGICLINKS refused it.
+        assert!(
+            matches!(result, Err(Errno::LOOP)),
+            "magic link must be refused by NO_MAGICLINKS"
+        );
+
+        assert_eq!(bootstrap_error(Errno::NOSYS), refuse(OLD_KERNEL));
+        assert_eq!(bootstrap_error(Errno::PERM), refuse(OPENAT2_BLOCKED));
+        assert_eq!(
+            bootstrap_error(Errno::ACCESS),
+            NotifyError::NotLocalFilesystem
+        );
+    }
+
+    #[test]
+    fn this_machines_temp_folder_is_on_a_disk_guard_dog_recognises() {
+        let dir = temp_dir("diag");
+        let result = state(&dir, euid());
+        fs::remove_dir_all(&dir).unwrap();
+        if let Err(err) = result {
+            let (table, sys) = real();
+            for (n, m) in table
+                .iter()
+                .filter(|m| dir.starts_with(OsStr::from_bytes(&m.mount_point)))
+                .enumerate()
+            {
+                eprintln!(
+                    "mount {n}: key={} ancestor={}",
+                    key_mount_verdict(m, &sys).code(),
+                    ancestor_verdict(m, &sys).code()
+                );
+            }
+            eprintln!(
+                "journals: {}",
+                sys.journals()
+                    .map_or_else(|| "unavailable".to_owned(), |j| j.len().to_string())
+            );
+            eprintln!("proc/fs crossed: {}", proc_fs_may_be_crossed(&table));
+            panic!("temp folder failed the key store check: {err}");
+        }
+    }
+
+    #[test]
+    fn any_symlink_on_the_way_to_the_state_folder_is_refused() {
+        let base = temp_dir("l2");
+        let real = base.join("real");
+        let dir = real.join("state");
+        make_dir(&real, 0o700);
+        make_dir(&dir, 0o700);
+        let open = base.join("open");
+        make_dir(&open, 0o777);
+        symlink(&real, open.join("l2")).unwrap();
+        symlink("open/l2", base.join("outer")).unwrap();
+        symlink("real", base.join("inner")).unwrap();
+        for link in ["outer", "inner"] {
+            assert_eq!(
+                load_or_create_with(&base.join(link).join("state"), &mut crate::OsEntropy)
+                    .unwrap_err(),
+                refuse(SYMLINK_ON_PATH)
+            );
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_above_that_others_can_write_is_refused() {
+        let base = temp_dir("anc");
+        let open = base.join("open");
+        let dir = open.join("state");
+        make_dir(&open, 0o777);
+        make_dir(&dir, 0o700);
+        assert_eq!(
+            load_or_create_with(&dir, &mut crate::OsEntropy).unwrap_err(),
+            refuse(ABOVE_OPEN)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(load_or_create_with(&dir, &mut crate::OsEntropy).is_ok());
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_missing_state_folder_gets_its_own_message() {
+        let base = temp_dir("missing");
+        fs::write(base.join("file"), b"x").unwrap();
+        for (name, message) in [
+            ("nope", STATE_MISSING),
+            ("file", STATE_NOT_DIR),
+            ("nope/deeper", ABOVE_UNREADABLE),
+        ] {
+            assert_eq!(
+                load_or_create_with(&base.join(name), &mut crate::OsEntropy).unwrap_err(),
+                refuse(message)
+            );
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_key_store_never_crosses_into_a_mount_it_does_not_trust() {
+        assert_eq!(
+            load_or_create_with(Path::new("/proc/self"), &mut crate::OsEntropy).unwrap_err(),
+            NotifyError::NotLocalFilesystem
+        );
+        let (table, _) = real();
+        if !matches!(mounts_at(&table, b"/dev").as_slice(), [m] if m.fstype == b"devtmpfs") {
+            eprintln!("skipped the shared-memory case: /dev is not a single devtmpfs mount");
+            return;
+        }
+        if !mounts_at(&table, b"/dev/shm")
+            .iter()
+            .any(|m| m.fstype == b"tmpfs" && m.dev.0 == 0)
+        {
+            eprintln!("skipped the shared-memory case: /dev/shm is not a tmpfs mount with major 0");
+            return;
+        }
+        let dir = Path::new("/dev/shm").join(format!("gd-notify-kf-{}-shm", std::process::id()));
+        if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+            eprintln!("skipped the shared-memory case: /dev/shm could not be written");
+            return;
+        }
+        let noswap = mounts_at(&table, b"/dev/shm")
+            .iter()
+            .all(|m| has_flag(&m.super_opts, b"noswap"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = load_or_create_with(&dir, &mut crate::OsEntropy);
+        let made_key = dir.join(KEY_FILE_NAME).is_file();
+        fs::remove_dir_all(&dir).unwrap();
+        if noswap {
+            assert!(
+                result.is_ok() && made_key,
+                "could not create the key in shared memory"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(NotifyError::NotLocalFilesystem)) && !made_key,
+                "shared memory without noswap must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dumpability_error_maps_to_a_fixed_refusal() {
+        assert!(matches!(
+            dumpability_error(Errno::PERM),
+            NotifyError::KeyFile("could not stop this process from being dumped")
+        ));
+    }
+
+    #[test]
+    fn walk_and_key_errors_map_to_fixed_refusals() {
+        for (errno, last, message) in [
+            (Errno::NOSYS, true, OLD_KERNEL),
+            (Errno::LOOP, false, SYMLINK_ON_PATH),
+            (Errno::NOENT, true, STATE_MISSING),
+            (Errno::NOENT, false, ABOVE_UNREADABLE),
+            (Errno::ACCESS, true, ABOVE_UNREADABLE),
+        ] {
+            assert_eq!(walk_error(errno, last), refuse(message));
+        }
+        assert!(matches!(key_probe_error(Errno::NOENT), Ok(None)));
+        assert!(matches!(
+            key_probe_error(Errno::XDEV),
+            Err(NotifyError::KeyFile(KEY_OTHER_FS))
+        ));
+        assert!(matches!(
+            key_probe_error(Errno::LOOP),
+            Err(NotifyError::KeyFile(
+                "the key file is a symlink or not a regular file"
+            ))
+        ));
+        assert!(matches!(
+            key_probe_error(Errno::ACCESS),
+            Err(NotifyError::KeyFile("cannot look at the key file"))
+        ));
+    }
+
+    #[test]
+    fn an_installed_key_must_be_the_temporarys_own_file() {
+        let path = temp_dir("installed");
+        let dir = state(&path, euid()).unwrap();
+        let (_file, temp) =
+            write_new(&dir, OsStr::new(KEY_FILE_NAME), |f| f.write_all(b"x")).unwrap();
+        assert_eq!(verify_installed(&dir, &temp), Ok(()));
+        assert_eq!(
+            verify_installed(
+                &dir,
+                &Seen {
+                    ino: temp.ino + 1,
+                    ..temp
+                }
+            ),
+            Err(refuse(DIR_CHANGED_INSTALL))
+        );
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_new_temporary_is_0600_and_on_the_folders_own_mount() {
+        let path = temp_dir("devmode");
+        let dir = state(&path, euid()).unwrap();
+        let (file, temp) = write_new(&dir, OsStr::new("f"), |f| f.write_all(b"x")).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!((temp.mnt_id, temp.dev), (dir.mnt_id, dir.dev));
+        let other = StateDir {
+            fd: dir.fd.try_clone().unwrap(),
+            mnt_id: dir.mnt_id + 1,
+            ..dir
+        };
+        let mut wrote = false;
+        let result = write_new(&other, OsStr::new("g"), |_| {
+            wrote = true;
+            Ok(())
+        });
+        assert!(result.is_err() && !wrote && !path.join("g").exists());
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_on_another_mount_than_its_folder_is_refused() {
+        let path = temp_dir("keydev");
+        let dir = state(&path, euid()).unwrap();
+        write_new(&dir, OsStr::new(KEY_FILE_NAME), |f| {
+            writeln!(f, "{}", "11".repeat(32))
+        })
+        .unwrap();
+        assert!(read_key(&dir, euid()).is_ok());
+        let other = StateDir {
+            fd: dir.fd.try_clone().unwrap(),
+            mnt_id: dir.mnt_id + 1,
+            ..dir
+        };
+        assert_eq!(read_key(&other, euid()).unwrap_err(), refuse(KEY_OTHER_FS));
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("gd-notify-kf-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir(&p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_symlinked_state_folder_is_refused_before_anything_is_written_in_its_target() {
+        let base = temp_dir("symlink");
+        // A target that cannot be written: if the owner probe ran first, the
+        // refusal would be "cannot write", not the symlink refusal.
+        let target = base.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+        let link = base.join("link");
+        symlink(&target, &link).unwrap();
+        let err = load_or_create_with(&link, &mut crate::OsEntropy).unwrap_err();
+        assert!(
+            matches!(err, NotifyError::KeyFile(m) if m.contains("symlink")),
+            "{err}"
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        // And a loose folder is refused for its mode, again before any write.
+        let loose = base.join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = load_or_create_with(&loose, &mut crate::OsEntropy).unwrap_err();
+        assert!(matches!(err, NotifyError::KeyFile(m) if m.contains("0700")));
+        assert_eq!(fs::read_dir(&loose).unwrap().count(), 0);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_that_looks_like_a_folder_by_its_spelling_is_refused() {
+        let base = temp_dir("spell");
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let a = base.join("a");
+        fs::create_dir(&a).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, a.join("link")).unwrap();
+        let shown = base.display().to_string();
+        for bad in [
+            format!("{shown}/link/"),
+            format!("{shown}/link/."),
+            format!("{shown}/a/./link"),
+        ] {
+            let err = load_or_create_with(Path::new(&bad), &mut crate::OsEntropy).unwrap_err();
+            assert!(
+                matches!(err, NotifyError::KeyFile(m) if m.contains("absolute path")),
+                "{err}"
+            );
+        }
+        // Nothing was written in the folder behind the link.
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_above_owned_by_another_user_is_refused() {
+        let dir = temp_dir("anc2");
+        let euid = euid();
+        // As root every folder here is root's own, so there is no "other user".
+        if euid == 0 {
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        // `dir` is the folder that "belongs to another user": the injected user
+        // id is not ours, and the only folders above `inner` that are not root's
+        // are `dir` and whatever holds it, so this never depends on TMPDIR
+        // (a root-owned sticky /tmp passes, then `dir` is refused).
+        let inner = dir.join("inner");
+        fs::create_dir(&inner).unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = state(&inner, euid + 1).err().unwrap();
+        assert!(
+            matches!(err, NotifyError::KeyFile(m) if m.contains("belongs to another user")),
+            "{err}"
+        );
+        assert!(state(&inner, euid).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_key_file_behind() {
+        let dir = temp_dir("partial");
+        let path = dir.join(KEY_FILE_NAME);
+        let result = write_new(
+            &state(&dir, euid()).unwrap(),
+            OsStr::new(KEY_FILE_NAME),
+            |file| {
+                file.write_all(b"half a ke")?;
+                Err(io::Error::other("disk full"))
+            },
+        );
+        assert!(result.is_err());
+        assert!(!path.exists(), "a partial key file was left");
+        // And the next run can create one normally.
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
+        assert_eq!(keys.public_hex().unwrap().len(), 64);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_sync_is_also_cleaned_up() {
+        let dir = temp_dir("sync");
+        let path = dir.join(KEY_FILE_NAME);
+        assert!(
+            write_new(
+                &state(&dir, euid()).unwrap(),
+                OsStr::new(KEY_FILE_NAME),
+                |_| Err(io::Error::other("sync failed"))
+            )
+            .is_err()
+        );
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_first_uses_at_once_end_with_the_same_key_and_no_empty_file() {
+        for round in 0..20 {
+            let dir = temp_dir(&format!("race{round}"));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        load_or_create_with(&dir, &mut crate::OsEntropy)
+                            .unwrap()
+                            .public_hex()
+                            .unwrap()
+                    })
+                })
+                .collect();
+            let seen: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(seen.iter().all(|k| k == &seen[0]), "different keys");
+            let path = dir.join(KEY_FILE_NAME);
+            assert_eq!(fs::metadata(&path).unwrap().len(), 65, "not a whole key");
+            // The key on disk is the one every caller got, and nothing else is left.
+            assert_eq!(
+                read_key(&state(&dir, euid()).unwrap(), euid())
+                    .unwrap()
+                    .public_hex()
+                    .unwrap(),
+                seen[0]
+            );
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names.len(), 1, "{names:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stale_temporary_from_a_killed_run_is_removed_and_never_read_as_the_key() {
+        let dir = temp_dir("stale");
+        let stale = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
+        // A complete, valid-looking key in a temporary: it must not become the key.
+        fs::write(&stale, format!("{}\n", "1f".repeat(32))).unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let keys = load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
+        assert_ne!(
+            keys.public_hex().unwrap(),
+            Keys::from_secret_hex(&"1f".repeat(32))
+                .unwrap()
+                .public_hex()
+                .unwrap()
+        );
+        assert!(!stale.exists(), "the stale temporary was left");
+        assert!(dir.join(KEY_FILE_NAME).exists());
+        // A fresh temporary (a live run's) is left alone.
+        let fresh = dir.join(format!("{TEMP_PREFIX}fedcba9876543210"));
+        fs::write(&fresh, b"x").unwrap();
+        remove_stale_temporaries(&state(&dir, euid()).unwrap());
+        assert!(fresh.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_that_is_too_long_or_not_hex_is_refused_from_the_fixed_buffer() {
+        let dir = temp_dir("fixed");
+        let euid = euid();
+        let checked = state(&dir, euid).unwrap();
+        let path = dir.join(KEY_FILE_NAME);
+        for body in [
+            "1f".repeat(32) + "\n\n",
+            "1f".repeat(33),
+            "1f".repeat(1000),
+            "zz".repeat(32),
+            String::new(),
+        ] {
+            fs::write(&path, &body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_key(&checked, euid).is_err());
+        }
+        // With and without the final newline, a good key is read.
+        for body in ["1f".repeat(32), "1f".repeat(32) + "\n"] {
+            fs::write(&path, &body).unwrap();
+            assert!(read_key(&checked, euid).is_ok());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_or_folder_of_another_user_is_refused_on_the_read_path() {
+        let dir = temp_dir("owner");
+        let euid = euid();
+        let (table, sys) = real();
+        load_or_create_with(&dir, &mut crate::OsEntropy).unwrap();
+        let checked = state(&dir, euid).unwrap();
+        // Same user: read back fine, through the real read path.
+        assert!(read_key(&checked, euid).is_ok());
+        assert!(load_or_create_as(&dir, &mut crate::OsEntropy, euid, &table, &sys).is_ok());
+        // Someone else is "the user": the existing key file is refused ...
+        let other = euid + 1;
+        assert!(matches!(
+            read_key(&checked, other),
+            Err(NotifyError::KeyFile(m)) if m.contains("does not belong")
+        ));
+        // ... and so is the whole load, because the folder is not theirs either.
+        assert!(matches!(
+            load_or_create_as(&dir, &mut crate::OsEntropy, other, &table, &sys),
+            Err(NotifyError::KeyFile(_))
+        ));
+        assert!(owners_match(euid, euid) && !owners_match(0, 501));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_guard_dogs_exact_temporary_name_is_ever_cleaned_up() {
+        let dir = temp_dir("tempname");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let make = |name: String| {
+            let p = dir.join(name);
+            fs::write(&p, b"x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            p
+        };
+        let mine = make(format!("{TEMP_PREFIX}0123456789abcdef"));
+        let others = [
+            make(format!("{TEMP_PREFIX}backup")),
+            make(format!("{TEMP_PREFIX}0123456789abcde")),
+            make(format!("{TEMP_PREFIX}0123456789abcdef0")),
+            make(format!("{TEMP_PREFIX}ABCDEF0123456789")),
+            make(format!("{TEMP_PREFIX}0123456789abcdeg")),
+            make(TEMP_PREFIX.to_owned()),
+            make(format!("x{TEMP_PREFIX}0123456789abcdef")),
+        ];
+        remove_stale_temporaries(&state(&dir, euid()).unwrap());
+        assert!(!mine.exists(), "Guard Dog's own old temporary was left");
+        for p in &others {
+            assert!(p.exists(), "removed a file that is not ours");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_hard_link_to_an_installed_key_is_removed_on_the_read_path() {
+        let dir = temp_dir("hardlink");
+        let k = load_or_create_with(&dir, &mut crate::OsEntropy)
+            .unwrap()
+            .public_hex()
+            .unwrap();
+        let crashed = dir.join(format!("{TEMP_PREFIX}00ff00ff00ff00ff"));
+        fs::hard_link(dir.join(KEY_FILE_NAME), &crashed).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&crashed)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let again = load_or_create_with(&dir, &mut crate::OsEntropy)
+            .unwrap()
+            .public_hex()
+            .unwrap();
+        assert!(again == k, "a different key was returned");
+        assert!(!crashed.exists(), "the stale name was left");
+        let meta = fs::metadata(dir.join(KEY_FILE_NAME)).unwrap();
+        assert_eq!(meta.nlink(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_skipped() {
+        let dir = temp_dir("taken");
+        let aa = dir.join(format!("{TEMP_PREFIX}aa"));
+        fs::write(&aa, "x").unwrap();
+        let mut names = ["aa", "bb"].into_iter();
+        let checked = state(&dir, euid()).unwrap();
+        let (name, _file, _) = create_temporary(
+            &checked,
+            || Ok(format!("{TEMP_PREFIX}{}", names.next().unwrap())),
+            b"contents",
+        )
+        .unwrap();
+        assert_eq!(name, OsStr::new(&format!("{TEMP_PREFIX}bb")));
+        let path = dir.join(name);
+        assert_eq!(fs::read_to_string(&aa).unwrap(), "x");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "contents");
+        // Four collisions in a row give up.
+        let result = create_temporary(&checked, || Ok(format!("{TEMP_PREFIX}aa")), b"y");
+        assert!(result.is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
