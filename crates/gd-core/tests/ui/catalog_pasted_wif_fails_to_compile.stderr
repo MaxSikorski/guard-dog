@@ -1,0 +1,9 @@
+error[E0080]: evaluation panicked: credential-shaped line
+  --> tests/ui/catalog_pasted_wif_fails_to_compile.rs:10:15
+   |
+10 |   const _: () = assert!(
+   |  _______________^
+11 | |     gd_core::catalog::raw_credential_line(TEXT) == 0,
+12 | |     "credential-shaped line"
+13 | | );
+   | |_^ evaluation of `_` failed here

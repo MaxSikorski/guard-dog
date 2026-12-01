@@ -28,7 +28,13 @@ port = 18443
 proto = "tcp"
 what = "RPC (regtest, lab only)"
 exposure = "never-public"
-source = "lab/compose.yml"
+source = "https://github.com/bitcoin/bitcoin/blob/v32.1/src/chainparamsbase.cpp"
+
+[[recognize.probes]]
+kind = "rpc"
+method = "getnetworkinfo"
+field = "subversion"
+match = '^/Satoshi:(?:0\.[0-9]+|2[2-9]|[3-9][0-9]|[1-9][0-9]{2,})(?:\.[0-9A-Za-z.]*)?(?:\([^/]*\))?/$'
 
 [version]
 source = "rpc"
@@ -65,12 +71,13 @@ sources = [
   "https://github.com/bitcoin/bitcoin/blob/master/SECURITY.md",
 ]
 todo = [
-  "licence: the lab comment says MIT; confirm against the upstream COPYING file",
+  "licence: the lab comment says (MIT); confirm against the upstream COPYING file",
   "images: docker.io/bitcoin/bitcoin is an unofficial build by a third party (willcl-ark/bitcoin-core-docker); Bitcoin Core publishes no image",
   "release_feed: confirm Core publishes through GitHub releases (the release assets list is empty)",
-  "ports: the real RPC and P2P defaults are not recorded in the repo; 18443 is the lab's regtest RPC port only, so no version.endpoint_port is set",
+  "ports: the real RPC and P2P defaults are not recorded in the repo; 18443 is the regtest RPC default (cited from upstream chainparamsbase.cpp at v32.1, since the lab compose file names no listen setting for it), so no version.endpoint_port is set",
   "units: RaspiBlitz and myNode systemd unit names",
   "regex: the pre-22 (0.x.y) form is matched but has no recorded reply; release candidates do not show in the subversion and are not read",
+  "identity: a fork that keeps the /Satoshi: name and Bitcoin Core's own release numbering (0.x, or 22 and later) cannot be told from Bitcoin Core by its subversion alone",
   "signing.min_signatures: how many Guix attestations make a release trustworthy",
   "signing.keys: the two release-contact fingerprints in SECURITY.md",
   "platform_map: app ids on UmbrelOS, StartOS, RaspiBlitz and myNode",
