@@ -95,6 +95,19 @@ jobs:
           fetch-depth: 2
       - id: scope
         uses: ./.github/actions/changed-scope
+      # The build embeds every catalog file with include_str!, which follows a
+      # symlink. Only plain files may sit in catalog/ (no symlink, folder,
+      # device or pipe), so a catalog change can't pull another file into the
+      # binary. Runs on every PR, docs-only ones too; it needs no toolchain.
+      - name: catalog/ holds only regular files
+        run: |
+          set -euo pipefail
+          odd=$(find catalog -mindepth 1 ! -type f -print | wc -l)
+          if [ "${odd}" -ne 0 ]; then
+            echo "catalog/ has ${odd} entries that are not regular files."
+            exit 1
+          fi
+          echo "catalog/ holds only regular files."
       - name: Install the pinned toolchain
         if: steps.scope.outputs.rust == 'true'
         timeout-minutes: 10
