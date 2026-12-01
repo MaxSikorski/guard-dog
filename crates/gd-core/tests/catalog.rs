@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 
 use gd_core::Untrusted;
@@ -487,7 +487,21 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
         {
             return Err(format!("{id}: version.call does not match recording #{n}"));
         }
-        let (proof, key) = match e.version_call().source() {
+        // The version reply comes from the recorded file, read at the field the loaded entry
+        // names; the manifest's `raw` is only compared with it, never read as the reply.
+        let field = e.version_call().call().field();
+        let (_, vfile, venvelope) = RECORDED_VERSIONS
+            .iter()
+            .find(|(owner, _, _)| *owner == id)
+            .ok_or(format!(
+                "recording {n} ({id}): no recorded version reply file"
+            ))?;
+        let document = recorded_document_at(&root(), vfile)
+            .map_err(|_| format!("{id}: recording {n}: could not read the version reply"))?;
+        let reply = reply_field(&document, venvelope, field).ok_or(format!(
+            "{id}: recording {n}: version.call.field has no string value in the recorded reply"
+        ))?;
+        let version = match e.version_call().source() {
             Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
                 let missing = || {
                     format!(
@@ -498,17 +512,35 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                     .iter()
                     .find(|(owner, _, _)| *owner == id)
                     .ok_or_else(missing)?;
+                let same_response = e.version_call().source() == Source::Nip11;
+                if same_response && (file, envelope) != (vfile, venvelope) {
+                    return Err(format!(
+                        "{id}: recording {n}: NIP-11 fields use different replies"
+                    ));
+                }
                 let replies = e
                     .identity_probes()
                     .iter()
-                    .map(|probe| recorded_reply(file, envelope, probe.field()))
+                    .map(|probe| {
+                        if same_response {
+                            reply_field(&document, envelope, probe.field())
+                        } else {
+                            recorded_reply(file, envelope, probe.field())
+                        }
+                    })
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(missing)?;
                 let key = ep();
-                let ReplyMatch::Read(proof) = e.identify_endpoint(&key, &replies) else {
-                    return Err(missing());
-                };
-                (proof, key)
+                if same_response {
+                    let (identity, version) = e.identify_endpoint_and_read(&key, &replies, &reply);
+                    version.filter(|_| identity.is_read()).ok_or_else(missing)?
+                } else {
+                    let proof = e
+                        .identify_endpoint(&key, &replies)
+                        .read()
+                        .ok_or_else(missing)?;
+                    proof.read_version(&key, &reply)
+                }
             }
             Source::ImageLabel | Source::Cli => {
                 let missing =
@@ -527,7 +559,7 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                 let ReplyMatch::Read(proof) = e.identify_image(&key, &u(image)) else {
                     return Err(missing());
                 };
-                (proof, key)
+                proof.read_version(&key, &reply)
             }
             Source::PlatformManifest => {
                 return Err(format!(
@@ -535,24 +567,12 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                 ));
             }
         };
-        // The version reply comes from the recorded file, read at the field the loaded entry
-        // names; the manifest's `raw` is only compared with it, never read as the reply.
-        let field = e.version_call().call().field();
-        let (_, vfile, venvelope) = RECORDED_VERSIONS
-            .iter()
-            .find(|(owner, _, _)| *owner == id)
-            .ok_or(format!(
-                "recording {n} ({id}): no recorded version reply file"
-            ))?;
-        let reply = recorded_reply(vfile, venvelope, field).ok_or(format!(
-            "{id}: recording {n}: version.call.field has no string value in the recorded reply"
-        ))?;
         if reply.expose_untrusted() != &r.raw {
             return Err(format!(
                 "{id}: recording {n}: version.call.field in the recorded reply differs from the manifest's reported value"
             ));
         }
-        if proof.read_version(&key, &reply) != VersionMatch::Read(r.version.as_str()) {
+        if version != VersionMatch::Read(r.version.as_str()) {
             // Never the reply or the versions: only the service and the id.
             return Err(format!(
                 "{id}: the loaded entry on the recording {n} reply does not give the version the lab recorded"
@@ -2652,51 +2672,85 @@ fn ck() -> EndpointKey {
 
 /// The key of the one endpoint the tests observe.
 fn ep() -> EndpointKey {
-    EndpointKey::new("host-a.test", 7777, "host-a.test")
+    EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 7777)), "host-a.test")
+}
+
+#[test]
+fn round_28_nip11_reads_come_from_one_response() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let key = ep();
+    let software = [u("git+https://github.com/hoytech/strfry.git")];
+    let version = u("1.1.2");
+    let ReplyMatch::Read(proof) = fry.identify_endpoint(&key, &software) else {
+        panic!("case 0: identity proof");
+    };
+    assert!(
+        proof.read_version(&key, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 0: version read"
+    );
+    let (identity, read) = fry.identify_endpoint_and_read(&key, &software, &version);
+    assert!(identity.is_read(), "case 1: identity");
+    assert!(
+        read == Some(VersionMatch::Read("1.1.2")),
+        "case 1: version read"
+    );
+    let (identity, read) = fry.identify_endpoint_and_read(&key, &[u("other-relay")], &version);
+    assert!(matches!(identity, ReplyMatch::NoMatch), "case 2: identity");
+    assert!(read.is_none(), "case 2: version read");
+    let lnd = cat.get("lnd").expect("case 3: entry");
+    let (identity, read) = lnd.identify_endpoint_and_read(&key, &[u("SERVER_ACTIVE")], &version);
+    assert!(identity.is_read(), "case 3: identity");
+    assert!(
+        read == Some(VersionMatch::Unreadable(Unreadable::MissingEvidence)),
+        "case 3: version read"
+    );
 }
 
 #[test]
 fn endpoint_keys_keep_ipv6_zone_ids_exact() {
-    // Codex catalog r9 MEDIUM 1: a zone id (an interface name) is case-sensitive.
-    let key = |h: &str| EndpointKey::new(h, 7777, "relay.test");
+    let peer = "[2001:db8::1]:7777"
+        .parse::<SocketAddr>()
+        .expect("case 0: peer");
+    let key = |authority| EndpointKey::new(peer, authority);
     assert!(
-        key("fe80::1%labA") != key("fe80::1%laba"),
-        "zone ids were case folded"
+        key("2001:db8::1%labA") != key("2001:db8::1%laba"),
+        "case 0: authority"
     );
     assert!(
-        key("[fe80::1%labA]") != key("[fe80::1%laba]"),
-        "bracketed zone ids were case folded"
-    );
-    // Controls: the address and a DNS name fold, the zone does not.
-    assert!(key("FE80::1%labA") == key("fe80::1%labA"));
-    assert!(key("[FE80::1%labA]") == key("fe80::1%labA"));
-    assert!(
-        EndpointKey::new("Example.COM", 443, "relay.test")
-            == EndpointKey::new("example.com", 443, "relay.test")
+        key("[2001:db8::1%labA]") != key("[2001:db8::1%laba]"),
+        "case 1: authority"
     );
     assert!(
-        EndpointKey::new("example.com", 443, "relay.test")
-            != EndpointKey::new("example.com", 444, "relay.test")
+        key("[2001:0DB8:0::1%labA]") == key("2001:db8::1%labA"),
+        "case 2: authority"
     );
-    // IPv4-mapped IPv6: today's behaviour, pinned so it cannot drift.
-    assert!(key("::FFFF:127.0.0.1") == key("::ffff:127.0.0.1"));
-    assert!(key("::ffff:127.0.0.1") != key("127.0.0.1"));
-    // The reported scenario: a strfry proof made for the `labA` endpoint does not read
-    // a reply from the `laba` endpoint.
-    let cat = catalog::embedded().unwrap();
-    let fry = cat.get("strfry").unwrap();
-    let a = key("fe80::1%labA");
-    let b = key("fe80::1%laba");
-    let ReplyMatch::Read(proof) =
-        fry.identify_endpoint(&a, &[u("git+https://github.com/hoytech/strfry.git")])
-    else {
-        panic!("strfry was not identified");
+    assert!(key("Relay.TEST") == key("relay.test"), "case 3: authority");
+    assert!(
+        key("::FFFF:192.0.2.10") == key("::ffff:192.0.2.10"),
+        "case 4: authority"
+    );
+    assert!(
+        key("::ffff:192.0.2.10") != key("192.0.2.10"),
+        "case 5: authority"
+    );
+
+    let expanded = "[2001:0db8:0::1]:7777".parse().expect("case 6: peer");
+    assert!(
+        key("relay.test") == EndpointKey::new(expanded, "relay.test"),
+        "case 6: peer"
+    );
+    let ip = "2001:db8::1".parse().expect("case 7: peer");
+    let scoped = |scope| {
+        EndpointKey::new(
+            SocketAddr::from(SocketAddrV6::new(ip, 7777, 0, scope)),
+            "relay.test",
+        )
     };
-    assert!(proof.read_version(&a, &u("1.1.2")).read().is_some());
+    assert!(scoped(1) != scoped(2), "case 7: peer scope");
     assert!(
-        proof.read_version(&b, &u("1.1.2"))
-            == VersionMatch::Unreadable(Unreadable::MissingEvidence),
-        "a proof for one zone read a reply from another"
+        scoped(0) == key("relay.test") && scoped(0) != scoped(1),
+        "case 8: peer scope"
     );
 }
 
@@ -2717,10 +2771,16 @@ fn identity_comes_before_the_version() {
         fry.identify_endpoint(&ep(), &[u("other-relay")]),
         ReplyMatch::NoMatch
     ));
-    let id = identified(fry, "git+https://github.com/hoytech/strfry.git");
-    assert_eq!(
-        id.read_version(&ep(), &u("1.1.2")),
-        VersionMatch::Read("1.1.2")
+    let version = u("1.1.2");
+    let (identity, read) = fry.identify_endpoint_and_read(
+        &ep(),
+        &[u("git+https://github.com/hoytech/strfry.git")],
+        &version,
+    );
+    let id = identity.read().expect("case 0: identity");
+    assert!(
+        read == Some(VersionMatch::Read("1.1.2")),
+        "case 0: version read"
     );
     assert_eq!(id.entry().id(), "strfry");
     assert_eq!(id.by(), IdentifiedBy::Probes);
@@ -2939,13 +2999,18 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
             .iter()
             .find(|(i, _)| *i == e.id())
             .unwrap_or_else(|| panic!("{}: add its identity reply to IDENTITY_REPLIES", e.id()));
-        let id = identified(e, reply);
         let long = format!("{}{}", "1".repeat(MAX_REPLY), ".0.0");
-        assert_eq!(
-            id.read_version(&ep(), &u(&long)),
-            VersionMatch::Unreadable(Unreadable::TooLong),
-            "{}",
-            e.id()
+        let version = u(&long);
+        let read = if e.version_call().source() == Source::Nip11 {
+            let (identity, read) = e.identify_endpoint_and_read(&ep(), &[u(reply)], &version);
+            assert!(identity.is_read(), "case 0: identity");
+            read
+        } else {
+            Some(identified(e, reply).read_version(&ep(), &version))
+        };
+        assert!(
+            read == Some(VersionMatch::Unreadable(Unreadable::TooLong)),
+            "case 0: version read"
         );
         seen.push(e.id());
     }
@@ -4149,16 +4214,28 @@ fn recorded_reply_at(
     envelope: &str,
     field: &str,
 ) -> Result<Option<Untrusted<String>>, String> {
+    Ok(reply_field(
+        &recorded_document_at(root, file)?,
+        envelope,
+        field,
+    ))
+}
+
+fn recorded_document_at(root: &Path, file: &str) -> Result<serde_json::Value, String> {
     let path = reply_path(root, file)?;
     let text = fs::read_to_string(path).map_err(|_| "could not read a recorded reply")?;
-    let mut v = parse_json(&text, "a recorded reply")?;
+    parse_json(&text, "a recorded reply")
+}
+
+fn reply_field(
+    mut v: &serde_json::Value,
+    envelope: &str,
+    field: &str,
+) -> Option<Untrusted<String>> {
     for part in format!("{envelope}{field}").split('.') {
-        let Some(next) = v.get_mut(part) else {
-            return Ok(None);
-        };
-        v = next.take();
+        v = v.get(part)?;
     }
-    Ok(v.as_str().map(u))
+    v.as_str().map(u)
 }
 
 #[test]
@@ -4180,15 +4257,31 @@ fn probes_read_the_recorded_replies() {
         let e = cat.get(id).unwrap();
         let missing = format!("{id}: the recorded reply has no field named by the catalog");
         let probe_field = e.identity_probes()[0].field();
-        let probe_reply = recorded_reply(probe_file, envelope, probe_field).expect(&missing);
-        let version_reply = recorded_reply(version_file, envelope, e.version_call().call().field())
-            .expect(&missing);
-        let proof = match e.identify_endpoint(&ep(), std::slice::from_ref(&probe_reply)) {
-            ReplyMatch::Read(i) => i,
-            _ => panic!("{id}: the recorded probe reply did not identify the product"),
+        let key = ep();
+        let version_field = e.version_call().call().field();
+        let version = if e.version_call().source() == Source::Nip11 {
+            let document = recorded_document_at(&root(), probe_file)
+                .unwrap_or_else(|_| panic!("case 0: recorded reply"));
+            let probe_reply = reply_field(&document, envelope, probe_field).expect(&missing);
+            let version_reply = reply_field(&document, envelope, version_field).expect(&missing);
+            let (identity, version) =
+                e.identify_endpoint_and_read(&key, &[probe_reply], &version_reply);
+            assert!(identity.is_read(), "case 0: identity");
+            version == Some(VersionMatch::Read(expected))
+        } else {
+            let probe_reply = recorded_reply(probe_file, envelope, probe_field).expect(&missing);
+            let version_reply =
+                recorded_reply(version_file, envelope, version_field).expect(&missing);
+            let proof = e
+                .identify_endpoint(&key, &[probe_reply])
+                .read()
+                .unwrap_or_else(|| {
+                    panic!("{id}: the recorded probe reply did not identify the product")
+                });
+            proof.read_version(&key, &version_reply) == VersionMatch::Read(expected)
         };
         assert!(
-            proof.read_version(&ep(), &version_reply) == VersionMatch::Read(expected),
+            version,
             "{id}: the recorded version reply did not give the expected version"
         );
         let manifest = rec.iter().find(|r| r.id == id).unwrap();
@@ -4414,28 +4507,31 @@ fn round_21_only_core_release_numbers_identify_bitcoin_core() {
 fn identity_is_bound_to_one_observation() {
     // Opus r3 LOW 3 and Codex r3 MED 2: proof from one endpoint is not used for another's reply.
     let cat = catalog::embedded().unwrap();
-    let fry = cat.get("strfry").unwrap();
-    let a = EndpointKey::new("relay-a.test", 7777, "relay.test");
-    let b = EndpointKey::new("relay-b.test", 7777, "relay.test");
-    assert!(a == EndpointKey::new("RELAY-A.test", 7777, "relay.test"));
-    assert!(a != b);
-    assert!(a != EndpointKey::new("relay-a.test", 7778, "relay.test"));
-    let proof = match fry.identify_endpoint(&a, &[u("git+https://github.com/hoytech/strfry.git")]) {
-        ReplyMatch::Read(i) => i,
-        other => panic!("{other:?}"),
+    let lnd = cat.get("lnd").expect("case 0: entry");
+    let key =
+        |last, port| EndpointKey::new(SocketAddr::from(([192, 0, 2, last], port)), "node.test");
+    let a = key(10, 10009);
+    let b = key(11, 10009);
+    assert!(a != b, "case 0: peer");
+    assert!(a != key(10, 10010), "case 1: peer port");
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[u("SERVER_ACTIVE")]) else {
+        panic!("case 0: identity proof");
     };
-    // B reports other software; A's proof with B's key (and B's reply) is not a read.
-    assert!(matches!(
-        fry.identify_endpoint(&b, &[u("other-relay")]),
-        ReplyMatch::NoMatch
-    ));
-    assert_eq!(
-        proof.read_version(&b, &u("1.1.2")),
-        VersionMatch::Unreadable(Unreadable::MissingEvidence)
+    assert!(
+        matches!(
+            lnd.identify_endpoint(&b, &[u("other-service")]),
+            ReplyMatch::NoMatch
+        ),
+        "case 1: identity"
     );
-    assert_eq!(
-        proof.read_version(&a, &u("1.1.2")),
-        VersionMatch::Read("1.1.2")
+    let version = u("0.21.6-beta");
+    assert!(
+        proof.read_version(&b, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 1: version read"
+    );
+    assert!(
+        proof.read_version(&a, &version) == VersionMatch::Read("0.21.6-beta"),
+        "case 0: version read"
     );
     // The key shows nothing of its contents.
     assert_eq!(format!("{a:?}"), "EndpointKey(..)");
@@ -4476,7 +4572,7 @@ fn identity_is_bound_to_one_observation() {
         ReplyMatch::Unreadable(Unreadable::MissingEvidence)
     ));
     assert!(matches!(
-        fry.identify_endpoint(&ka, &[u("git+https://github.com/hoytech/strfry.git")]),
+        lnd.identify_endpoint(&ka, &[u("SERVER_ACTIVE")]),
         ReplyMatch::Unreadable(Unreadable::MissingEvidence)
     ));
     // A container key needs a runtime slug and a well-formed id.
@@ -4514,14 +4610,18 @@ fn identity_is_bound_to_one_observation() {
 #[test]
 fn round_26_network_keys_differ_by_connected_peer() {
     let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
-    let fry = cat.get("strfry").expect("case 0: entry");
-    let probe = recorded_reply("strfry/nip11.json", "", fry.identity_probes()[0].field())
+    let lnd = cat.get("lnd").expect("case 0: entry");
+    let probe = recorded_reply("lnd/state.json", "", lnd.identity_probes()[0].field())
         .expect("case 0: probe reply");
-    let version = recorded_reply("strfry/nip11.json", "", fry.version_call().call().field())
-        .expect("case 0: version reply");
-    let a = EndpointKey::new("192.0.2.10", 7777, "relay.test");
-    let b = EndpointKey::new("192.0.2.11", 7777, "relay.test");
-    let ReplyMatch::Read(proof) = fry.identify_endpoint(&a, &[probe]) else {
+    let version = recorded_reply(
+        "lnd/versioner-version.json",
+        "",
+        lnd.version_call().call().field(),
+    )
+    .expect("case 0: version reply");
+    let a = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "relay.test");
+    let b = EndpointKey::new(SocketAddr::from(([192, 0, 2, 11], 10009)), "relay.test");
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[probe]) else {
         panic!("case 0: identity proof");
     };
     assert!(
@@ -4533,19 +4633,26 @@ fn round_26_network_keys_differ_by_connected_peer() {
 #[test]
 fn round_27_network_keys_bind_the_requested_authority() {
     let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
-    let fry = cat.get("strfry").expect("case 0: entry");
-    let probe = recorded_reply("strfry/nip11.json", "", fry.identity_probes()[0].field())
+    let lnd = cat.get("lnd").expect("case 0: entry");
+    let probe = recorded_reply("lnd/state.json", "", lnd.identity_probes()[0].field())
         .expect("case 0: probe reply");
-    let version = recorded_reply("strfry/nip11.json", "", fry.version_call().call().field())
-        .expect("case 0: version reply");
-    let a = EndpointKey::new("192.0.2.10", 7777, "a.test");
-    let b = EndpointKey::new("192.0.2.10", 7777, "b.test");
-    let ReplyMatch::Read(proof) = fry.identify_endpoint(&a, &[probe]) else {
+    let version = recorded_reply(
+        "lnd/versioner-version.json",
+        "",
+        lnd.version_call().call().field(),
+    )
+    .expect("case 0: version reply");
+    let a = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "a.test");
+    let b = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "b.test");
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[probe]) else {
         panic!("case 0: identity proof");
     };
     assert!(
         matches!(
-            proof.read_version(&EndpointKey::new("192.0.2.10", 7777, "a.test"), &version),
+            proof.read_version(
+                &EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "a.test"),
+                &version
+            ),
             VersionMatch::Read(..)
         ),
         "case 0: version read"
@@ -4555,7 +4662,7 @@ fn round_27_network_keys_bind_the_requested_authority() {
         "case 1: version read"
     );
     assert!(
-        a == EndpointKey::new("192.0.2.10", 7777, "A.TEST"),
+        a == EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "A.TEST"),
         "case 2: key comparison"
     );
 }
@@ -5290,13 +5397,44 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
         VersionMatch::Unreadable(Unreadable::NotAVersion)
     );
     // strfry is in PLAIN_VERSION_OK: its bare version is read.
-    let fry = identified(
-        cat.get("strfry").unwrap(),
-        "git+https://github.com/hoytech/strfry.git",
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let version = u("1.1.2");
+    let (identity, read) = fry.identify_endpoint_and_read(
+        &ep(),
+        &[u("git+https://github.com/hoytech/strfry.git")],
+        &version,
     );
-    assert_eq!(
-        fry.read_version(&ep(), &u("1.1.2")),
-        VersionMatch::Read("1.1.2")
+    assert!(identity.is_read(), "case 0: identity");
+    assert!(
+        read == Some(VersionMatch::Read("1.1.2")),
+        "case 0: version read"
+    );
+}
+
+#[test]
+fn round_28_internal_name_apexes_are_refused() {
+    let base = synthetic("fake-service");
+    let repo = "repo = \"https://github.com/o/fake-service\"";
+    let with_website = |site| replaced(&base, repo, &format!("{repo}\nwebsite = \"{site}\""));
+    for (n, site) in [
+        "https://home.arpa/",
+        "https://nip.io/",
+        "https://lvh.me/",
+        "https://x.home.arpa/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = catalog::load("fake-service", &with_website(site));
+        assert!(
+            matches!(result, Err(e) if e.to_string().contains("upstream.website")
+                && e.to_string().contains("URL names an internal host or an IP address")),
+            "case {n}: upstream.website"
+        );
+    }
+    assert!(
+        catalog::load("fake-service", &with_website("https://notnip.io/")).is_ok(),
+        "case 4: upstream.website"
     );
 }
 

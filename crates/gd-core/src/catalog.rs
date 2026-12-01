@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
@@ -680,10 +680,10 @@ pub enum IdentifiedBy {
 /// Which observation a piece of evidence came from: the connected peer address,
 /// port and requested authority, or the container on the runtime connection the
 /// scanner used.
-/// The caller builds the key where it takes the reply and passes the same key to
+/// The caller builds the key where it takes the reply. It passes the same key to
 /// [`Entry::identify_endpoint`] (or [`Entry::identify_image`]) and
-/// [`Identified::read_version`]. The proof only applies to replies from that
-/// observation.
+/// [`Identified::read_version`], or uses [`Entry::identify_endpoint_and_read`]
+/// for a NIP-11 response. The proof only applies to replies from that observation.
 /// Opaque: it can be compared, and nothing of its contents can be shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointKey {
@@ -699,17 +699,16 @@ enum KeyKind {
 
 impl EndpointKey {
     /// The key of a network endpoint. The scanner passes the connected peer's
-    /// IP literal as `peer`, including its zone id if any, and the peer's port.
-    /// DNS peer names are accepted for fixtures and tests only. `authority` is
-    /// the host requested on the connection (HTTP Host, TLS SNI or WebSocket URL
-    /// host), or the peer literal when no host was requested.
+    /// socket address, which includes its IP, port and any nonzero IPv6 scope id.
+    /// `authority` is the host requested on the connection (HTTP Host, TLS SNI or
+    /// WebSocket URL host), or the peer literal when no host was requested.
     /// Two connections to one DNS name that reach different peers get different
     /// keys, as do two names on the same peer and port.
-    /// For both hosts, a DNS name is ASCII-lowercased, an IP literal is stored in
-    /// its canonical form, and an IPv6 zone id (after `%`, an interface name) is
-    /// kept byte for byte, case included. A bracketed host is unwrapped.
+    /// The authority's DNS name is ASCII-lowercased and an IP literal is stored
+    /// in its canonical form. An IPv6 zone in the authority (after `%`) is kept
+    /// byte for byte. A bracketed authority is unwrapped.
     #[must_use]
-    pub fn new(peer: &str, port: u16, authority: &str) -> Self {
+    pub fn new(peer: SocketAddr, authority: &str) -> Self {
         // TODO(C1): the scanner passes the connected peer address and requested authority.
         fn normalize_host(host: &str) -> String {
             let host = host
@@ -727,11 +726,16 @@ impl EndpointKey {
             }
         }
 
-        let peer = normalize_host(peer);
+        let scope = match peer {
+            SocketAddr::V6(addr) if addr.scope_id() != 0 => addr.scope_id().to_string(),
+            _ => String::new(),
+        };
         let authority = normalize_host(authority);
+        let ip = peer.ip();
+        let port = peer.port();
         Self {
             kind: KeyKind::Endpoint,
-            id: format!("{peer}\0{port}\0{authority}"),
+            id: format!("{ip}\0{port}\0{scope}\0{authority}"),
         }
     }
 
@@ -783,7 +787,8 @@ impl fmt::Debug for EndpointKey {
 }
 
 /// Proof that one endpoint or container was identified as one entry. Only
-/// [`Entry::identify_endpoint`] and [`Entry::identify_image`] make one. It
+/// [`Entry::identify_endpoint`], [`Entry::identify_endpoint_and_read`] and
+/// [`Entry::identify_image`] make one. It
 /// remembers the [`EndpointKey`] of the observation it came from: an image
 /// proof is bound to that container instance, never to the image name.
 ///
@@ -821,12 +826,14 @@ impl<'e> Identified<'e> {
     }
 
     /// Reads the version from a reply, for a product already identified.
-    /// `key` names the connected peer and port or the observed container on its
-    /// runtime connection. The reply must have the same key used to identify
-    /// the product. A different key gives `Unreadable(MissingEvidence)`.
-    /// The evidence must fit the entry's version source (`rpc`, `grpc`, `http`
-    /// and `nip11` need probes; `image-label` and a `cli` run in the container
-    /// need the image); otherwise `Unreadable(MissingEvidence)`. The whole reply
+    /// `key` names the connected peer, port and authority or the observed
+    /// container on its runtime connection. The reply must have the same key
+    /// used to identify the product. A different key gives
+    /// `Unreadable(MissingEvidence)`.
+    /// The evidence must fit the entry's version source. `rpc`, `grpc` and
+    /// `http` need probes. `image-label` and a `cli` run in the container need
+    /// the image. `nip11` always gives `Unreadable(MissingEvidence)` here and
+    /// uses [`Entry::identify_endpoint_and_read`]. The whole reply
     /// must match the entry's anchored regex; a reply that does not is
     /// `Unreadable(NotAVersion)`, a reply over [`MAX_REPLY`] bytes or with
     /// non-ASCII text is `Unreadable(TooLong)` or `Unreadable(NonAscii)`. A read
@@ -839,9 +846,7 @@ impl<'e> Identified<'e> {
     ) -> VersionMatch<'a> {
         let v = &self.entry.version;
         let fits = match v.source {
-            Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
-                self.by == IdentifiedBy::Probes
-            }
+            Source::Rpc | Source::Grpc | Source::Http => self.by == IdentifiedBy::Probes,
             Source::ImageLabel => self.by == IdentifiedBy::Image,
             Source::Cli => {
                 self.by == IdentifiedBy::Image
@@ -853,12 +858,23 @@ impl<'e> Identified<'e> {
                         })
                     )
             }
-            Source::PlatformManifest => false,
+            Source::Nip11 | Source::PlatformManifest => false,
         };
-        if !fits || *key != self.key {
+        if !fits {
             return VersionMatch::Unreadable(Unreadable::MissingEvidence);
         }
-        match v.pattern.version(reply) {
+        self.read_version_for_key(key, reply)
+    }
+
+    fn read_version_for_key<'a>(
+        &self,
+        key: &EndpointKey,
+        reply: &'a Untrusted<String>,
+    ) -> VersionMatch<'a> {
+        if *key != self.key {
+            return VersionMatch::Unreadable(Unreadable::MissingEvidence);
+        }
+        match self.entry.version.pattern.version(reply) {
             ReplyMatch::Read(t) => VersionMatch::Read(t),
             ReplyMatch::NoMatch => VersionMatch::Unreadable(Unreadable::NotAVersion),
             ReplyMatch::Unreadable(x) => VersionMatch::Unreadable(x),
@@ -1299,8 +1315,8 @@ impl Entry {
 
     /// Does this endpoint belong to this product? `key` names the endpoint, and
     /// `replies[i]` is the field value of `identity_probes()[i]`, taken from that
-    /// same connected peer address and port as the version call, in the same
-    /// scan. Any probe that does not match is `NoMatch`; the wrong number of
+    /// same connected peer, port and authority as the version call, in the
+    /// same scan. Any probe that does not match is `NoMatch`; the wrong number of
     /// replies, no identity probe or a source with no endpoint is
     /// `Unreadable(MissingEvidence)`.
     pub fn identify_endpoint(
@@ -1339,6 +1355,31 @@ impl Entry {
             by: IdentifiedBy::Probes,
             key: key.clone(),
         })
+    }
+
+    /// Identifies a NIP-11 endpoint and reads its version. `replies` and
+    /// `version_reply` must be fields of one response. This uses the same
+    /// identity check as [`Self::identify_endpoint`]. Once identified, the
+    /// version follows the same reply rules as [`Identified::read_version`].
+    /// Other sources return the identity result and a version of
+    /// `Some(Unreadable(MissingEvidence))`. Those sources use
+    /// [`Identified::read_version`].
+    pub fn identify_endpoint_and_read<'a>(
+        &self,
+        key: &EndpointKey,
+        replies: &[Untrusted<String>],
+        version_reply: &'a Untrusted<String>,
+    ) -> (ReplyMatch<Identified<'_>>, Option<VersionMatch<'a>>) {
+        let identity = self.identify_endpoint(key, replies);
+        let version = if self.version.source == Source::Nip11 {
+            match &identity {
+                ReplyMatch::Read(proof) => Some(proof.read_version_for_key(key, version_reply)),
+                _ => None,
+            }
+        } else {
+            Some(VersionMatch::Unreadable(Unreadable::MissingEvidence))
+        };
+        (identity, version)
     }
 
     /// Does this container image (the reference the container runtime reports)
@@ -1949,23 +1990,22 @@ fn untrusted_regex(pattern: &str) -> R<Regex> {
 // ---------- URLs ----------
 
 fn internal_host(host: &str) -> bool {
-    host == "localhost"
-        || [
-            ".internal",
-            ".local",
-            ".lan",
-            ".localhost",
-            ".home.arpa",
-            ".test",
-            // Names that resolve to a loopback or private address by design.
-            "localtest.me",
-            "lvh.me",
-            "nip.io",
-            "sslip.io",
-            "xip.io",
-        ]
-        .iter()
-        .any(|s| host.ends_with(s))
+    [
+        "internal",
+        "local",
+        "lan",
+        "localhost",
+        "home.arpa",
+        "test",
+        // Names that resolve to a loopback or private address by design.
+        "localtest.me",
+        "lvh.me",
+        "nip.io",
+        "sslip.io",
+        "xip.io",
+    ]
+    .iter()
+    .any(|base| on_host(host, base))
         || host.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
