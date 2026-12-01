@@ -50,6 +50,10 @@
 //! ```compile_fail
 //! use gd_notify::event::gift_wrap_dm;
 //! ```
+//!
+//! ```compile_fail
+//! use gd_notify::nip44::encrypt_with_nonce;
+//! ```
 
 pub mod alert;
 pub mod encoding;
@@ -82,18 +86,31 @@ pub mod test_support {
     ) -> Result<crate::event::Event, crate::NotifyError> {
         crate::event::gift_wrap_dm(sender, recipient, message, clock, entropy)
     }
+
+    /// NIP-44 encryption with a given nonce, for the official vectors only.
+    pub fn nip44_encrypt_with_nonce(
+        conversation_key: &[u8; 32],
+        nonce: &[u8; 32],
+        plaintext: &str,
+    ) -> Result<String, crate::NotifyError> {
+        crate::nip44::encrypt_with_nonce(conversation_key, nonce, plaintext)
+    }
 }
 
 use alert::{Alert, Chain, notify_allowed, plan_dms_noting};
 use relay::{PublishOutcome, RelayUrl};
 
+pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest or signet on a chain the node reported, so nothing was sent";
+
 /// Plans the direct messages for `alerts` (policy, cap and summary included),
 /// wraps each for `recipient`, and publishes them to the lab relay.
 ///
 /// Only the chain refusals happen before touching the network: it refuses
-/// unless [`notify_allowed`] says the node's chains are regtest or signet
-/// only, and an alert about any other chain (or one the node did not report)
-/// is dropped, never sent, and counted in the summary.
+/// unless [`notify_allowed`] says the node's chains are regtest or signet only.
+/// An alert about any other chain (or one the node did not report) is dropped
+/// and never sent. When other alerts are sent, the summary counts the dropped
+/// ones. When alerts were given but none is eligible, nothing is sent and it
+/// returns `NotifyError::Refused`. An empty list returns an empty result.
 ///
 /// The inbox refusals come after connecting: before sending anything it asks
 /// the relay for the recipient's kind-10050 inbox list and sends only if the
@@ -120,9 +137,12 @@ pub fn send_alerts(
     let (allowed, dropped): (Vec<&Alert>, Vec<&Alert>) = alerts
         .iter()
         .partition(|a| notify_allowed(&[a.chain()]) && chains.contains(&a.chain()));
-    // Nothing eligible: send nothing at all, not even a summary.
     if allowed.is_empty() {
-        return Ok(Vec::new());
+        return if alerts.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(NotifyError::Refused(NOTHING_ELIGIBLE))
+        };
     }
     let allowed: Vec<Alert> = allowed.into_iter().cloned().collect();
     let mut wraps = Vec::new();

@@ -1,12 +1,12 @@
 //! Publishing to the lab relay over plain `ws://`.
 //!
-//! In this version the relay must be `ws://<host>:7777` with `<host>` one of
-//! the regtest lab's own service names. No TLS, no redirects (a non-101 answer
-//! is an error), messages capped at 64 KiB, 5 seconds to connect and 10 in all (a relay that
+//! In this version the relay must be exactly `ws://strfry:7777`, the regtest
+//! lab's own relay. No TLS, no redirects (a non-101 answer is an error),
+//! messages capped at 64 KiB, 5 seconds to connect and 10 in all (a relay that
 //! sends a byte at a time still runs out the same 10 seconds). There is no DNS:
-//! each lab service has one fixed address in the lab subnet, 172.29.208.0/24
-//! (set in `lab/compose.yml`, and a test keeps the two in step), and the name
-//! is looked up in this crate's own table only.
+//! strfry has one fixed address in the lab subnet, 172.29.208.13 (set in
+//! `lab/compose.yml`; a test keeps the lab's five fixed addresses in step), and
+//! the name is looked up in this crate's own table only.
 //!
 //! Before any event is sent, one `REQ` asks the relay for the recipient's
 //! kind-10050 direct-message inbox list on the same connection; nothing is
@@ -32,16 +32,17 @@ use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error as WsError, Message};
 
-/// The only hosts a relay may have in this version: the lab's service names,
-/// each with its one fixed address on the lab network (`lab/compose.yml`).
-/// Connecting uses this table and never a name lookup.
-pub const ALLOWED_HOSTS: [(&str, Ipv4Addr); 5] = [
+/// The lab's five services and their fixed addresses on the lab network
+/// (`lab/compose.yml`). Lab inventory only: the one relay allowed is [`RELAY_HOST`].
+pub(crate) const LAB_SERVICES: [(&str, Ipv4Addr); 5] = [
     ("bitcoind", Ipv4Addr::new(172, 29, 208, 10)),
     ("lnd", Ipv4Addr::new(172, 29, 208, 11)),
     ("cln", Ipv4Addr::new(172, 29, 208, 12)),
-    ("strfry", Ipv4Addr::new(172, 29, 208, 13)),
+    (RELAY_HOST, Ipv4Addr::new(172, 29, 208, 13)),
     ("nutshell", Ipv4Addr::new(172, 29, 208, 14)),
 ];
+/// The only relay host.
+pub const RELAY_HOST: &str = "strfry";
 /// The only relay port.
 pub const RELAY_PORT: u16 = 7777;
 /// Largest WebSocket message, in bytes.
@@ -65,20 +66,19 @@ pub struct RelayUrl {
 }
 
 impl RelayUrl {
-    /// Accepts exactly `ws://<host>:7777` for a lab host; refuses everything
+    /// Accepts exactly `ws://strfry:7777` for the lab relay; refuses everything
     /// else (other schemes, hosts, ports, paths, queries, credentials, IP
     /// addresses, case changes, spaces).
     pub fn parse(text: &str) -> Result<RelayUrl, NotifyError> {
         let refused = NotifyError::Refused(
-            "relay must be ws://<host>:7777 with host one of strfry, bitcoind, lnd, cln, nutshell (lab only)",
+            "relay must be ws://strfry:7777, the regtest lab's relay (lab only)",
         );
         let rest = text.strip_prefix("ws://").ok_or(refused)?;
-        let (host, port) = rest.split_once(':').ok_or(refused)?;
-        if port != "7777" || !ALLOWED_HOSTS.iter().any(|(name, _)| *name == host) {
+        if rest != "strfry:7777" {
             return Err(refused);
         }
         Ok(RelayUrl {
-            host: host.to_owned(),
+            host: RELAY_HOST.to_owned(),
             port: RELAY_PORT,
             #[cfg(test)]
             loopback: false,
@@ -100,7 +100,7 @@ impl RelayUrl {
     #[cfg(test)]
     pub(crate) fn loopback_for_test(port: u16) -> RelayUrl {
         RelayUrl {
-            host: "strfry".to_owned(),
+            host: RELAY_HOST.to_owned(),
             port,
             loopback: true,
         }
@@ -129,17 +129,19 @@ fn relay_address(relay: &RelayUrl) -> Result<SocketAddr, NotifyError> {
     if relay.loopback {
         return Ok(SocketAddr::from(([127, 0, 0, 1], relay.port)));
     }
-    let ip = ALLOWED_HOSTS
+    let refused = NotifyError::Refused(
+        "the relay is not a lab service with an address in the lab subnet (172.29.208.0/24)",
+    );
+    if relay.host != RELAY_HOST {
+        return Err(refused);
+    }
+    let ip = LAB_SERVICES
         .iter()
         .find(|(name, _)| *name == relay.host)
         .map(|(_, ip)| *ip)
-        .filter(|ip| is_lab_address(IpAddr::V4(*ip)));
-    match ip {
-        Some(ip) => Ok(SocketAddr::new(IpAddr::V4(ip), relay.port)),
-        None => Err(NotifyError::Refused(
-            "the relay is not a lab service with an address in the lab subnet (172.29.208.0/24)",
-        )),
-    }
+        .filter(|ip| is_lab_address(IpAddr::V4(*ip)))
+        .ok_or(refused)?;
+    Ok(SocketAddr::new(IpAddr::V4(ip), relay.port))
 }
 
 /// A TCP stream that stops at a fixed deadline: before every read and write
@@ -1165,20 +1167,31 @@ mod tests {
     }
 
     #[test]
-    fn every_allowed_host_has_one_fixed_lab_address_and_no_lookup_is_used() {
+    fn only_the_relay_has_an_address_and_no_lookup_is_used() {
         let relay = RelayUrl::parse("ws://strfry:7777").unwrap();
-        assert_eq!(relay_address(&relay).unwrap(), sock("172.29.208.13"));
-        for (name, ip) in ALLOWED_HOSTS {
-            let relay = RelayUrl::parse(&format!("ws://{name}:7777")).unwrap();
-            let addr = relay_address(&relay).unwrap();
-            assert_eq!(addr, SocketAddr::new(IpAddr::V4(ip), 7777), "{name}");
-            assert!(is_lab_address(addr.ip()), "{name}");
+        assert!(
+            relay_address(&relay) == Ok(sock("172.29.208.13")),
+            "relay address"
+        );
+        for (index, (name, ip)) in LAB_SERVICES.into_iter().enumerate() {
+            assert!(is_lab_address(IpAddr::V4(ip)), "index {index}");
+            if name != RELAY_HOST {
+                let relay = RelayUrl {
+                    host: name.to_owned(),
+                    port: RELAY_PORT,
+                    loopback: false,
+                };
+                assert!(
+                    matches!(relay_address(&relay), Err(NotifyError::Refused(_))),
+                    "index {index}"
+                );
+            }
         }
         // Five different names, five different addresses.
-        let mut ips: Vec<_> = ALLOWED_HOSTS.iter().map(|(_, ip)| *ip).collect();
+        let mut ips: Vec<_> = LAB_SERVICES.iter().map(|(_, ip)| *ip).collect();
         ips.sort();
         ips.dedup();
-        assert_eq!(ips.len(), ALLOWED_HOSTS.len());
+        assert_eq!(ips.len(), 5);
         // The loopback relay is a test-only value and never comes from parse.
         assert_eq!(
             relay_address(&RelayUrl::loopback_for_test(9)).unwrap(),
@@ -1209,7 +1222,7 @@ mod tests {
                 found.push((svc.clone(), addr.trim().to_owned()));
             }
         }
-        let mut want: Vec<(String, String)> = ALLOWED_HOSTS
+        let mut want: Vec<(String, String)> = LAB_SERVICES
             .iter()
             .map(|(n, ip)| ((*n).to_owned(), ip.to_string()))
             .collect();
@@ -1358,21 +1371,23 @@ mod tests {
         drop(handle);
     }
 
+    struct NeverClock;
+    impl Clock for NeverClock {
+        fn now_unix(&self) -> Result<u64, NotifyError> {
+            Err(NotifyError::Refused("the clock must not be read"))
+        }
+    }
+
+    struct NeverEntropy;
+    impl Entropy for NeverEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
+            Err(NotifyError::Entropy)
+        }
+    }
+
     #[test]
-    fn a_send_with_nothing_eligible_sends_nothing_and_never_wraps() {
+    fn alerts_all_on_a_chain_not_allowed_are_refused_not_silent() {
         use crate::alert::{Alert, AlertParts, Chain, MatchResult, Severity};
-        struct NeverClock;
-        impl Clock for NeverClock {
-            fn now_unix(&self) -> Result<u64, NotifyError> {
-                Err(NotifyError::Refused("the clock must not be read"))
-            }
-        }
-        struct NeverEntropy;
-        impl Entropy for NeverEntropy {
-            fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
-                Err(NotifyError::Entropy)
-            }
-        }
         let alert = Alert::new(AlertParts {
             product: "LND",
             version: "0.18.4-beta".to_owned(),
@@ -1390,7 +1405,7 @@ mod tests {
         .unwrap();
         let sender = Keys::generate(&mut Seq(1)).unwrap();
         // Nothing listens on this port either: a connection would be an error.
-        let out = crate::send_alerts(
+        let err = crate::send_alerts(
             &RelayUrl::loopback_for_test(1),
             &sender,
             &[7u8; 32],
@@ -1399,8 +1414,23 @@ mod tests {
             &NeverClock,
             &mut NeverEntropy,
         )
-        .unwrap();
-        assert!(out.is_empty());
+        .unwrap_err();
+        assert_eq!(err, NotifyError::Refused(crate::NOTHING_ELIGIBLE));
+    }
+
+    #[test]
+    fn an_empty_alert_list_sends_nothing_and_is_not_an_error() {
+        let sender = Keys::generate(&mut Seq(1)).unwrap();
+        let result = crate::send_alerts(
+            &RelayUrl::loopback_for_test(1),
+            &sender,
+            &[7u8; 32],
+            &[],
+            &[crate::alert::Chain::Regtest],
+            &NeverClock,
+            &mut NeverEntropy,
+        );
+        assert!(result.is_ok_and(|out| out.is_empty()), "empty alerts");
     }
 
     /// A relay that never finishes a sentence: it sends one byte every 300 ms.

@@ -3,7 +3,7 @@ use super::{
     STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
     ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
     check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
-    landed_on, owners_match, parse_mountinfo, refuse, segments,
+    landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
 };
 use crate::encoding::{hex_encode, hex32_secret};
 use crate::{Entropy, Keys, NotifyError};
@@ -156,10 +156,11 @@ fn read_mount_table(proc: BorrowedFd<'_>) -> Result<Vec<Mount>, NotifyError> {
 struct RealSys {
     sys: OwnedFd,
     proc: OwnedFd,
+    cross_proc_fs: bool,
 }
 
 impl RealSys {
-    fn open(proc: OwnedFd) -> Result<Self, NotifyError> {
+    fn open(proc: OwnedFd, table: &[Mount]) -> Result<Self, NotifyError> {
         let sys = open(
             "/sys",
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -169,7 +170,11 @@ impl RealSys {
         if magic_of(sys.as_fd())? != SYSFS_MAGIC {
             return Err(NotifyError::NotLocalFilesystem);
         }
-        Ok(Self { sys, proc })
+        Ok(Self {
+            sys,
+            proc,
+            cross_proc_fs: proc_fs_may_be_crossed(table),
+        })
     }
 }
 
@@ -194,15 +199,30 @@ impl SysView for RealSys {
     }
 
     fn journals(&self) -> Option<Vec<Vec<u8>>> {
-        let fd = openat2(
+        let step = if self.cross_proc_fs { CROSS } else { WALK };
+        let fs = openat2(
             &self.proc,
-            "fs/jbd2",
+            "fs",
+            PROC_DIR | OFlags::NOFOLLOW,
+            Mode::empty(),
+            step,
+        )
+        .ok()?;
+        if magic_of(fs.as_fd()).ok()? != PROC_MAGIC {
+            return None;
+        }
+        let jbd2 = openat2(
+            &fs,
+            "jbd2",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             WALK,
         )
         .ok()?;
-        list_names(fd)
+        if magic_of(jbd2.as_fd()).ok()? != PROC_MAGIC {
+            return None;
+        }
+        list_names(jbd2)
     }
 }
 
@@ -516,7 +536,7 @@ pub(super) fn load_or_create(
     check_path_text(state_dir)?;
     let proc = open_proc()?;
     let table = read_mount_table(proc.as_fd())?;
-    let sys = RealSys::open(proc)?;
+    let sys = RealSys::open(proc, &table)?;
     load_or_create_as(state_dir, entropy, euid(), &table, &sys)
 }
 
@@ -591,14 +611,16 @@ mod tests {
         clippy::panic
     )]
 
-    use super::super::{ABOVE_OPEN, STATE_NOT_DIR, device_name, mounts_at};
+    use super::super::{
+        ABOVE_OPEN, STATE_NOT_DIR, ancestor_verdict, has_flag, key_mount_verdict, mounts_at,
+    };
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
     fn real() -> (Vec<Mount>, RealSys) {
         let proc = open_proc().unwrap();
         let table = read_mount_table(proc.as_fd()).unwrap();
-        let sys = RealSys::open(proc).unwrap();
+        let sys = RealSys::open(proc, &table).unwrap();
         (table, sys)
     }
 
@@ -634,15 +656,29 @@ mod tests {
             ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
         )
         .unwrap();
+        // NO_SYMLINKS alone refuses this trailing link.
         assert!(
             openat2(
-                me,
+                &me,
                 "cwd",
                 OFlags::PATH | OFlags::CLOEXEC,
                 Mode::empty(),
                 WALK
             )
             .is_err()
+        );
+        let result = openat2(
+            me,
+            "cwd",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        );
+        // In nd_jump_link, the kernel checks NO_MAGICLINKS (ELOOP) before the
+        // BENEATH scope check (EXDEV), so ELOOP proves NO_MAGICLINKS refused it.
+        assert!(
+            matches!(result, Err(Errno::LOOP)),
+            "magic link must be refused by NO_MAGICLINKS"
         );
 
         assert_eq!(bootstrap_error(Errno::NOSYS), refuse(OLD_KERNEL));
@@ -660,33 +696,23 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         if let Err(err) = result {
             let (table, sys) = real();
-            for mount in table
+            for (n, m) in table
                 .iter()
                 .filter(|m| dir.starts_with(OsStr::from_bytes(&m.mount_point)))
+                .enumerate()
             {
-                let (major, minor) = mount.dev;
-                let link = sys.read_link(format!("/sys/dev/block/{major}:{minor}").as_bytes());
-                let link = link
-                    .as_deref()
-                    .map_or_else(|| "(no link)".into(), String::from_utf8_lossy);
-                let name = device_name(&sys, major, minor);
-                let name = name
-                    .as_deref()
-                    .map_or_else(|| "(no name)".into(), String::from_utf8_lossy);
                 eprintln!(
-                    "{} {major}:{minor} {link} {name}",
-                    String::from_utf8_lossy(&mount.fstype)
+                    "mount {n}: key={} ancestor={}",
+                    key_mount_verdict(m, &sys).code(),
+                    ancestor_verdict(m, &sys).code()
                 );
             }
-            if let Some(journals) = sys.journals() {
-                let names: Vec<_> = journals
-                    .iter()
-                    .map(|name| String::from_utf8_lossy(name))
-                    .collect();
-                eprintln!("journals: {}", names.join(", "));
-            } else {
-                eprintln!("journals: (unavailable)");
-            }
+            eprintln!(
+                "journals: {}",
+                sys.journals()
+                    .map_or_else(|| "unavailable".to_owned(), |j| j.len().to_string())
+            );
+            eprintln!("proc/fs crossed: {}", proc_fs_may_be_crossed(&table));
             panic!("temp folder failed the key store check: {err}");
         }
     }
@@ -772,14 +798,24 @@ mod tests {
             eprintln!("skipped the shared-memory case: /dev/shm could not be written");
             return;
         }
+        let noswap = mounts_at(&table, b"/dev/shm")
+            .iter()
+            .all(|m| has_flag(&m.super_opts, b"noswap"));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let result = load_or_create(&dir, &mut crate::OsEntropy);
         let made_key = dir.join(KEY_FILE_NAME).is_file();
         fs::remove_dir_all(&dir).unwrap();
-        assert!(
-            result.is_ok() && made_key,
-            "could not create the key in shared memory"
-        );
+        if noswap {
+            assert!(
+                result.is_ok() && made_key,
+                "could not create the key in shared memory"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(NotifyError::NotLocalFilesystem)) && !made_key,
+                "shared memory without noswap must be refused"
+            );
+        }
     }
 
     #[test]

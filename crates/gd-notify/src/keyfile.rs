@@ -21,11 +21,12 @@
 //!
 //! The state folder is opened one name at a time, starting from `/`, with `openat2(O_PATH | O_NOFOLLOW, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`. Every descriptor is checked (`statx`: owner, mode, type, mount id) before the next name is opened through it. No symlink is followed anywhere: the state path must be the folder's real path. When a name is a mount point, the kernel refuses with `EXDEV` without entering it; Guard Dog then looks that exact path up in `/proc/self/mountinfo`, and crosses only when every mount listed there is a trusted local filesystem on a disk proven local (below). After crossing, the new descriptor's mount id, device and filesystem magic must match one of the mounts it checked. The key file, temporaries, the hard link, the folder sync and stale cleanup all work relative to the checked state-folder descriptor, again with `RESOLVE_NO_XDEV`, so a mount at `notify.key` or anywhere inside the folder is refused at its name and never entered.
 //!
-//! Every filesystem on the path is judged before it is entered. A block-backed filesystem anywhere on the path (ext2/3/4 or xfs) must sit on a block device proven local. Directories above the state folder may also be on overlay, ZFS, devtmpfs or tmpfs; Guard Dog does not look at where overlay layers or ZFS pools keep their bytes. The state folder, and every mount crossed to reach it from its nearest ancestor, must be tmpfs, or ext2/3/4 or xfs where every device the filesystem writes to is proven local: ext3 and ext4 only with their journal inside the filesystem itself (the kernel names that journal `<device>-<inode>` in `/proc/fs/jbd2`), and xfs only without a separate log (`logdev=`) or realtime device (`rtdev=`).
+//! Every filesystem on the path is judged before it is entered. A block-backed filesystem anywhere on the path (ext2/3/4 or xfs) must sit on a block device proven local. Directories above the state folder may also be on overlay, ZFS, devtmpfs or tmpfs; Guard Dog does not look at where overlay layers or ZFS pools keep their bytes. The state folder, and every mount crossed to reach it from its nearest ancestor, must be tmpfs mounted with `noswap` (Linux 6.4 or newer), or ext2/3/4 or xfs where every device the filesystem writes to is proven local. Ext2, ext3 and ext4 need an internal journal (the kernel names it `<device>-<inode>` in `/proc/fs/jbd2`). Journal-less ext2 and ext4 are refused on purpose. XFS must have no separate log (`logdev=`) or realtime device (`rtdev=`).
 //!
-//! A block device is proven local only from the kernel's own sysfs view: its `/sys/dev/block/<major>:<minor>` link must lead to a physical bus path that passes through a known local disk controller (SATA, USB other than USB/IP, NVMe on PCIe, SD/eMMC, virtio, Hyper-V, Xen). Device-mapper and md devices count only when every device below them is proven local; an NVMe multipath head counts only when every controller in its subsystem is an NVMe controller on PCIe. Everything else is refused with `NotLocalFilesystem`: network filesystems, FUSE, btrfs, f2fs, loop, nbd, rbd, zram, iSCSI, Fibre Channel, NVMe over fabrics (tcp, rdma, fc, loop) and any disk on an unknown controller.
+//! A block device is proven local only from the kernel's own sysfs view: its `/sys/dev/block/<major>:<minor>` link must lead to a physical bus path that passes through a known local disk controller (SATA, USB below a physical host controller on PCI or a board's own `….usb` controller such as the Raspberry Pi's, NVMe on PCIe, SD/eMMC, virtio, Hyper-V, Xen). Software USB controllers such as `dummy_hcd` and USB/IP are refused. Board controllers named with another suffix, such as `….ehci`, are also refused. Device-mapper and md devices count only when every device below them is proven local; an NVMe multipath head counts only when every controller in its subsystem is an NVMe controller on PCIe. Everything else is refused with `NotLocalFilesystem`: network filesystems, FUSE, btrfs, f2fs, loop, nbd, rbd, zram, iSCSI, Fibre Channel, NVMe over fabrics (tcp, rdma, fc, loop) and any disk on an unknown controller.
 //!
 //! The mount table is read through a `/proc` descriptor whose filesystem magic was checked first; `self` and `mountinfo` are opened relative to it without crossing a mount.
+//! `/proc/fs/jbd2` is read the same way, except that when `/proc/fs` is a separate procfs mount (container runtimes bind-mount it read-only), that one step crosses it and then checks procfs's magic.
 //!
 //! ZFS and overlay are allowed above the state folder only; the state folder itself is never on them.
 //!
@@ -43,9 +44,6 @@ use std::path::Path;
 
 /// The key file's name inside the state folder.
 pub const KEY_FILE_NAME: &str = "notify.key";
-
-/// Filesystems the key may live on. btrfs and f2fs cannot list their devices to Guard Dog; overlay and ZFS hide where their bytes live.
-const LOCAL_FILESYSTEMS: [&[u8]; 5] = [b"ext2", b"ext3", b"ext4", b"xfs", b"tmpfs"];
 
 /// The `statfs` magic the kernel reports for each trusted type.
 fn magic_for(fstype: &[u8]) -> Option<u32> {
@@ -216,6 +214,13 @@ fn mounts_at<'a>(table: &'a [Mount], point: &[u8]) -> Vec<&'a Mount> {
     table.iter().filter(|m| m.mount_point == point).collect()
 }
 
+/// True when /proc/fs is its own mount and every mount there is procfs
+/// (container runtimes bind-mount it read-only onto itself).
+fn proc_fs_may_be_crossed(table: &[Mount]) -> bool {
+    let at = mounts_at(table, b"/proc/fs");
+    !at.is_empty() && at.iter().all(|m| m.fstype == b"proc")
+}
+
 /// sysfs, as Guard Dog reads it. Tests inject a fixture.
 trait SysView {
     /// The target text of the symlink at this absolute /sys path, or None.
@@ -307,6 +312,58 @@ fn is_pci_bus(part: &[u8]) -> bool {
     domain.len() == 4 && number.len() == 2 && domain.iter().chain(number).all(u8::is_ascii_hexdigit)
 }
 
+fn is_usb_root_hub(part: &[u8]) -> bool {
+    part.strip_prefix(b"usb").is_some_and(all_digits)
+}
+
+fn is_pci_function(part: &[u8]) -> bool {
+    part.len() == 12
+        && part.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b':',
+            10 => *byte == b'.',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn is_platform_usb_node(part: &[u8]) -> bool {
+    part.strip_suffix(b".usb")
+        .is_some_and(|address| !address.is_empty() && address.iter().all(u8::is_ascii_hexdigit))
+}
+
+fn is_dwc3_xhci(part: &[u8]) -> bool {
+    part.strip_prefix(b"xhci-hcd.")
+        .is_some_and(|id| all_digits(id.strip_suffix(b".auto").unwrap_or(id)))
+}
+
+fn usb_hosts_are_physical(before: &[&[u8]]) -> bool {
+    let on_platform = before.first() == Some(&b"platform".as_slice());
+    let mut hubs = before
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| is_usb_root_hub(part))
+        .peekable();
+    hubs.peek().is_some()
+        && hubs.all(|(index, _)| {
+            let Some(parent_index) = index.checked_sub(1) else {
+                return false;
+            };
+            let Some(parent) = before.get(parent_index) else {
+                return false;
+            };
+            (is_pci_function(parent)
+                && before
+                    .get(..parent_index)
+                    .is_some_and(|above| above.iter().any(|part| is_pci_bus(part))))
+                || (on_platform
+                    && (is_platform_usb_node(parent)
+                        || (is_dwc3_xhci(parent)
+                            && parent_index
+                                .checked_sub(1)
+                                .and_then(|i| before.get(i))
+                                .is_some_and(|node| is_platform_usb_node(node)))))
+        })
+}
+
 fn is_controller_name(name: &[u8]) -> bool {
     name.strip_prefix(b"nvme").is_some_and(all_digits)
 }
@@ -347,6 +404,7 @@ fn classify_device_path(path: &[u8]) -> Backing {
             b"session".as_slice(),
             b"rport-",
             b"vhci_hcd",
+            b"dummy_hcd",
             b"nvme-fabrics",
         ]
         .iter()
@@ -393,11 +451,18 @@ fn classify_device_path(path: &[u8]) -> Backing {
             Backing::Refused
         };
     }
+    if before.iter().any(|p| is_usb_root_hub(p)) {
+        return if usb_hosts_are_physical(before) {
+            Backing::Local
+        } else {
+            Backing::Refused
+        };
+    }
     if before.iter().any(|p| {
         *p == b"mmc_host"
             || p.starts_with(b"VMBUS:")
             || p.starts_with(b"MSFT1000:")
-            || [b"ata".as_slice(), b"usb", b"virtio"]
+            || [b"ata".as_slice(), b"virtio"]
                 .iter()
                 .any(|prefix| p.strip_prefix(*prefix).is_some_and(all_digits))
     }) || before
@@ -474,6 +539,10 @@ fn has_option(opts: &[u8], prefixes: &[&[u8]]) -> bool {
         .any(|item| prefixes.iter().any(|prefix| item.starts_with(prefix)))
 }
 
+fn has_flag(opts: &[u8], flag: &[u8]) -> bool {
+    opts.split(|b| *b == b',').any(|item| item == flag)
+}
+
 fn journal_is_internal(device: &[u8], journals: &[Vec<u8>]) -> bool {
     journals.iter().any(|name| {
         name.strip_prefix(device)
@@ -482,36 +551,92 @@ fn journal_is_internal(device: &[u8], journals: &[Vec<u8>]) -> bool {
     })
 }
 
-/// A key-tier mount must keep every device it writes to local.
-fn mount_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
-    let (major, minor) = m.dev;
-    let local_disk = || major != 0 && block_device_is_local(sys, major, minor);
-    match m.fstype.as_slice() {
-        b"tmpfs" => major == 0,
-        b"ext2" => local_disk(),
-        b"ext3" | b"ext4" => {
-            local_disk()
-                && !has_option(&m.super_opts, &[b"journal_dev=", b"journal_path="])
-                && device_name(sys, major, minor).is_some_and(|name| {
-                    sys.journals()
-                        .is_some_and(|journals| journal_is_internal(&name, &journals))
-                })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Trusted,
+    TmpfsHasDevice,
+    TmpfsSwappable,
+    DiskNotLocal,
+    JournalOption,
+    JournalsUnavailable,
+    JournalNotInternal,
+    XfsSecondDevice,
+    TypeNotAllowed,
+}
+
+impl Verdict {
+    #[cfg(test)]
+    fn code(self) -> &'static str {
+        match self {
+            Self::Trusted => "ok",
+            Self::TmpfsHasDevice => "tmpfs-has-a-device",
+            Self::TmpfsSwappable => "tmpfs-without-noswap",
+            Self::DiskNotLocal => "disk-not-proven-local",
+            Self::JournalOption => "journal-option",
+            Self::JournalsUnavailable => "journal-list-unavailable",
+            Self::JournalNotInternal => "journal-not-internal",
+            Self::XfsSecondDevice => "xfs-log-or-realtime-device",
+            Self::TypeNotAllowed => "type-not-allowed",
         }
-        b"xfs" => local_disk() && !has_option(&m.super_opts, &[b"logdev=", b"rtdev="]),
-        _ => false,
     }
 }
 
-fn ancestor_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
+fn key_mount_verdict(m: &Mount, sys: &dyn SysView) -> Verdict {
+    let (major, minor) = m.dev;
+    let local_disk = || major != 0 && block_device_is_local(sys, major, minor);
+    match m.fstype.as_slice() {
+        b"tmpfs" if major != 0 => Verdict::TmpfsHasDevice,
+        b"tmpfs" if !has_flag(&m.super_opts, b"noswap") => Verdict::TmpfsSwappable,
+        b"tmpfs" => Verdict::Trusted,
+        b"ext2" | b"ext3" | b"ext4" => {
+            if !local_disk() {
+                return Verdict::DiskNotLocal;
+            }
+            if has_option(&m.super_opts, &[b"journal_dev=", b"journal_path="]) {
+                return Verdict::JournalOption;
+            }
+            let Some(journals) = sys.journals() else {
+                return Verdict::JournalsUnavailable;
+            };
+            let Some(name) = device_name(sys, major, minor) else {
+                return Verdict::DiskNotLocal;
+            };
+            if journal_is_internal(&name, &journals) {
+                Verdict::Trusted
+            } else {
+                Verdict::JournalNotInternal
+            }
+        }
+        b"xfs" if !local_disk() => Verdict::DiskNotLocal,
+        b"xfs" if has_option(&m.super_opts, &[b"logdev=", b"rtdev="]) => Verdict::XfsSecondDevice,
+        b"xfs" => Verdict::Trusted,
+        _ => Verdict::TypeNotAllowed,
+    }
+}
+
+fn ancestor_verdict(m: &Mount, sys: &dyn SysView) -> Verdict {
     let (major, minor) = m.dev;
     match m.fstype.as_slice() {
-        b"tmpfs" | b"devtmpfs" => major == 0,
-        b"overlay" | b"zfs" => true,
-        kind if LOCAL_FILESYSTEMS.contains(&kind) => {
-            major != 0 && block_device_is_local(sys, major, minor)
+        b"tmpfs" | b"devtmpfs" if major != 0 => Verdict::TmpfsHasDevice,
+        b"tmpfs" | b"devtmpfs" | b"overlay" | b"zfs" => Verdict::Trusted,
+        b"ext2" | b"ext3" | b"ext4" | b"xfs" => {
+            if major != 0 && block_device_is_local(sys, major, minor) {
+                Verdict::Trusted
+            } else {
+                Verdict::DiskNotLocal
+            }
         }
-        _ => false,
+        _ => Verdict::TypeNotAllowed,
     }
+}
+
+/// A key-tier mount must keep every device it writes to local.
+fn mount_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
+    key_mount_verdict(m, sys) == Verdict::Trusted
+}
+
+fn ancestor_is_trusted(m: &Mount, sys: &dyn SysView) -> bool {
+    ancestor_verdict(m, sys) == Verdict::Trusted
 }
 
 /// Before entering `point`: every listed mount there must be trusted.
@@ -694,6 +819,117 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_proc_mount_at_proc_fs_may_be_crossed_and_nothing_else() {
+        let base = "\
+1 0 0:40 / / rw - overlay overlay rw
+500 1 0:60 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+";
+        let proc_bind =
+            "600 500 0:60 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw\n";
+        for (index, (extra, expected)) in [
+            (vec![], false),
+            (vec![proc_bind], true),
+            (
+                vec![proc_bind, "601 600 0:61 / /proc/fs rw - tmpfs tmpfs rw\n"],
+                false,
+            ),
+            (vec!["602 500 0:61 / /proc/fs rw - tmpfs tmpfs rw\n"], false),
+            (
+                vec!["603 500 0:60 /fs/jbd2 /proc/fs/jbd2 ro - proc proc rw\n"],
+                false,
+            ),
+            (
+                vec!["604 500 0:60 /fs /proc/fsx ro - proc proc rw\n"],
+                false,
+            ),
+            (
+                vec![proc_bind, "605 600 0:60 /fs /proc/fs ro - proc proc rw\n"],
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = parse_mountinfo((base.to_owned() + &extra.concat()).as_bytes()).unwrap();
+            assert_eq!(proc_fs_may_be_crossed(&table), expected, "index {index}");
+        }
+    }
+
+    #[test]
+    fn every_key_tier_refusal_has_its_own_fixed_reason_code() {
+        use Verdict::*;
+        let table = parse_mountinfo(
+            b"\
+1 0 8:1 / /a rw - ext4 /dev/sda1 rw
+2 0 8:3 / /b rw - ext4 /dev/sda3 rw
+3 0 8:4 / /c rw - ext4 /dev/sda4 rw,journal_path=/dev/nbd0
+4 0 43:0 / /d rw - ext4 /dev/nbd0 rw
+5 0 8:6 / /e rw - xfs /dev/sda6 rw,logdev=/dev/nbd1
+6 0 0:50 / /f rw - tmpfs tmpfs rw,size=1m
+7 0 0:51 / /g rw - tmpfs tmpfs rw,size=1m,noswap
+8 0 8:9 / /h rw - tmpfs tmpfs rw,noswap
+9 0 0:52 / /i rw - nfs4 host:/e rw
+10 0 8:10 / /j rw - ext2 /dev/sda10 rw
+",
+        )
+        .unwrap();
+        let mut sys = FakeSys {
+            links: [1, 3, 4, 6, 10]
+                .into_iter()
+                .map(sata_link)
+                .chain([("/sys/dev/block/43:0".into(), NBD.into())])
+                .collect(),
+            journals: Some(vec!["sda1-8"]),
+            ..FakeSys::default()
+        };
+        let expected = [
+            Trusted,
+            JournalNotInternal,
+            JournalOption,
+            DiskNotLocal,
+            XfsSecondDevice,
+            TmpfsSwappable,
+            Trusted,
+            TmpfsHasDevice,
+            TypeNotAllowed,
+            JournalNotInternal,
+        ];
+        assert_eq!(table.len(), expected.len(), "table length");
+        for (index, (m, verdict)) in table.iter().zip(expected).enumerate() {
+            assert_eq!(key_mount_verdict(m, &sys), verdict, "index {index}");
+        }
+        sys.journals = None;
+        assert_eq!(
+            key_mount_verdict(&table[0], &sys),
+            JournalsUnavailable,
+            "index 10"
+        );
+
+        let mut codes = std::collections::BTreeSet::new();
+        for (index, verdict) in [
+            Trusted,
+            TmpfsHasDevice,
+            TmpfsSwappable,
+            DiskNotLocal,
+            JournalOption,
+            JournalsUnavailable,
+            JournalNotInternal,
+            XfsSecondDevice,
+            TypeNotAllowed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let code = verdict.code();
+            assert!(
+                !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "index {index}"
+            );
+            assert!(codes.insert(code), "index {index}");
+        }
+    }
+
+    #[test]
     fn a_filesystem_whose_second_device_cannot_be_proven_local_is_refused_for_the_key() {
         let table = parse_mountinfo(
             b"\
@@ -707,11 +943,15 @@ mod tests {
 56 22 8:9 / /k/f2fs rw,relatime - f2fs /dev/sda9 rw,lazytime,background_gc=on
 57 22 8:10 / /k/ext2 rw,relatime - ext2 /dev/sda10 rw
 58 22 8:11 / /k/ext4-jpath rw,relatime - ext4 /dev/sda11 rw,journal_path=/dev/nbd2
+59 22 8:12 / /k/ext2-journal rw,relatime - ext2 /dev/sda12 rw
+60 22 8:13 / /k/ext2-extjournal rw,relatime - ext2 /dev/sda13 rw
 ",
         ).unwrap();
         let mut sys = FakeSys {
-            links: [1].into_iter().chain(3..=11).map(sata_link).collect(),
-            journals: Some(vec!["sda1-8", "nbd0", "sda7-8", "sda11-8"]),
+            links: [1].into_iter().chain(3..=13).map(sata_link).collect(),
+            journals: Some(vec![
+                "sda1-8", "nbd0", "sda7-8", "sda11-8", "sda12-8", "nbd3",
+            ]),
             ..FakeSys::default()
         };
         let refused = Err(NotifyError::NotLocalFilesystem);
@@ -723,8 +963,10 @@ mod tests {
             ("/k/ext4", 54, Ok(())),
             ("/k/ext4-nojournal", 55, refused),
             ("/k/f2fs", 56, refused),
-            ("/k/ext2", 57, Ok(())),
+            ("/k/ext2", 57, refused),
             ("/k/ext4-jpath", 58, refused),
+            ("/k/ext2-journal", 59, Ok(())),
+            ("/k/ext2-extjournal", 60, refused),
         ]
         .into_iter()
         .enumerate()
@@ -745,12 +987,14 @@ mod tests {
         assert_eq!(
             crossing_allowed(&table, b"/k/ext4", &sys).map(|_| ()),
             refused,
-            "index 9"
+            "tail 0"
         );
-        assert!(
-            crossing_allowed(&table, b"/k/xfs", &sys).is_ok(),
-            "index 10"
+        assert_eq!(
+            crossing_allowed(&table, b"/k/ext2-journal", &sys).map(|_| ()),
+            refused,
+            "tail 1"
         );
+        assert!(crossing_allowed(&table, b"/k/xfs", &sys).is_ok(), "tail 2");
     }
 
     #[test]
@@ -1057,11 +1301,13 @@ mod tests {
 31 22 8:17 / /data rw - ext4 /dev/sdb1 rw
 32 22 8:1 / /stack rw - ext4 /dev/sda1 rw
 33 32 0:29 / /stack rw - cifs //host/share rw
-34 22 0:40 / /mnt/t rw - tmpfs tmpfs rw
+34 22 0:40 / /mnt/t rw - tmpfs tmpfs rw,noswap
 35 22 0:41 / /mnt/b rw - btrfs /dev/sdc1 rw
 36 22 0:42 / /mnt/o rw - overlay overlay rw
 37 22 0:43 / /mnt/z rw - ext4 /dev/sdd1 rw
 38 22 43:0 / /nbd rw - ext4 /dev/nbd0 rw
+39 22 0:44 / /mnt/s rw - tmpfs tmpfs rw,size=1m
+40 22 0:45 / /mnt/n rw - tmpfs tmpfs rw,noswapx
 ",
         )
         .unwrap();
@@ -1078,7 +1324,7 @@ mod tests {
             assert!(crossing_allowed(&table, point.as_bytes(), &sys).is_ok());
         }
         for (index, point) in [
-            "/srv", "/stack", "/mnt/b", "/mnt/o", "/mnt/z", "/nbd", "/nothing",
+            "/srv", "/stack", "/mnt/b", "/mnt/o", "/mnt/z", "/nbd", "/nothing", "/mnt/s", "/mnt/n",
         ]
         .into_iter()
         .enumerate()
@@ -1088,8 +1334,47 @@ mod tests {
                     crossing_allowed(&table, point.as_bytes(), &sys),
                     Err(NotifyError::NotLocalFilesystem)
                 ),
-                "key tier mount index {index}"
+                "index {index}"
             );
+        }
+    }
+
+    #[test]
+    fn usb_storage_counts_only_below_a_physical_host_controller() {
+        let mut sys = FakeSys::default();
+        let local = [
+            "platform/scb/fd500000.pcie/pci0000:01/0000:01:00.0/usb2/2-1/2-1:1.0",
+            "platform/soc/3f980000.usb/usb1/1-1/1-1.3/1-1.3:1.0",
+            "platform/axi/1000120000.pcie/1f00200000.usb/xhci-hcd.0/usb1/1-1/1-1:1.0",
+            "platform/fc000000.usb/xhci-hcd.0.auto/usb2/2-1/2-1:1.0",
+            "pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0",
+        ];
+        let refused = [
+            "platform/dummy_hcd.0/usb1/1-1/1-1:1.0",
+            "platform/vhci_hcd.0/usb3/3-1/3-1:1.0",
+            "usb1/1-1/1-1:1.0",
+            "platform/0000:00:14.0/usb2/2-1/2-1:1.0",
+            "soc/3f980000.usb/usb1/1-1/1-1:1.0",
+            "platform/soc/dummy/xhci-hcd.0/usb1/1-1/1-1:1.0",
+            "platform/dummy_hcd.1/usb2/2-1/2-1:1.0/ata3",
+            "platform/soc/xyz.usb/usb1/1-1/1-1:1.0",
+            "pci0000:00/0000:00:14.0/dummy_hcd.0/usb3/3-1/3-1:1.0",
+        ];
+        for (major, paths, expected) in
+            [(8, local.as_slice(), true), (9, refused.as_slice(), false)]
+        {
+            for (index, path) in paths.iter().enumerate() {
+                let minor = u32::try_from(index + 1).unwrap();
+                sys.links.push((
+                    format!("/sys/dev/block/{major}:{minor}"),
+                    format!("../../devices/{path}/host0/target0:0:0/0:0:0:0/block/sda/sda1"),
+                ));
+                assert_eq!(
+                    block_device_is_local(&sys, major, minor),
+                    expected,
+                    "index {minor}"
+                );
+            }
         }
     }
 
@@ -1387,6 +1672,7 @@ mod tests {
         assert!(message.contains("local disk") && !message.contains('/'));
         assert!(message.contains("network block device"));
         assert!(message.contains("f2fs, btrfs, overlay or ZFS for the state folder itself"));
+        assert!(message.contains("tmpfs mounted with noswap"));
     }
 
     #[test]

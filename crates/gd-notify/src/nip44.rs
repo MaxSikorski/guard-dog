@@ -116,7 +116,7 @@ fn mac_of(
 
 /// Encrypts `plaintext` (1 to 65,535 bytes) with an explicit nonce. Tests use
 /// this with the vectors' nonces; callers use [`encrypt`].
-pub fn encrypt_with_nonce(
+pub(crate) fn encrypt_with_nonce(
     conversation_key: &[u8; 32],
     nonce: &[u8; 32],
     plaintext: &str,
@@ -147,6 +147,8 @@ pub fn encrypt_with_nonce(
 }
 
 /// Encrypts `plaintext` with a fresh random nonce.
+/// An entropy source that leaves the nonce all zero is refused: a fixed nonce
+/// would repeat across messages.
 pub fn encrypt(
     conversation_key: &[u8; 32],
     plaintext: &str,
@@ -154,6 +156,9 @@ pub fn encrypt(
 ) -> Result<String, NotifyError> {
     let mut nonce = [0u8; 32];
     entropy.fill(&mut nonce)?;
+    if nonce == [0u8; 32] {
+        return Err(NotifyError::Entropy);
+    }
     encrypt_with_nonce(conversation_key, &nonce, plaintext)
 }
 

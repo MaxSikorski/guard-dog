@@ -12,6 +12,7 @@ mod common;
 use common::SeqEntropy;
 use gd_notify::encoding::{hex_decode, hex_encode, hex32};
 use gd_notify::nip44;
+use gd_notify::{Entropy, NotifyError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -98,7 +99,8 @@ fn nip44_encrypt_and_decrypt_match_the_vectors() {
         let nonce = hex32(&s(case, "nonce")).unwrap();
         let plaintext = s(case, "plaintext");
         let payload = s(case, "payload");
-        let got = nip44::encrypt_with_nonce(&a, &nonce, &plaintext).unwrap();
+        let got =
+            gd_notify::test_support::nip44_encrypt_with_nonce(&a, &nonce, &plaintext).unwrap();
         assert!(got == payload, "case {i} differs");
         assert!(
             nip44::decrypt(&a, &payload).unwrap() == plaintext,
@@ -119,7 +121,8 @@ fn nip44_long_messages_match_the_vectors() {
             hex_encode(&Sha256::digest(plaintext.as_bytes())) == s(case, "plaintext_sha256"),
             "case {i} differs"
         );
-        let payload = nip44::encrypt_with_nonce(&ck, &nonce, &plaintext).unwrap();
+        let payload =
+            gd_notify::test_support::nip44_encrypt_with_nonce(&ck, &nonce, &plaintext).unwrap();
         assert!(
             hex_encode(&Sha256::digest(payload.as_bytes())) == s(case, "payload_sha256"),
             "case {i} differs"
@@ -193,6 +196,44 @@ fn nip44_random_round_trip_and_tampering() {
     assert!(nip44::decrypt(&[8u8; 32], &payload).is_err());
     // hex round trip helper sanity.
     assert_eq!(hex_decode("00ff").unwrap(), vec![0, 255]);
+}
+
+#[test]
+fn an_entropy_source_that_leaves_the_nonce_all_zero_is_refused() {
+    struct Silent;
+    impl Entropy for Silent {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
+            Ok(())
+        }
+    }
+    struct Zeros;
+    impl Entropy for Zeros {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), NotifyError> {
+            bytes.fill(0);
+            Ok(())
+        }
+    }
+    struct LastByte;
+    impl Entropy for LastByte {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), NotifyError> {
+            *bytes.last_mut().unwrap() = 1;
+            Ok(())
+        }
+    }
+
+    let key = [3u8; 32];
+    assert!(
+        nip44::encrypt(&key, "secret", &mut Silent) == Err(NotifyError::Entropy),
+        "silent"
+    );
+    assert!(
+        nip44::encrypt(&key, "secret", &mut Zeros) == Err(NotifyError::Entropy),
+        "zeros"
+    );
+    assert!(
+        nip44::encrypt(&key, "secret", &mut LastByte).is_ok(),
+        "last byte"
+    );
 }
 
 #[test]

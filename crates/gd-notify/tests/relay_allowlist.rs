@@ -10,17 +10,24 @@
 use gd_notify::relay::RelayUrl;
 
 #[test]
-fn the_five_lab_hosts_on_port_7777_are_allowed() {
-    for host in ["bitcoind", "lnd", "cln", "strfry", "nutshell"] {
-        let url = RelayUrl::parse(&format!("ws://{host}:7777")).unwrap();
-        assert_eq!(url.host(), host);
-        assert_eq!(url.port(), 7777);
+fn only_the_lab_relay_on_port_7777_is_allowed() {
+    let url = RelayUrl::parse("ws://strfry:7777").unwrap();
+    assert!(url.host() == "strfry", "relay host");
+    assert_eq!(url.port(), 7777, "relay port");
+    for (index, host) in ["bitcoind", "lnd", "cln", "nutshell"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            RelayUrl::parse(&format!("ws://{host}:7777")).is_err(),
+            "index {index}"
+        );
     }
 }
 
 #[test]
 fn everything_else_is_refused() {
-    for bad in [
+    for (index, bad) in [
         "",
         "ws://strfry:7777/",
         "ws://strfry:7777/path",
@@ -50,18 +57,20 @@ fn everything_else_is_refused() {
         "ws:///strfry:7777",
         "ws//strfry:7777",
         "WS://strfry:7777",
-    ] {
-        assert!(RelayUrl::parse(bad).is_err(), "accepted {bad:?}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(RelayUrl::parse(bad).is_err(), "index {index}");
     }
 }
 
 #[test]
 fn the_refusal_names_what_is_allowed() {
-    let err = RelayUrl::parse("ws://relay.example:7777").unwrap_err();
+    let Err(err) = RelayUrl::parse("ws://relay.example:7777") else {
+        panic!("refusal");
+    };
     let text = err.to_string();
-    assert!(text.contains("strfry"), "{text}");
-    assert!(
-        !text.contains("relay.example"),
-        "must not echo input: {text}"
-    );
+    assert!(text.contains("strfry"), "relay name");
+    assert!(!text.contains("relay.example"), "echo");
 }
