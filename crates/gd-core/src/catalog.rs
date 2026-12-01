@@ -1473,8 +1473,9 @@ impl Entry {
 
     /// Identifies a one-request entry and reads its version from one whole JSON
     /// reply, at most 64 KiB and 32 levels deep, with no repeated object
-    /// members. JSON-RPC fields are under `result`. The version is read only
-    /// after identity is proved. Other entries
+    /// members. JSON-RPC replies must have an absent or null `error` and an
+    /// object `result` containing the fields. The version is read only after
+    /// identity is proved. Other entries
     /// return `Unreadable(MissingEvidence)` and `None` and use
     /// [`Self::identify_endpoint`] and [`Identified::read_version`].
     pub fn identify_and_read_reply(
@@ -1492,12 +1493,20 @@ impl Entry {
             return (ReplyMatch::Unreadable(missing), None);
         };
         let fields = if self.version.source == Source::Rpc {
-            document.get("result")
+            let Some(result) = document
+                .as_object()
+                .filter(|reply| reply.get("error").is_none_or(JsonValue::is_null))
+                .and_then(|reply| reply.get("result"))
+                .filter(|result| result.is_object())
+            else {
+                return (ReplyMatch::Unreadable(missing), None);
+            };
+            result
         } else {
-            Some(&document)
+            &document
         };
         let field_value =
-            |field: &str| reply_field(fields?, field).map(|value| Untrusted::new(value.to_owned()));
+            |field: &str| reply_field(fields, field).map(|value| Untrusted::new(value.to_owned()));
         let Some(replies) = self
             .identity_probes()
             .iter()
