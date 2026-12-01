@@ -641,19 +641,19 @@ impl<T> ReplyMatch<T> {
 
 /// The result of reading a version from an identified product. There is no
 /// `NoMatch`: only identity can say "not this product".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
-pub enum VersionMatch<'a> {
+pub enum VersionMatch {
     /// The validated version token.
-    Read(&'a str),
+    Read(String),
     /// The version is unknown; see [`Unreadable`]. The product is kept.
     Unreadable(Unreadable),
 }
 
-impl<'a> VersionMatch<'a> {
+impl VersionMatch {
     /// The token of a `Read` result, otherwise `None`.
     #[must_use]
-    pub fn read(self) -> Option<&'a str> {
+    pub fn read(&self) -> Option<&str> {
         match self {
             Self::Read(t) => Some(t),
             Self::Unreadable(_) => None,
@@ -665,6 +665,46 @@ impl<'a> VersionMatch<'a> {
     pub fn is_read(&self) -> bool {
         matches!(self, Self::Read(_))
     }
+}
+
+fn reply_field(document: &str, field: &str) -> Option<String> {
+    if document.len() > 64 * 1024 {
+        return None;
+    }
+    // Bound nesting in the raw document, including values at repeated keys.
+    // Leave JSON syntax validation to serde_json.
+    let mut bytes = document.bytes();
+    let mut in_string = false;
+    let mut depth = 0_u8;
+    while let Some(byte) = bytes.next() {
+        match (in_string, byte) {
+            (_, b'"') => in_string = !in_string,
+            (true, b'\\') => {
+                let _ = bytes.next();
+            }
+            (false, b'{' | b'[') => {
+                depth += 1;
+                if depth > 32 {
+                    return None;
+                }
+            }
+            (false, b'}' | b']') => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+
+    let value: serde_json::Value = serde_json::from_str(document).ok()?;
+    let mut current = &value;
+    for part in field.split('.') {
+        current = current.as_object()?.get(part)?;
+    }
+    current.as_str().map(str::to_owned)
+}
+
+/// Field extraction for the recorded-reply judge.
+#[doc(hidden)]
+pub fn __test_only_reply_field(document: &str, field: &str) -> Option<String> {
+    reply_field(document, field)
 }
 
 /// How a product was identified.
@@ -682,8 +722,8 @@ pub enum IdentifiedBy {
 /// scanner used.
 /// The caller builds the key where it takes the reply. It passes the same key to
 /// [`Entry::identify_endpoint`] (or [`Entry::identify_image`]) and
-/// [`Identified::read_version`], or uses [`Entry::identify_endpoint_and_read`]
-/// for a NIP-11 response. The proof only applies to replies from that observation.
+/// [`Identified::read_version`], or uses [`Entry::identify_and_read_reply`]
+/// for a one-request entry. The proof only applies to replies from that observation.
 /// Opaque: it can be compared, and nothing of its contents can be shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointKey {
@@ -787,7 +827,7 @@ impl fmt::Debug for EndpointKey {
 }
 
 /// Proof that one endpoint or container was identified as one entry. Only
-/// [`Entry::identify_endpoint`], [`Entry::identify_endpoint_and_read`] and
+/// [`Entry::identify_endpoint`], [`Entry::identify_and_read_reply`] and
 /// [`Entry::identify_image`] make one. It
 /// remembers the [`EndpointKey`] of the observation it came from: an image
 /// proof is bound to that container instance, never to the image name.
@@ -830,23 +870,21 @@ impl<'e> Identified<'e> {
     /// container on its runtime connection. The reply must have the same key
     /// used to identify the product. A different key gives
     /// `Unreadable(MissingEvidence)`.
-    /// The evidence must fit the entry's version source. `rpc`, `grpc` and
     /// `http` need probes. `image-label` and a `cli` run in the container need
-    /// the image. `nip11` always gives `Unreadable(MissingEvidence)` here and
-    /// uses [`Entry::identify_endpoint_and_read`]. The whole reply
+    /// Network sources need probes. `image-label` and a `cli` run in the container need
+    /// the image. One-request entries give `Unreadable(MissingEvidence)` here
+    /// and use [`Entry::identify_and_read_reply`]. The whole reply field
     /// must match the entry's anchored regex; a reply that does not is
     /// `Unreadable(NotAVersion)`, a reply over [`MAX_REPLY`] bytes or with
     /// non-ASCII text is `Unreadable(TooLong)` or `Unreadable(NonAscii)`. A read
     /// result is a valid version token. `Unreadable` is version unknown with
     /// the product kept: never not affected, never not installed.
-    pub fn read_version<'a>(
-        &self,
-        key: &EndpointKey,
-        reply: &'a Untrusted<String>,
-    ) -> VersionMatch<'a> {
+    pub fn read_version(&self, key: &EndpointKey, reply: &Untrusted<String>) -> VersionMatch {
         let v = &self.entry.version;
         let fits = match v.source {
-            Source::Rpc | Source::Grpc | Source::Http => self.by == IdentifiedBy::Probes,
+            Source::Rpc | Source::Grpc | Source::Http | Source::Nip11 => {
+                self.by == IdentifiedBy::Probes
+            }
             Source::ImageLabel => self.by == IdentifiedBy::Image,
             Source::Cli => {
                 self.by == IdentifiedBy::Image
@@ -858,24 +896,20 @@ impl<'e> Identified<'e> {
                         })
                     )
             }
-            Source::Nip11 | Source::PlatformManifest => false,
+            Source::PlatformManifest => false,
         };
-        if !fits {
+        if self.entry.one_request || !fits {
             return VersionMatch::Unreadable(Unreadable::MissingEvidence);
         }
         self.read_version_for_key(key, reply)
     }
 
-    fn read_version_for_key<'a>(
-        &self,
-        key: &EndpointKey,
-        reply: &'a Untrusted<String>,
-    ) -> VersionMatch<'a> {
+    fn read_version_for_key(&self, key: &EndpointKey, reply: &Untrusted<String>) -> VersionMatch {
         if *key != self.key {
             return VersionMatch::Unreadable(Unreadable::MissingEvidence);
         }
         match self.entry.version.pattern.version(reply) {
-            ReplyMatch::Read(t) => VersionMatch::Read(t),
+            ReplyMatch::Read(t) => VersionMatch::Read(t.to_owned()),
             ReplyMatch::NoMatch => VersionMatch::Unreadable(Unreadable::NotAVersion),
             ReplyMatch::Unreadable(x) => VersionMatch::Unreadable(x),
         }
@@ -1186,6 +1220,7 @@ pub struct Entry {
     upstream: Upstream,
     recognize: Recognize,
     version: Version,
+    one_request: bool,
     platform_map: Vec<PlatformMap>,
     advisories: Advisories,
     signing: Signing,
@@ -1317,9 +1352,20 @@ impl Entry {
     /// `replies[i]` is the field value of `identity_probes()[i]`, taken from that
     /// same connected peer, port and authority as the version call, in the
     /// same scan. Any probe that does not match is `NoMatch`; the wrong number of
-    /// replies, no identity probe or a source with no endpoint is
+    /// replies, no identity probe, a source with no endpoint or a one-request entry is
     /// `Unreadable(MissingEvidence)`.
     pub fn identify_endpoint(
+        &self,
+        key: &EndpointKey,
+        replies: &[Untrusted<String>],
+    ) -> ReplyMatch<Identified<'_>> {
+        if self.one_request {
+            return ReplyMatch::Unreadable(Unreadable::MissingEvidence);
+        }
+        self.match_endpoint(key, replies)
+    }
+
+    fn match_endpoint(
         &self,
         key: &EndpointKey,
         replies: &[Untrusted<String>],
@@ -1357,27 +1403,46 @@ impl Entry {
         })
     }
 
-    /// Identifies a NIP-11 endpoint and reads its version. `replies` and
-    /// `version_reply` must be fields of one response. This uses the same
-    /// identity check as [`Self::identify_endpoint`]. Once identified, the
-    /// version follows the same reply rules as [`Identified::read_version`].
-    /// Other sources return the identity result and a version of
-    /// `Some(Unreadable(MissingEvidence))`. Those sources use
-    /// [`Identified::read_version`].
-    pub fn identify_endpoint_and_read<'a>(
+    /// Identifies a one-request entry and reads its version from one whole JSON
+    /// reply, at most 64 KiB and 32 levels deep. JSON-RPC fields are under
+    /// `result`. The version is read only after identity is proved. Other entries
+    /// return `Unreadable(MissingEvidence)` and `None` and use
+    /// [`Self::identify_endpoint`] and [`Identified::read_version`].
+    pub fn identify_and_read_reply(
         &self,
         key: &EndpointKey,
-        replies: &[Untrusted<String>],
-        version_reply: &'a Untrusted<String>,
-    ) -> (ReplyMatch<Identified<'_>>, Option<VersionMatch<'a>>) {
-        let identity = self.identify_endpoint(key, replies);
-        let version = if self.version.source == Source::Nip11 {
-            match &identity {
-                ReplyMatch::Read(proof) => Some(proof.read_version_for_key(key, version_reply)),
-                _ => None,
-            }
-        } else {
-            Some(VersionMatch::Unreadable(Unreadable::MissingEvidence))
+        document: &Untrusted<String>,
+    ) -> (ReplyMatch<Identified<'_>>, Option<VersionMatch>) {
+        let missing = Unreadable::MissingEvidence;
+        if !self.one_request || key.kind != KeyKind::Endpoint {
+            return (ReplyMatch::Unreadable(missing), None);
+        }
+        // expose_untrusted: bounded JSON extraction, then the same field matchers as
+        // the detached methods. The raw document never leaves this method.
+        let document = document.expose_untrusted();
+        let field_value = |field: &str| {
+            let value = if self.version.source == Source::Rpc {
+                reply_field(document, &format!("result.{field}"))
+            } else {
+                reply_field(document, field)
+            };
+            value.map(Untrusted::new)
+        };
+        let Some(replies) = self
+            .identity_probes()
+            .iter()
+            .map(|probe| field_value(&probe.field))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return (ReplyMatch::Unreadable(missing), None);
+        };
+        let identity = self.match_endpoint(key, &replies);
+        let version = match &identity {
+            ReplyMatch::Read(proof) => Some(match field_value(&self.version.call.field) {
+                Some(reply) => proof.read_version_for_key(key, &reply),
+                None => VersionMatch::Unreadable(missing),
+            }),
+            _ => None,
         };
         (identity, version)
     }
@@ -3354,6 +3419,21 @@ fn parse_entry(t: &Table, stem: &str) -> R<Entry> {
     let upstream = parse_upstream(id, t)?;
     let recognize = parse_recognize(id, t, &upstream, &has_todo)?;
     let version = parse_version(id, t, &upstream, &recognize, &has_todo)?;
+    let mut probes = recognize
+        .probes
+        .iter()
+        .enumerate()
+        .filter(|(_, probe)| probe.port.is_none() || probe.port == version.endpoint_port);
+    let same_request = |probe: &Probe| {
+        probe.kind.as_str() == version.source.as_str()
+            && Some(&probe.call) == version.call.call.as_ref()
+    };
+    let one_request = probes.clone().any(|(_, probe)| same_request(probe));
+    if one_request && let Some((i, _)) = probes.find(|(_, probe)| !same_request(probe)) {
+        return Err(format!(
+            "recognize.probes[{i}] must use the same request as version.call"
+        ));
+    }
 
     let mut platform_map = Vec::new();
     for m in tables(t, "platform_map", "entry")? {
@@ -3402,6 +3482,7 @@ fn parse_entry(t: &Table, stem: &str) -> R<Entry> {
         upstream,
         recognize,
         version,
+        one_request,
         platform_map,
         advisories,
         signing,

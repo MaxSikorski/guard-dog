@@ -512,29 +512,17 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                     .iter()
                     .find(|(owner, _, _)| *owner == id)
                     .ok_or_else(missing)?;
-                let same_response = e.version_call().source() == Source::Nip11;
-                if same_response && (file, envelope) != (vfile, venvelope) {
-                    return Err(format!(
-                        "{id}: recording {n}: NIP-11 fields use different replies"
-                    ));
-                }
-                let replies = e
-                    .identity_probes()
-                    .iter()
-                    .map(|probe| {
-                        if same_response {
-                            reply_field(&document, envelope, probe.field())
-                        } else {
-                            recorded_reply(file, envelope, probe.field())
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(missing)?;
                 let key = ep();
-                if same_response {
-                    let (identity, version) = e.identify_endpoint_and_read(&key, &replies, &reply);
+                if (file, envelope) == (vfile, venvelope) {
+                    let (identity, version) = e.identify_and_read_reply(&key, &u(&document));
                     version.filter(|_| identity.is_read()).ok_or_else(missing)?
                 } else {
+                    let replies = e
+                        .identity_probes()
+                        .iter()
+                        .map(|probe| recorded_reply(file, envelope, probe.field()))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(missing)?;
                     let proof = e
                         .identify_endpoint(&key, &replies)
                         .read()
@@ -572,7 +560,7 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                 "{id}: recording {n}: version.call.field in the recorded reply differs from the manifest's reported value"
             ));
         }
-        if version != VersionMatch::Read(r.version.as_str()) {
+        if version.read() != Some(r.version.as_str()) {
             // Never the reply or the versions: only the service and the id.
             return Err(format!(
                 "{id}: the loaded entry on the recording {n} reply does not give the version the lab recorded"
@@ -1287,17 +1275,6 @@ fn version_regexes_read_other_forms_of_the_same_product() {
     let all = catalog::embedded().unwrap();
     let core = all.get("bitcoin-core").unwrap();
     let key = ep();
-    let ReplyMatch::Read(core) = core.identify_endpoint(
-        &key,
-        &[recorded_reply(
-            "bitcoind/getnetworkinfo.json",
-            "result.",
-            core.identity_probes()[0].field(),
-        )
-        .unwrap()],
-    ) else {
-        panic!("bitcoin-core: recorded reply did not identify the product");
-    };
     for (n, (raw, want)) in [
         ("/Satoshi:32.1.0/", Some("32.1")),
         ("/Satoshi:28.1.0/", Some("28.1")),
@@ -1311,7 +1288,11 @@ fn version_regexes_read_other_forms_of_the_same_product() {
     .enumerate()
     {
         assert!(
-            core.read_version(&key, &u(raw)).read() == want,
+            core.identify_and_read_reply(&key, &core_document(raw))
+                .1
+                .as_ref()
+                .and_then(VersionMatch::read)
+                == want,
             "bitcoin-core: wrong read for case {n}"
         );
     }
@@ -2675,36 +2656,114 @@ fn ep() -> EndpointKey {
     EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 7777)), "host-a.test")
 }
 
+const STRFRY_SOFTWARE: &str = "git+https://github.com/hoytech/strfry.git";
+
+fn strfry_document(software: &str, version: &str) -> Untrusted<String> {
+    u(&serde_json::json!({ "software": software, "version": version }).to_string())
+}
+
+fn core_document(subversion: &str) -> Untrusted<String> {
+    u(&serde_json::json!({ "result": { "subversion": subversion } }).to_string())
+}
+
+fn nutshell_document(version: &str) -> Untrusted<String> {
+    u(&serde_json::json!({ "version": version }).to_string())
+}
+
 #[test]
-fn round_28_nip11_reads_come_from_one_response() {
+fn round_29_one_request_entries_read_one_document() {
     let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
-    let fry = cat.get("strfry").expect("case 0: entry");
     let key = ep();
-    let software = [u("git+https://github.com/hoytech/strfry.git")];
-    let version = u("1.1.2");
-    let ReplyMatch::Read(proof) = fry.identify_endpoint(&key, &software) else {
-        panic!("case 0: identity proof");
-    };
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let core = cat.get("bitcoin-core").expect("case 1: entry");
+    let nut = cat.get("nutshell").expect("case 2: entry");
+    let software_only = u(&serde_json::json!({ "software": STRFRY_SOFTWARE }).to_string());
+    let (identity, version) = fry.identify_and_read_reply(&key, &software_only);
+    let proof = identity.read().expect("case 0: identity");
     assert!(
-        proof.read_version(&key, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
-        "case 0: version read"
+        version == Some(VersionMatch::Unreadable(Unreadable::MissingEvidence)),
+        "case 0: version"
     );
-    let (identity, read) = fry.identify_endpoint_and_read(&key, &software, &version);
-    assert!(identity.is_read(), "case 1: identity");
     assert!(
-        read == Some(VersionMatch::Read("1.1.2")),
-        "case 1: version read"
+        proof.read_version(&key, &u("1.1.2"))
+            == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 0: detached version"
     );
-    let (identity, read) = fry.identify_endpoint_and_read(&key, &[u("other-relay")], &version);
-    assert!(matches!(identity, ReplyMatch::NoMatch), "case 2: identity");
-    assert!(read.is_none(), "case 2: version read");
+    let (identity, version) =
+        fry.identify_and_read_reply(&key, &strfry_document("other-relay", "1.1.2"));
+    assert!(matches!(identity, ReplyMatch::NoMatch), "case 1: identity");
+    assert!(version.is_none(), "case 1: version");
+
+    for (i, (entry, document, expected)) in [
+        (fry, strfry_document(STRFRY_SOFTWARE, "1.1.2"), "1.1.2"),
+        (core, core_document("/Satoshi:32.1.0/"), "32.1"),
+        (nut, nutshell_document("Nutshell/0.21.0"), "0.21.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (identity, version) = entry.identify_and_read_reply(&key, &document);
+        let proof = identity
+            .read()
+            .unwrap_or_else(|| panic!("case {i}: identity"));
+        assert!(
+            version.as_ref().and_then(VersionMatch::read) == Some(expected),
+            "case {i}: version"
+        );
+        assert!(
+            proof.read_version(&key, &u(expected))
+                == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+            "case {i}: detached version"
+        );
+    }
+    for (i, (slug, field)) in [
+        ("strfry", STRFRY_SOFTWARE),
+        ("bitcoin-core", "/Satoshi:1.2.0/"),
+        ("bitcoin-core", "/Satoshi:32.1.0/"),
+        ("nutshell", "Nutshell/0.21.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = cat.get(slug).unwrap_or_else(|| panic!("case {i}: entry"));
+        assert!(
+            matches!(
+                entry.identify_endpoint(&key, &[u(field)]),
+                ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+            ),
+            "case {i}: detached identity"
+        );
+    }
+
     let lnd = cat.get("lnd").expect("case 3: entry");
-    let (identity, read) = lnd.identify_endpoint_and_read(&key, &[u("SERVER_ACTIVE")], &version);
-    assert!(identity.is_read(), "case 3: identity");
-    assert!(
-        read == Some(VersionMatch::Unreadable(Unreadable::MissingEvidence)),
-        "case 3: version read"
-    );
+    for (i, (entry, document)) in [
+        (fry, u(&serde_json::json!({
+            "software": STRFRY_SOFTWARE, "version": "1.1.2", "padding": "x".repeat(64 * 1024)
+        }).to_string())),
+        (fry, u(&format!(
+            r#"{{"software":"{STRFRY_SOFTWARE}","version":"1.1.2","padding":{}0{}}}"#,
+            "[".repeat(32), "]".repeat(32)
+        ))),
+        (fry, u(&format!(
+            r#"{{"software":"{STRFRY_SOFTWARE}","version":"1.1.2","padding":{}0{},"padding":0}}"#,
+            "[".repeat(32), "]".repeat(32)
+        ))),
+        (fry, u(r#"{"software":"other-relay","version":"1.1.2""#)),
+        (lnd, u(r#"{"state":"SERVER_ACTIVE","version":"0.21.6-beta"}"#)),
+        (core, u(r#"{"subversion":"/Satoshi:32.1.0/"}"#)),
+        (core, u(r#"{"result":[{"subversion":"/Satoshi:32.1.0/"}]}"#)),
+        (nut, u(r#"{"version":21}"#)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (identity, version) = entry.identify_and_read_reply(&key, &document);
+        assert!(
+            matches!(identity, ReplyMatch::Unreadable(Unreadable::MissingEvidence)),
+            "case {i}: document identity"
+        );
+        assert!(version.is_none(), "case {i}: document version");
+    }
 }
 
 #[test]
@@ -2767,39 +2826,44 @@ fn identity_comes_before_the_version() {
     // Codex catalog r2 HIGH 1: a version is read only from an identified product.
     let cat = catalog::embedded().unwrap();
     let fry = cat.get("strfry").unwrap();
-    assert!(matches!(
-        fry.identify_endpoint(&ep(), &[u("other-relay")]),
-        ReplyMatch::NoMatch
-    ));
-    let version = u("1.1.2");
-    let (identity, read) = fry.identify_endpoint_and_read(
-        &ep(),
-        &[u("git+https://github.com/hoytech/strfry.git")],
-        &version,
+    assert!(
+        matches!(
+            fry.identify_and_read_reply(&ep(), &strfry_document("other-relay", "1.1.2"))
+                .0,
+            ReplyMatch::NoMatch
+        ),
+        "case 0: identity"
     );
+    let (identity, read) =
+        fry.identify_and_read_reply(&ep(), &strfry_document(STRFRY_SOFTWARE, "1.1.2"));
     let id = identity.read().expect("case 0: identity");
     assert!(
-        read == Some(VersionMatch::Read("1.1.2")),
+        read.as_ref().and_then(VersionMatch::read) == Some("1.1.2"),
         "case 0: version read"
     );
     assert_eq!(id.entry().id(), "strfry");
     assert_eq!(id.by(), IdentifiedBy::Probes);
     // The wrong number of replies, or none, is missing evidence.
-    assert!(matches!(
-        fry.identify_endpoint(&ep(), &[]),
-        ReplyMatch::Unreadable(Unreadable::MissingEvidence)
-    ));
-    assert!(matches!(
-        fry.identify_endpoint(&ep(), &[u("a"), u("b")]),
-        ReplyMatch::Unreadable(Unreadable::MissingEvidence)
-    ));
+    let lnd = cat.get("lnd").unwrap();
+    let extra_replies = [u("a"), u("b")];
+    for (i, replies) in [&[][..], &extra_replies[..]].into_iter().enumerate() {
+        assert!(
+            matches!(
+                lnd.identify_endpoint(&ep(), replies),
+                ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+            ),
+            "case {i}: probe count"
+        );
+    }
 
     // Bitcoin Core: the identity probe refuses Knots and anything partial.
     let core = cat.get("bitcoin-core").unwrap();
-    let id = identified(core, "/Satoshi:32.1.0/");
-    assert_eq!(
-        id.read_version(&ep(), &u("/Satoshi:32.1.0/")),
-        VersionMatch::Read("32.1")
+    let (identity, version) =
+        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:32.1.0/"));
+    assert!(identity.is_read(), "case 0: identity");
+    assert!(
+        version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
+        "case 0: version"
     );
     for (n, raw) in [
         "/Satoshi:28.1.0/Knots:20250305/",
@@ -2811,7 +2875,7 @@ fn identity_comes_before_the_version() {
     {
         assert!(
             matches!(
-                core.identify_endpoint(&ep(), &[u(raw)]),
+                core.identify_and_read_reply(&ep(), &core_document(raw)).0,
                 ReplyMatch::NoMatch
             ),
             "bitcoin-core: reply {n} was identified"
@@ -2819,29 +2883,29 @@ fn identity_comes_before_the_version() {
     }
 
     // Evidence kind: the version source says which evidence it can use.
-    let lnd = cat.get("lnd").unwrap();
     let by_probe = identified(lnd, "SERVER_ACTIVE");
-    assert_eq!(
-        by_probe.read_version(&ep(), &u("0.21.6-beta")),
-        VersionMatch::Read("0.21.6-beta")
+    assert!(
+        by_probe.read_version(&ep(), &u("0.21.6-beta")).read() == Some("0.21.6-beta"),
+        "case 0: version"
     );
     let by_image = match lnd.identify_image(&ck(), &u("lightninglabs/lnd:v0.21.6-beta")) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
     assert_eq!(by_image.by(), IdentifiedBy::Image);
-    assert_eq!(
-        by_image.read_version(&ck(), &u("0.21.6-beta")),
-        VersionMatch::Unreadable(Unreadable::MissingEvidence)
+    assert!(
+        by_image.read_version(&ck(), &u("0.21.6-beta"))
+            == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 1: version"
     );
     let cln = cat.get("core-lightning").unwrap();
     let cln_image = match cln.identify_image(&ck(), &u("elementsproject/lightningd:v26.06.9")) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
-    assert_eq!(
-        cln_image.read_version(&ck(), &u("v26.06.9")),
-        VersionMatch::Read("26.06.9")
+    assert!(
+        cln_image.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
     );
     assert!(matches!(
         cln.identify_endpoint(&ep(), &[]),
@@ -2961,29 +3025,31 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
     let cat = catalog::embedded().unwrap();
     let lnd = cat.get("lnd").unwrap();
     let id = identified(lnd, "SERVER_ACTIVE");
-    for raw in ["", "garbage", "0.21.6"] {
-        assert_eq!(
-            id.read_version(&ep(), &u(raw)),
-            VersionMatch::Unreadable(Unreadable::NotAVersion),
-            "{raw:?}"
+    for (i, raw) in ["", "garbage", "0.21.6"].into_iter().enumerate() {
+        assert!(
+            id.read_version(&ep(), &u(raw)) == VersionMatch::Unreadable(Unreadable::NotAVersion),
+            "case {i}: version"
         );
     }
-    assert_eq!(
-        id.read_version(&ep(), &u(&"1".repeat(MAX_REPLY + 1))),
-        VersionMatch::Unreadable(Unreadable::TooLong)
+    assert!(
+        id.read_version(&ep(), &u(&"1".repeat(MAX_REPLY + 1)))
+            == VersionMatch::Unreadable(Unreadable::TooLong),
+        "case 3: version"
     );
-    assert_eq!(
-        id.read_version(&ep(), &u("١.٢.٣-beta")),
-        VersionMatch::Unreadable(Unreadable::NonAscii)
+    assert!(
+        id.read_version(&ep(), &u("١.٢.٣-beta")) == VersionMatch::Unreadable(Unreadable::NonAscii),
+        "case 4: version"
     );
     // A release candidate is identified by Bitcoin Core's probe, and its version is unread.
     let core = cat.get("bitcoin-core").unwrap();
-    let rc = identified(core, "/Satoshi:0.21.0rc1/");
-    assert_eq!(
-        rc.read_version(&ep(), &u("/Satoshi:0.21.0rc1/")),
-        VersionMatch::Unreadable(Unreadable::NotAVersion)
+    let (identity, version) =
+        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:0.21.0rc1/"));
+    assert!(identity.is_read(), "case 0: identity");
+    assert!(
+        version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
+        "case 0: version"
     );
-    // Every network-source entry: an identified read of a 257-byte reply is TooLong.
+    // Every network-source entry refuses an overlong field at the first stage that reads it.
     let mut seen = Vec::new();
     for e in cat.entries() {
         if !matches!(
@@ -3000,18 +3066,32 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
             .find(|(i, _)| *i == e.id())
             .unwrap_or_else(|| panic!("{}: add its identity reply to IDENTITY_REPLIES", e.id()));
         let long = format!("{}{}", "1".repeat(MAX_REPLY), ".0.0");
-        let version = u(&long);
-        let read = if e.version_call().source() == Source::Nip11 {
-            let (identity, read) = e.identify_endpoint_and_read(&ep(), &[u(reply)], &version);
-            assert!(identity.is_read(), "case 0: identity");
-            read
-        } else {
-            Some(identified(e, reply).read_version(&ep(), &version))
+        let key = ep();
+        let (identity, version) = match e.id() {
+            "bitcoin-core" => e.identify_and_read_reply(&key, &core_document(&long)),
+            "nutshell" => e.identify_and_read_reply(&key, &nutshell_document(&long)),
+            "strfry" => e.identify_and_read_reply(&key, &strfry_document(reply, &long)),
+            _ => {
+                let proof = identified(e, reply);
+                let version = proof.read_version(&key, &u(&long));
+                (ReplyMatch::Read(proof), Some(version))
+            }
         };
-        assert!(
-            read == Some(VersionMatch::Unreadable(Unreadable::TooLong)),
-            "case 0: version read"
-        );
+        if matches!(e.id(), "bitcoin-core" | "nutshell") {
+            assert!(
+                matches!(identity, ReplyMatch::Unreadable(Unreadable::TooLong)),
+                "{}: identity",
+                e.id()
+            );
+            assert!(version.is_none(), "{}: version", e.id());
+        } else {
+            assert!(identity.is_read(), "{}: identity", e.id());
+            assert!(
+                version == Some(VersionMatch::Unreadable(Unreadable::TooLong)),
+                "{}: version",
+                e.id()
+            );
+        }
         seen.push(e.id());
     }
     assert_eq!(seen.len(), IDENTITY_REPLIES.len(), "{seen:?}");
@@ -4221,21 +4301,13 @@ fn recorded_reply_at(
     ))
 }
 
-fn recorded_document_at(root: &Path, file: &str) -> Result<serde_json::Value, String> {
+fn recorded_document_at(root: &Path, file: &str) -> Result<String, String> {
     let path = reply_path(root, file)?;
-    let text = fs::read_to_string(path).map_err(|_| "could not read a recorded reply")?;
-    parse_json(&text, "a recorded reply")
+    fs::read_to_string(path).map_err(|_| "could not read a recorded reply".into())
 }
 
-fn reply_field(
-    mut v: &serde_json::Value,
-    envelope: &str,
-    field: &str,
-) -> Option<Untrusted<String>> {
-    for part in format!("{envelope}{field}").split('.') {
-        v = v.get(part)?;
-    }
-    v.as_str().map(u)
+fn reply_field(document: &str, envelope: &str, field: &str) -> Option<Untrusted<String>> {
+    catalog::__test_only_reply_field(document, &format!("{envelope}{field}")).map(Untrusted::new)
 }
 
 #[test]
@@ -4259,15 +4331,12 @@ fn probes_read_the_recorded_replies() {
         let probe_field = e.identity_probes()[0].field();
         let key = ep();
         let version_field = e.version_call().call().field();
-        let version = if e.version_call().source() == Source::Nip11 {
+        let version = if probe_file == version_file {
             let document = recorded_document_at(&root(), probe_file)
                 .unwrap_or_else(|_| panic!("case 0: recorded reply"));
-            let probe_reply = reply_field(&document, envelope, probe_field).expect(&missing);
-            let version_reply = reply_field(&document, envelope, version_field).expect(&missing);
-            let (identity, version) =
-                e.identify_endpoint_and_read(&key, &[probe_reply], &version_reply);
+            let (identity, version) = e.identify_and_read_reply(&key, &Untrusted::new(document));
             assert!(identity.is_read(), "case 0: identity");
-            version == Some(VersionMatch::Read(expected))
+            version.as_ref().and_then(VersionMatch::read) == Some(expected)
         } else {
             let probe_reply = recorded_reply(probe_file, envelope, probe_field).expect(&missing);
             let version_reply =
@@ -4278,7 +4347,7 @@ fn probes_read_the_recorded_replies() {
                 .unwrap_or_else(|| {
                     panic!("{id}: the recorded probe reply did not identify the product")
                 });
-            proof.read_version(&key, &version_reply) == VersionMatch::Read(expected)
+            proof.read_version(&key, &version_reply).read() == Some(expected)
         };
         assert!(
             version,
@@ -4396,17 +4465,22 @@ fn identity_matches_the_product_marker_only() {
     // with the product kept, not "not this product".
     let cat = catalog::embedded().unwrap();
     let core = cat.get("bitcoin-core").unwrap();
-    let id = identified(core, "/Satoshi:28.1.0(mynode)/");
-    assert_eq!(
-        id.read_version(&ep(), &u("/Satoshi:28.1.0(mynode)/")),
-        VersionMatch::Unreadable(Unreadable::NotAVersion)
+    let (identity, version) =
+        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:28.1.0(mynode)/"));
+    assert!(identity.is_read(), "case 0: identity");
+    assert!(
+        version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
+        "case 0: version"
     );
     for (n, ok) in ["/Satoshi:32.1.0/", "/Satoshi:28.0.0rc1/", "/Satoshi:30.2/"]
         .into_iter()
         .enumerate()
     {
         assert!(
-            identified(core, ok).entry().id() == "bitcoin-core",
+            matches!(
+                core.identify_and_read_reply(&ep(), &core_document(ok)).0,
+                ReplyMatch::Read(proof) if proof.entry().id() == "bitcoin-core"
+            ),
             "bitcoin-core: reply {n} was not identified"
         );
     }
@@ -4422,21 +4496,26 @@ fn identity_matches_the_product_marker_only() {
     {
         assert!(
             matches!(
-                core.identify_endpoint(&ep(), &[u(raw)]),
+                core.identify_and_read_reply(&ep(), &core_document(raw)).0,
                 ReplyMatch::NoMatch
             ),
             "bitcoin-core: look-alike {n} was identified"
         );
     }
     let nut = cat.get("nutshell").unwrap();
-    let id = identified(nut, "Nutshell/0.21.0-rc1");
-    assert_eq!(
-        id.read_version(&ep(), &u("Nutshell/0.21.0-rc1")),
-        VersionMatch::Unreadable(Unreadable::NotAVersion)
+    let (identity, version) =
+        nut.identify_and_read_reply(&ep(), &nutshell_document("Nutshell/0.21.0-rc1"));
+    assert!(identity.is_read(), "case 0: identity");
+    assert!(
+        version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
+        "case 0: version"
     );
-    assert_eq!(
-        identified(nut, "Nutshell/0.21.0").read_version(&ep(), &u("Nutshell/0.21.0")),
-        VersionMatch::Read("0.21.0")
+    let (identity, version) =
+        nut.identify_and_read_reply(&ep(), &nutshell_document("Nutshell/0.21.0"));
+    assert!(identity.is_read(), "case 1: identity");
+    assert!(
+        version.as_ref().and_then(VersionMatch::read) == Some("0.21.0"),
+        "case 1: version"
     );
     for (n, raw) in [
         "Other/0.21.0",
@@ -4448,7 +4527,11 @@ fn identity_matches_the_product_marker_only() {
     .enumerate()
     {
         assert!(
-            matches!(nut.identify_endpoint(&ep(), &[u(raw)]), ReplyMatch::NoMatch),
+            matches!(
+                nut.identify_and_read_reply(&ep(), &nutshell_document(raw))
+                    .0,
+                ReplyMatch::NoMatch
+            ),
             "nutshell: look-alike {n} was identified"
         );
     }
@@ -4472,13 +4555,9 @@ fn round_21_only_core_release_numbers_identify_bitcoin_core() {
     {
         assert!(
             matches!(
-                core.identify_endpoint(&ep(), &[u(reply)]),
-                ReplyMatch::Read(_)
+                core.identify_and_read_reply(&ep(), &core_document(reply)).0,
+                ReplyMatch::Read(proof) if proof.entry().id() == "bitcoin-core"
             ),
-            "accepted case {i}"
-        );
-        assert!(
-            identified(core, reply).entry().id() == "bitcoin-core",
             "accepted case {i}"
         );
     }
@@ -4495,7 +4574,7 @@ fn round_21_only_core_release_numbers_identify_bitcoin_core() {
     {
         assert!(
             matches!(
-                core.identify_endpoint(&ep(), &[u(reply)]),
+                core.identify_and_read_reply(&ep(), &core_document(reply)).0,
                 ReplyMatch::NoMatch
             ),
             "refused case {i}"
@@ -4530,7 +4609,7 @@ fn identity_is_bound_to_one_observation() {
         "case 1: version read"
     );
     assert!(
-        proof.read_version(&a, &version) == VersionMatch::Read("0.21.6-beta"),
+        proof.read_version(&a, &version).read() == Some("0.21.6-beta"),
         "case 0: version read"
     );
     // The key shows nothing of its contents.
@@ -4546,23 +4625,27 @@ fn identity_is_bound_to_one_observation() {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
-    assert_eq!(
-        by_image.read_version(&ka, &u("v26.06.9")),
-        VersionMatch::Read("26.06.9")
+    assert!(
+        by_image.read_version(&ka, &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
     );
     // A second container of the same image (another tag) is not this proof's container.
     assert!(
         cln.identify_image(&kb, &u("elementsproject/lightningd:v26.06.8"))
             .is_read()
     );
-    for other in [
+    for (i, other) in [
         &kb,
         &cont("podman", "aaaa1111"), // same id, other runtime
         &a,                          // an endpoint key
-    ] {
-        assert_eq!(
-            by_image.read_version(other, &u("v26.06.9")),
-            VersionMatch::Unreadable(Unreadable::MissingEvidence)
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            by_image.read_version(other, &u("v26.06.9"))
+                == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+            "case {i}: version"
         );
     }
     // The wrong kind of key never identifies: image with an endpoint key, probes with a
@@ -4684,7 +4767,7 @@ fn round_24_container_proofs_do_not_cross_daemons() {
     };
     let reply = u("v26.06.9");
     assert!(
-        proof.read_version(&a, &reply) == VersionMatch::Read("26.06.9"),
+        proof.read_version(&a, &reply).read() == Some("26.06.9"),
         "case 0: version read"
     );
     assert!(
@@ -5365,21 +5448,20 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
-    for bare in ["7.19.0", "8.19.0", "26.06.9"] {
-        assert_eq!(
-            proof.read_version(&k, &u(bare)),
-            VersionMatch::Unreadable(Unreadable::NotAVersion),
-            "{bare}"
+    for (i, bare) in ["7.19.0", "8.19.0", "26.06.9"].into_iter().enumerate() {
+        assert!(
+            proof.read_version(&k, &u(bare)) == VersionMatch::Unreadable(Unreadable::NotAVersion),
+            "case {i}: version"
         );
     }
-    assert_eq!(
-        proof.read_version(&k, &u("v26.06.9")),
-        VersionMatch::Read("26.06.9")
+    assert!(
+        proof.read_version(&k, &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
     );
     // A prefixed reply is allowed by design: the entry's own regex decides.
-    assert_eq!(
-        proof.read_version(&k, &u("v7.19.0")),
-        VersionMatch::Read("7.19.0")
+    assert!(
+        proof.read_version(&k, &u("v7.19.0")).read() == Some("7.19.0"),
+        "case 0: version"
     );
     // The shipped entry reads its prefixed form and refuses the bare one.
     let cat = catalog::embedded().unwrap();
@@ -5388,25 +5470,21 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
-    assert_eq!(
-        proof.read_version(&k, &u("v26.06.9")),
-        VersionMatch::Read("26.06.9")
+    assert!(
+        proof.read_version(&k, &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
     );
-    assert_eq!(
-        proof.read_version(&k, &u("26.06.9")),
-        VersionMatch::Unreadable(Unreadable::NotAVersion)
+    assert!(
+        proof.read_version(&k, &u("26.06.9")) == VersionMatch::Unreadable(Unreadable::NotAVersion),
+        "case 1: version"
     );
     // strfry is in PLAIN_VERSION_OK: its bare version is read.
     let fry = cat.get("strfry").expect("case 0: entry");
-    let version = u("1.1.2");
-    let (identity, read) = fry.identify_endpoint_and_read(
-        &ep(),
-        &[u("git+https://github.com/hoytech/strfry.git")],
-        &version,
-    );
+    let (identity, read) =
+        fry.identify_and_read_reply(&ep(), &strfry_document(STRFRY_SOFTWARE, "1.1.2"));
     assert!(identity.is_read(), "case 0: identity");
     assert!(
-        read == Some(VersionMatch::Read("1.1.2")),
+        read.as_ref().and_then(VersionMatch::read) == Some("1.1.2"),
         "case 0: version read"
     );
 }
@@ -5909,7 +5987,10 @@ fn a_partial_capture_cannot_make_a_bare_reply_readable() {
         ReplyMatch::Read(i) => i,
         _ => panic!("the image did not identify Core Lightning"),
     };
-    assert!(proof.read_version(&ck(), &u("v26.06.9")) == VersionMatch::Read("26.06.9"));
+    assert!(
+        proof.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
+    );
     assert!(
         !matches!(
             proof.read_version(&ck(), &u("7.26.06.9")),
@@ -5945,8 +6026,14 @@ fn a_digits_only_reply_cannot_skip_the_permitted_majors() {
             "a bare reply was read: {bare}"
         );
     }
-    assert!(proof.read_version(&ck(), &u("v26.06.9")) == VersionMatch::Read("26.06.9"));
-    assert!(proof.read_version(&ck(), &u("v7")) == VersionMatch::Read("7"));
+    assert!(
+        proof.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
+        "case 0: version"
+    );
+    assert!(
+        proof.read_version(&ck(), &u("v7")).read() == Some("7"),
+        "case 1: version"
+    );
 }
 
 #[test]
