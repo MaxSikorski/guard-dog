@@ -232,13 +232,28 @@ const fn wif_end_at(v: &[u8], i: usize) -> usize {
     }
 }
 
+const fn mini_key_end_at(v: &[u8], i: usize) -> usize {
+    if !matches!(at(v, i), Some(b'S'))
+        || (i > 0 && matches!(at(v, i - 1), Some(c) if in_class(c, B58)))
+    {
+        return NONE;
+    }
+    let n = count_class(v, i, B58, 31);
+    if n == 22 || n == 30 { i + n - 1 } else { NONE }
+}
+
+#[cfg(test)]
+pub(crate) fn has_mini_key(v: &[u8]) -> bool {
+    (0..v.len()).any(|i| mini_key_end_at(v, i) != NONE)
+}
+
 /// The well-known pasted token shapes (rules T3 and T8 to T10 and the later formats), matched
 /// contiguously at `i`: the index of the byte that completes the minimal match, or `NONE`.
 /// Both layers use this one function (the loader through [`has_token`]), so they agree.
 ///
 /// - macaroon body: `AgE` or `AgF`, then 30 of `[A-Za-z0-9+/_=-]` (case kept);
 /// - OpenAI-style `sk-`, then 20 of `[A-Za-z0-9_-]`, after a non-word byte, any case;
-/// - Stripe-style `sk_live_`, `sk_test_`, `rk_live_`, then 20 letters or digits, any case;
+/// - Stripe-style `sk_live_`, `sk_test_`, `rk_live_`, `rk_test_`, then 20 letters or digits, any case;
 /// - GitHub `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, then 30 letters or digits, and `github_pat_`,
 ///   then 20 of `[A-Za-z0-9_]`, any case;
 /// - GitLab `glpat-`, then 20 of `[A-Za-z0-9_-]`, any case;
@@ -246,7 +261,8 @@ const fn wif_end_at(v: &[u8], i: usize) -> usize {
 /// - AWS `AKIA` or `ASIA`, then 16 capitals or digits, anywhere, no word boundary;
 /// - Google `AIza`, then 35 of `[A-Za-z0-9_-]`;
 /// - WIF private key: a maximal Base58 run of 51 bytes starting `5` or `9`, or 52 starting
-///   `K`, `L` or `c`.
+///   `K`, `L` or `c`;
+/// - Casascius mini private key: a maximal Base58 run of 22 or 30 bytes starting `S`.
 const fn token_end_at(v: &[u8], i: usize) -> usize {
     let mut best = NONE;
     let Some(c) = at(v, i) else { return NONE };
@@ -300,6 +316,8 @@ const fn token_end_at(v: &[u8], i: usize) -> usize {
             best = min(best, prefix_run_any_case(v, i, b"sk_live_", ALNUM, 20));
             best = min(best, prefix_run_any_case(v, i, b"sk_test_", ALNUM, 20));
             best = min(best, prefix_run_any_case(v, i, b"rk_live_", ALNUM, 20));
+            best = min(best, prefix_run_any_case(v, i, b"rk_test_", ALNUM, 20));
+            best = min(best, mini_key_end_at(v, i));
         }
         b'5' | b'9' | b'K' | b'L' | b'c' => best = wif_end_at(v, i),
         _ => {}

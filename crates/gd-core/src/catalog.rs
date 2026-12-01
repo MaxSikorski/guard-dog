@@ -2419,8 +2419,9 @@ fn check_field(t: &Table, ctx: &str) -> R<String> {
 
 /// Does `v` hold a dotted-decimal address (four groups of one to three digits) outside the three
 /// documentation ranges? A candidate can start at any ASCII digit except after another digit
-/// or after a dot that follows a digit. The four groups are parsed whole, without running into
-/// another digit, and the documentation ranges apply to that whole parse.
+/// or after a dot preceded by one to three ASCII digits with no ASCII alphanumeric immediately
+/// before them. The four groups are parsed whole, without running into another digit, and the
+/// documentation ranges apply to that whole parse.
 fn has_public_ipv4(v: &[u8]) -> bool {
     let digits_at = |i: usize| {
         v.get(i..).map_or(0, |r| {
@@ -2429,11 +2430,20 @@ fn has_public_ipv4(v: &[u8]) -> bool {
     };
     for (i, c) in v.iter().enumerate() {
         let previous = i.checked_sub(1).and_then(|p| v.get(p));
-        let preceded_by_digit_and_dot =
-            previous == Some(&b'.') && i >= 2 && v.get(i - 2).is_some_and(u8::is_ascii_digit);
+        let preceded_by_numeric_label = if previous == Some(&b'.') {
+            let dot = i - 1;
+            let mut start = dot;
+            while start > 0 && v.get(start - 1).is_some_and(u8::is_ascii_digit) {
+                start -= 1;
+            }
+            (1..=3).contains(&(dot - start))
+                && (start == 0 || !v.get(start - 1).is_some_and(u8::is_ascii_alphanumeric))
+        } else {
+            false
+        };
         let starts = c.is_ascii_digit()
             && !previous.is_some_and(u8::is_ascii_digit)
-            && !preceded_by_digit_and_dot;
+            && !preceded_by_numeric_label;
         if starts {
             let mut pos = i;
             let mut groups = 0;
@@ -4634,6 +4644,9 @@ mod tests {
                         detected == loader_refuses(text),
                         "nsec build and loader disagree"
                     );
+                    if negative {
+                        prop_assume!(!crate::catalog_scan::has_mini_key(text.as_bytes()));
+                    }
                     prop_assert!(detected != negative, "the nsec guard got a spelling wrong");
                     Ok(())
                 });
@@ -5091,6 +5104,7 @@ mod tests {
             format!("sk_live_{}", q(24)),
             format!("sk_test_{}", q(24)),
             format!("rk_live_{}", q(24)),
+            format!("rk_test_{}", "Q7m".repeat(8)),
             format!("SK_LIVE_{}", q(24)),
             format!("github_pat_{}", q(30)),
             format!("glpat-{}", q(20)),
@@ -5112,7 +5126,7 @@ mod tests {
 
     #[test]
     fn round_20_a_pasted_token_is_refused_by_load_and_by_the_build_scan() {
-        for token in pasted_tokens() {
+        for (i, token) in pasted_tokens().into_iter().enumerate() {
             let docs = [
                 (
                     "summary",
@@ -5126,16 +5140,8 @@ mod tests {
                 ("key", format!("\"{token}\" = 1\n{LND}")),
             ];
             for (place, doc) in docs {
-                assert!(
-                    load_refuses_as_secret(&doc),
-                    "load accepted a pasted token (place: {place}, length {})",
-                    token.len()
-                );
-                assert!(
-                    credential_line(&doc) != 0,
-                    "the build scan accepted a pasted token (place: {place}, length {})",
-                    token.len()
-                );
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+                assert!(credential_line(&doc) != 0, "case {i}: {place}");
             }
         }
     }
@@ -5366,6 +5372,82 @@ mod tests {
         assert!(
             load_refuses_as_secret(&format!("{LND}\n# relay.10.0.0.1.nip.io\n")),
             "LND comment"
+        );
+    }
+
+    #[test]
+    fn round_22_mini_private_keys_are_refused() {
+        for (i, token) in [
+            format!("S{}", "Q".repeat(29)),
+            format!("S{}", "Q".repeat(21)),
+            format!("S{}115W", "Q".repeat(25)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                (
+                    "summary",
+                    lnd_with_summary(&format!("summary = \"{token}\"")),
+                ),
+                ("comment", format!("{LND}\n# {token}\n")),
+                (
+                    "array element",
+                    format!("{LND}\nnest = [\"x\", \"{token}\"]\n"),
+                ),
+                ("key", format!("\"{token}\" = 1\n{LND}")),
+            ] {
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+                assert!(credential_line(&doc) != 0, "case {i}: {place}");
+            }
+        }
+        for (i, text) in [
+            format!("S{}", "Q".repeat(28)),
+            format!("S{}", "Q".repeat(30)),
+            format!("S{}", "Q".repeat(20)),
+            format!("T{}", "Q".repeat(29)),
+            format!("S{}l{}", "Q".repeat(14), "Q".repeat(14)),
+            "Signet and regtest only".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", format!("format = 1\nsummary = \"{text}\"\n")),
+                ("comment", format!("format = 1\n# {text}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok(), "case {i}: {place}");
+                assert!(credential_line(&doc) == 0, "case {i}: {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_22_ipv4_after_a_digit_ending_label_is_refused() {
+        for (i, (text, accepted)) in [
+            ("relay2024.10.0.0.1.nip.io", false),
+            ("node7.192.168.1.10", false),
+            ("host-2024.10.0.0.1", false),
+            ("see v32.1.0 notes", true),
+            ("blob/v32.1/src", true),
+            ("lnd v0.18.3", true),
+            ("relay.203.0.113.7.nip.io", true),
+            ("1.2.3.4.5 is not an address", false),
+            ("v1.0.0.1-beta", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", format!("format = 1\nsummary = \"{text}\"\n")),
+                ("comment", format!("format = 1\n# {text}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok() == accepted, "case {i}: {place}");
+            }
+        }
+        assert!(
+            load_refuses_as_secret(&format!("{LND}\n# relay2024.10.0.0.1.nip.io\n")),
+            "case 0: LND comment"
         );
     }
 
