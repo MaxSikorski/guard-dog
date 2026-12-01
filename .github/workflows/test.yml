@@ -98,13 +98,19 @@ jobs:
       # The build embeds every catalog file with include_str!, which follows a
       # symlink. Only plain files may sit in catalog/ (no symlink, folder,
       # device or pipe), so a catalog change can't pull another file into the
-      # binary. Runs on every PR, docs-only ones too; it needs no toolchain.
+      # binary. The folder itself must be a real folder, not a symlink. Runs
+      # on every PR, docs-only ones too; it needs no toolchain.
       - name: catalog/ holds only regular files
         run: |
           set -euo pipefail
+          if [ -L catalog ] || [ ! -d catalog ]; then
+            echo "catalog must be a real folder, not a symlink."
+            exit 1
+          fi
           odd=$(find catalog -mindepth 1 ! -type f -print | wc -l)
           if [ "${odd}" -ne 0 ]; then
             echo "catalog/ has ${odd} entries that are not regular files."
+            echo "List them with: find catalog -mindepth 1 ! -type f"
             exit 1
           fi
           echo "catalog/ holds only regular files."
