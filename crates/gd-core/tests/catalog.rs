@@ -517,7 +517,12 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                     .iter()
                     .find(|(svc, _, _)| *svc == r.service)
                     .ok_or_else(missing)?;
-                let key = ck();
+                let key = EndpointKey::for_container(
+                    "docker",
+                    &u(RECORDING_DAEMON),
+                    &u(RECORDING_CONTAINER),
+                )
+                .ok_or_else(missing)?;
                 let ReplyMatch::Read(proof) = e.identify_image(&key, &u(image)) else {
                     return Err(missing());
                 };
@@ -681,7 +686,7 @@ fn check_lab(
             .ok_or(format!("lab item {n} has no catalog entry"))?;
         // The production matcher decides on the lab file's image reference exactly as written.
         let loaded = loaded_entry(id, entry)?;
-        let key = EndpointKey::for_container("docker", &u("lab")).unwrap();
+        let key = EndpointKey::for_container("docker", &u(TEST_DAEMON), &u("lab")).unwrap();
         if !matches!(loaded.identify_image(&key, &u(repo)), ReplyMatch::Read(_)) {
             return Err(format!(
                 "{id}: lab item {n}: the image matches none of recognize.images"
@@ -2630,9 +2635,15 @@ const IDENTITY_REPLIES: [(&str, &str); 4] = [
     ("strfry", "git+https://github.com/hoytech/strfry.git"),
 ];
 
+/// The recording judge checks one recorded daemon, so one fixed id stands for it.
+/// The scanner (C1) supplies the real daemon id it observes.
+const RECORDING_DAEMON: &str = "fake-recording-daemon";
+const RECORDING_CONTAINER: &str = "c1";
+const TEST_DAEMON: &str = "fake-test-daemon";
+
 /// A container key for tests that only need some container.
 fn ck() -> EndpointKey {
-    EndpointKey::for_container("docker", &u("c1")).unwrap()
+    EndpointKey::for_container("docker", &u(TEST_DAEMON), &u("c1")).unwrap()
 }
 
 /// The key of the one endpoint the tests observe.
@@ -4420,7 +4431,9 @@ fn identity_is_bound_to_one_observation() {
     assert_eq!(format!("{a:?}"), "EndpointKey(..)");
     // An image proof is bound to the container it was taken from, never to the image name.
     let cln = cat.get("core-lightning").unwrap();
-    let cont = |runtime: &str, id: &str| EndpointKey::for_container(runtime, &u(id)).unwrap();
+    let cont = |runtime: &str, id: &str| {
+        EndpointKey::for_container(runtime, &u(TEST_DAEMON), &u(id)).unwrap()
+    };
     let ka = cont("docker", "aaaa1111");
     let kb = cont("docker", "bbbb2222");
     let by_image = match cln.identify_image(&ka, &u("elementsproject/lightningd:v26.06.9")) {
@@ -4458,21 +4471,55 @@ fn identity_is_bound_to_one_observation() {
     ));
     // A container key needs a runtime slug and a well-formed id.
     let hex64 = "ab".repeat(32);
-    assert!(EndpointKey::for_container("docker", &u(&hex64)).is_some());
-    for (runtime, id) in [
+    assert!(EndpointKey::for_container("docker", &u(TEST_DAEMON), &u(&hex64)).is_some());
+    for (i, (runtime, id)) in [
         ("", "aaaa1111"),
         ("Docker", "aaaa1111"),
         ("docker", ""),
         ("docker", "aa/bb"),
         ("docker", &"a".repeat(129)),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
-            EndpointKey::for_container(runtime, &u(id)).is_none(),
-            "{runtime} {}",
-            id.len()
+            EndpointKey::for_container(runtime, &u(TEST_DAEMON), &u(id)).is_none(),
+            "case {i}: container key"
         );
     }
-    assert!(EndpointKey::for_container("docker", &u(&"a".repeat(128))).is_some());
+    assert!(EndpointKey::for_container("docker", &u(TEST_DAEMON), &u(&"a".repeat(128))).is_some());
+}
+
+#[test]
+fn round_24_container_proofs_do_not_cross_daemons() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let cln = cat
+        .get("core-lightning")
+        .unwrap_or_else(|| panic!("case 0: entry"));
+    let key = |daemon: &str| EndpointKey::for_container("docker", &u(daemon), &u("c1"));
+    let a = key("fake-daemon:aaaa").unwrap_or_else(|| panic!("case 0: daemon key"));
+    let b = key("fake-daemon:bbbb").unwrap_or_else(|| panic!("case 1: daemon key"));
+    assert!(a != b, "case 0: key comparison");
+    let ReplyMatch::Read(proof) = cln.identify_image(&a, &u("elementsproject/lightningd:v26.06.9"))
+    else {
+        panic!("case 0: image proof");
+    };
+    let reply = u("v26.06.9");
+    assert!(
+        proof.read_version(&a, &reply) == VersionMatch::Read("26.06.9"),
+        "case 0: version read"
+    );
+    assert!(
+        proof.read_version(&b, &reply) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 1: version read"
+    );
+    for (i, daemon) in ["", "fake/daemon", &"a".repeat(129)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(key(daemon).is_none(), "case {i}: invalid daemon key");
+    }
+    assert!(key(&"a".repeat(128)).is_some(), "case 0: daemon length");
 }
 
 #[test]
@@ -5135,7 +5182,7 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
         r"regex = '^v?(?P<version>26\.06\.9|[78]\.19\.0)$'",
     );
     let e = catalog::load("core-lightning", &text).unwrap();
-    let k = EndpointKey::for_container("docker", &u("c1")).unwrap();
+    let k = ck();
     let proof = match e.identify_image(&k, &u("elementsproject/lightningd:v26.06.9")) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),

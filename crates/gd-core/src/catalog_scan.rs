@@ -253,30 +253,100 @@ const fn telegram_end_at(v: &[u8], i: usize) -> usize {
     }
 }
 
-/// Find the first key-like value after a secret-sounding name on the same line.
+const fn named_value_start(v: &[u8], start: usize, name: &[u8]) -> usize {
+    if matches!(name, b"authorization") {
+        if starts_with(v, start, b"bearer ", true) {
+            return start + 7;
+        }
+        if starts_with(v, start, b"basic ", true) {
+            return start + 6;
+        }
+    }
+    if matches!(name, b"rpcauth") {
+        let mut j = start;
+        while matches!(at(v, j), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        {
+            j += 1;
+        }
+        if j > start && matches!(at(v, j), Some(b':')) {
+            return j + 1;
+        }
+    }
+    start
+}
+
+const fn named_value_run(v: &[u8], start: usize) -> (usize, bool) {
+    let mut j = start;
+    let (mut letter, mut digit) = (false, false);
+    while let Some(c) = at(v, j) {
+        if !in_class(c, MIX) {
+            break;
+        }
+        letter |= c.is_ascii_alphabetic();
+        digit |= c.is_ascii_digit();
+        j += 1;
+        if j - start >= 16 && letter && digit {
+            return (j, true);
+        }
+    }
+    (j, false)
+}
+
+/// Check strings in a bracketed value. The loader supplies decoded strings with their
+/// boundaries marked, and the compile-time guard sees the quotes as written.
+const fn named_collection_run(v: &[u8], start: usize, name: &[u8]) -> (usize, bool) {
+    let mut j = start + 1;
+    let mut depth = 1;
+    while let Some(c) = at(v, j) {
+        j += 1;
+        match c {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'#' => {
+                while matches!(at(v, j), Some(byte) if byte != b'\n') {
+                    j += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let value = j;
+                while let Some(byte) = at(v, j) {
+                    j += 1;
+                    if byte == c {
+                        break;
+                    }
+                    if c == b'"' && byte == b'\\' {
+                        j += 1;
+                    }
+                }
+                let mut next = j;
+                while matches!(at(v, next), Some(b' ' | b'\t')) {
+                    next += 1;
+                }
+                if !matches!(at(v, next), Some(b'=' | b':')) {
+                    let (end, found) = named_value_run(v, named_value_start(v, value, name));
+                    if found {
+                        return (end, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (j, false)
+}
+
+/// Find the first key-like value after a secret-sounding name.
 pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
-    const NAMES: &[&[u8]] = &[
-        b"api_key",
-        b"apikey",
-        b"x_api_key",
-        b"api_token",
-        b"access_token",
-        b"auth_token",
-        b"token",
-        b"secret",
-        b"client_secret",
-        b"secret_key",
-        b"access_key",
-        b"private_key",
-        b"password",
-        b"passwd",
-        b"pass",
-        b"auth",
-        b"authorization",
-        b"bearer",
-    ];
     let mut i = 0;
     let mut checked_through = 0;
+    let mut collection_checked_through = 0;
+    let mut authorization_checked_through = 0;
+    let mut rpcauth_checked_through = 0;
     while let Some(first) = at(v, i) {
         let start = i;
         i += 1;
@@ -285,7 +355,28 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
         {
             continue;
         }
-        let mut names = NAMES;
+        let mut names: &[&[u8]] = match first.to_ascii_lowercase() {
+            b'a' => &[
+                b"api_key",
+                b"apikey",
+                b"api_token",
+                b"access_token",
+                b"access_key",
+                b"auth_token",
+                b"auth",
+                b"authorization",
+                b"adminkey",
+            ],
+            b'b' => &[b"bearer"],
+            b'c' => &[b"client_secret"],
+            b'i' => &[b"inkey"],
+            b'p' => &[b"private_key", b"password", b"passwd", b"pass"],
+            b'r' => &[b"rpcpassword", b"rpcpass", b"rpcauth"],
+            b's' => &[b"secret", b"secret_key"],
+            b't' => &[b"token"],
+            b'x' => &[b"x_api_key"],
+            _ => continue,
+        };
         while let Some((name, rest)) = names.split_first() {
             names = rest;
             let mut j = start;
@@ -313,7 +404,8 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
             while matches!(at(v, j), Some(b' ' | b'\t')) {
                 j += 1;
             }
-            if matches!(at(v, j), Some(b':' | b'=')) {
+            let separator = at(v, j);
+            if matches!(separator, Some(b':' | b'=')) {
                 j += 1;
                 while matches!(at(v, j), Some(b' ' | b'\t')) {
                     j += 1;
@@ -323,36 +415,37 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
             } else {
                 continue;
             }
+            if matches!(separator, Some(b'=')) && matches!(at(v, j), Some(b'[' | b'{')) {
+                // A containing collection already checked these strings with the same rule.
+                let checked = match *name {
+                    b"authorization" => &mut authorization_checked_through,
+                    b"rpcauth" => &mut rpcauth_checked_through,
+                    _ => &mut collection_checked_through,
+                };
+                if j >= *checked {
+                    let (end, found) = named_collection_run(v, j, name);
+                    if found {
+                        return Some(end - 1);
+                    }
+                    *checked = end;
+                }
+                continue;
+            }
             if matches!(at(v, j), Some(b'"' | b'\'')) {
                 j += 1;
             }
-            if matches!(*name, b"authorization") {
-                if starts_with(v, j, b"bearer ", true) {
-                    j += 7;
-                } else if starts_with(v, j, b"basic ", true) {
-                    j += 6;
-                }
-            }
+            j = named_value_start(v, j, name);
 
             // A later value starting inside a failed run is a suffix of that run and
             // cannot pass either. It may still start past the run, after whitespace.
             if j < checked_through {
                 continue;
             }
-            let value_start = j;
-            let (mut letter, mut digit) = (false, false);
-            while let Some(c) = at(v, j) {
-                if !in_class(c, MIX) {
-                    break;
-                }
-                letter |= c.is_ascii_alphabetic();
-                digit |= c.is_ascii_digit();
-                j += 1;
-                if j - value_start >= 16 && letter && digit {
-                    return Some(j - 1);
-                }
+            let (end, found) = named_value_run(v, j);
+            if found {
+                return Some(end - 1);
             }
-            checked_through = j;
+            checked_through = end;
         }
     }
     None

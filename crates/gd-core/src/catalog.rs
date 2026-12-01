@@ -722,24 +722,34 @@ impl EndpointKey {
         }
     }
 
-    /// The key of one container, as its runtime reports it. `runtime` names the runtime
-    /// (a slug, such as `docker` or `podman`); `container_id` is the runtime's id for the
-    /// container (the full id, the same spelling everywhere in one scan). `None` when either
-    /// is not well formed: then the caller has no container identity, so version unknown.
+    /// The key of one container on the daemon that reports it. `runtime` is a slug such
+    /// as `docker` or `podman`. `daemon` is the observed runtime instance id (for example,
+    /// Docker's `info` ID), and `container_id` is the full id the daemon reports. Use the
+    /// same spelling throughout the scan. A missing or malformed id gives `None`, leaving
+    /// the version unknown.
     #[must_use]
-    pub fn for_container(runtime: &str, container_id: &Untrusted<String>) -> Option<Self> {
-        // expose_untrusted: checked for length and characters, then only compared.
+    pub fn for_container(
+        runtime: &str,
+        daemon: &Untrusted<String>,
+        container_id: &Untrusted<String>,
+    ) -> Option<Self> {
+        // expose_untrusted: both ids are checked for length and characters, then only compared.
+        let daemon = daemon.expose_untrusted();
         let id = container_id.expose_untrusted();
+        let daemon_ok = (1..=128).contains(&daemon.len())
+            && daemon
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'));
         let id_ok = (1..=128).contains(&id.len())
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-        if !is_slug(runtime) || !id_ok {
+        if !is_slug(runtime) || !daemon_ok || !id_ok {
             return None;
         }
         Some(Self {
             kind: KeyKind::Container,
-            id: format!("{runtime}\u{0}{id}"),
+            id: format!("{runtime}\u{0}{daemon}\u{0}{id}"),
         })
     }
 }
@@ -1311,7 +1321,7 @@ impl Entry {
     /// Does this container image (the reference the container runtime reports)
     /// belong to this product? `key` is the container's own key
     /// ([`EndpointKey::for_container`]): the proof is bound to that container
-    /// instance, never to the image name, so a second container of the same
+    /// on the reporting daemon, so a second container of the same
     /// image has to be identified on its own. A key that is not a container key,
     /// or an entry with no images, is `Unreadable(MissingEvidence)` (cannot
     /// tell), never `NoMatch`. A reference that is not well formed under one
@@ -1800,7 +1810,7 @@ fn fixed() -> R<&'static Fixed> {
 const INLINE_FLAGS: &str = r"\(\?[a-zA-Z-]+[:)]";
 const HOST_LIKE: &str = r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+\b";
 const FORTY_HEX: &str = r"\b[0-9a-fA-F]{40}\b";
-const IPV6_CANDIDATE: &str = r"[0-9A-Fa-f:]{2,}";
+const IPV6_CANDIDATE: &str = r"(?:[0-9A-Fa-f:]*:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9A-Fa-f:]{2,})";
 const PASTED_TOKEN_SHAPE: &str = "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, WIF or mini private key, named secret, age key or Telegram bot token)";
 
 /// The secret shapes: a regex, or a scan shared with the compile-time guard.
@@ -2419,8 +2429,9 @@ fn check_field(t: &Table, ctx: &str) -> R<String> {
 /// documentation ranges? A candidate can start at any ASCII digit except after another digit
 /// or after a dot preceded by one to three ASCII digits with no ASCII alphanumeric immediately
 /// before them. The four groups are parsed whole, without running into another digit, and the
-/// documentation ranges apply to that whole parse.
-fn has_public_ipv4(v: &[u8]) -> bool {
+/// documentation ranges apply to that whole parse. Tails already covered by a documentation
+/// IPv6 parse are part of that literal.
+fn has_public_ipv4(v: &[u8], documentation_tails: &[std::ops::Range<usize>]) -> bool {
     let digits_at = |i: usize| {
         v.get(i..).map_or(0, |r| {
             r.iter().take(3).take_while(|c| c.is_ascii_digit()).count()
@@ -2462,9 +2473,13 @@ fn has_public_ipv4(v: &[u8]) -> bool {
             }
             if groups == 4 && !v.get(pos).is_some_and(u8::is_ascii_digit) {
                 let text = v.get(i..pos).unwrap_or(&[]);
-                if !["192.0.2.", "198.51.100.", "203.0.113."]
-                    .iter()
-                    .any(|p| text.starts_with(p.as_bytes()))
+                let tail = documentation_tails.partition_point(|tail| tail.end < pos);
+                if !documentation_tails
+                    .get(tail)
+                    .is_some_and(|tail| tail.start <= i)
+                    && !["192.0.2.", "198.51.100.", "203.0.113."]
+                        .iter()
+                        .any(|p| text.starts_with(p.as_bytes()))
                 {
                     return true;
                 }
@@ -2475,15 +2490,22 @@ fn has_public_ipv4(v: &[u8]) -> bool {
 }
 
 /// The longest address text tried from one start: a full IPv6 literal of hex digits and colons
-/// is at most 39 bytes (45 with an embedded IPv4 address, which this alphabet cannot spell).
+/// is at most 39 bytes, or 45 with an embedded IPv4 address.
 const MAX_IPV6_FROM_START: usize = 45;
 
+enum Ipv6Candidate {
+    Public,
+    Documentation,
+    Other,
+}
+
 /// Try every IPv6 parse with at least two colons, starting at the beginning of the candidate
-/// or just after a colon and ending at the end or just before a colon, within
-/// [`MAX_IPV6_FROM_START`] bytes of the start. A parse outside `2001:db8::/32` is a finding
-/// unless a documentation parse starts at or before it and ends at or after it.
-fn candidate_has_public_ipv6(candidate: &str) -> bool {
+/// or just after a colon. Try the end, each colon, and the hex-only prefix before a dot
+/// within [`MAX_IPV6_FROM_START`] bytes of the start. A parse outside `2001:db8::/32` is
+/// a finding unless a documentation parse starts at or before it and ends at or after it.
+fn scan_ipv6_candidate(candidate: &str) -> Ipv6Candidate {
     let b = candidate.as_bytes();
+    let first_dot = candidate.find('.');
     let mut covered_until = None;
     for start in 0..b.len() {
         if start != 0 && b.get(start - 1) != Some(&b':') {
@@ -2491,7 +2513,9 @@ fn candidate_has_public_ipv6(candidate: &str) -> bool {
         }
         let limit = b.len().min(start + MAX_IPV6_FROM_START);
         let mut longest_public_end = None;
-        for end in (start + 1..=limit).filter(|&j| j == b.len() || b.get(j) == Some(&b':')) {
+        for end in (start + 1..=limit)
+            .filter(|&j| j == b.len() || b.get(j) == Some(&b':') || first_dot == Some(j))
+        {
             let Some(part) = candidate.get(start..end) else {
                 continue;
             };
@@ -2507,10 +2531,14 @@ fn candidate_has_public_ipv6(candidate: &str) -> bool {
             }
         }
         if longest_public_end > covered_until {
-            return true;
+            return Ipv6Candidate::Public;
         }
     }
-    false
+    if covered_until == Some(b.len()) {
+        Ipv6Candidate::Documentation
+    } else {
+        Ipv6Candidate::Other
+    }
 }
 
 /// Deepest TOML nesting the loader will walk. Entries are flat; anything deeper is refused.
@@ -2552,17 +2580,19 @@ fn is_fingerprint_path(path: &str) -> bool {
 }
 
 fn address_hit(fx: &Fixed, s: &str) -> Option<&'static str> {
-    if has_public_ipv4(s.as_bytes()) {
-        Some("IPv4 address")
-    } else if fx
-        .ipv6_candidate
-        .find_iter(s)
-        .any(|m| candidate_has_public_ipv6(m.as_str()))
-    {
-        Some("IPv6 address")
-    } else {
-        None
+    let mut documentation_tails = Vec::new();
+    for candidate in fx.ipv6_candidate.find_iter(s) {
+        match scan_ipv6_candidate(candidate.as_str()) {
+            Ipv6Candidate::Public => return Some("IPv6 address"),
+            Ipv6Candidate::Documentation if candidate.as_str().contains('.') => {
+                if let Some((_, tail)) = candidate.as_str().rsplit_once(':') {
+                    documentation_tails.push(candidate.end() - tail.len()..candidate.end());
+                }
+            }
+            _ => {}
+        }
     }
+    has_public_ipv4(s.as_bytes(), &documentation_tails).then_some("IPv4 address")
 }
 
 /// The first secret shape in `s`, by name. The 40-hex shape is left to the caller.
@@ -2736,8 +2766,9 @@ fn collect_value(
 
 /// The two texts the stream scan reads, built from the `toml` crate's spans (nothing lexes TOML
 /// by hand): the *stream* is the source in byte order with every key, table-header name and
-/// string value replaced by its decoded text, and comments, punctuation, whitespace, numbers and
-/// booleans kept as written; the *comments view* is the same with every key and value dropped,
+/// string value replaced by its decoded text, with string boundaries kept for named assignments.
+/// Comments, punctuation, whitespace, numbers and booleans are kept as written. The *comments
+/// view* is the same with every key and value dropped,
 /// so what is left is the comments and the punctuation between them.
 struct Views {
     stream: Vec<u8>,
@@ -2771,16 +2802,31 @@ fn document_views(text: &str) -> R<Views> {
         v.stream.extend_from_slice(gap);
         v.comments.extend_from_slice(gap);
         structure_words(&mut v.words, gap, &mut in_comment);
+        if e.kind == Span::Text {
+            v.stream.push(b'"');
+        }
         let from = v.stream.len();
         let shown = if e.kind == Span::Scalar {
             own
         } else {
             e.decoded.as_bytes()
         };
-        v.stream.extend_from_slice(shown);
+        if e.kind == Span::Text {
+            for &byte in shown {
+                if matches!(byte, b'"' | b'\\') {
+                    v.stream.push(b'\\');
+                }
+                v.stream.push(byte);
+            }
+        } else {
+            v.stream.extend_from_slice(shown);
+        }
         v.words.extend_from_slice(shown);
         if e.fingerprint {
             v.fingerprints.push(from..v.stream.len());
+        }
+        if e.kind == Span::Text {
+            v.stream.push(b'"');
         }
         at = e.range.end;
     }
@@ -5542,6 +5588,83 @@ mod tests {
             for (place, doc) in round_23_token_documents(&text) {
                 assert!(scanned(&doc).is_ok(), "case {i} {place}");
                 assert!(credential_line(&doc) == 0, "case {i} {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_24_ipv6_candidates_include_ipv4_tails() {
+        for (i, (address, accepted)) in [
+            ("fd00:0:0:0:0:0:192.0.2.1", false),
+            ("fd00::192.0.2.1", false),
+            ("::ffff:10.0.0.1", false),
+            ("2001:db8::192.0.2.1", true),
+            // The mapped literal is outside 2001:db8::/32, even with a documentation tail.
+            ("::ffff:203.0.113.7", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                (
+                    "summary",
+                    lnd_with_summary(&format!("summary = '{address}'")),
+                ),
+                ("comment", format!("{LND}\n# {address}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok() == accepted, "case {i}: {place}");
+                let loaded = load("lnd", &doc);
+                assert!(loaded.is_ok() == accepted, "case {i}: {place}");
+                if !accepted {
+                    assert!(
+                        matches!(loaded, Err(e) if e.message().contains("secret shape")),
+                        "case {i}: {place}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_24_node_operator_password_names_are_refused() {
+        let password = "Zq7".repeat(6);
+        let key = "ab12".repeat(8);
+        let value = "Q7m2".repeat(5);
+        for (i, token) in [
+            format!("rpcpassword={password}"),
+            format!("bitcoind.rpcpass={password}"),
+            format!("rpcauth=user:{key}"),
+            format!(r#""adminkey": "{key}""#),
+            format!("inkey={key}"),
+            format!(r#"api_key = ["{value}"]"#),
+            format!(r#"api_key = {{ first = "none", second = "{value}" }}"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in round_23_token_documents(&token).into_iter().take(3) {
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+                assert!(credential_line(&doc) != 0, "case {i}: {place}");
+            }
+        }
+
+        let doc = format!(
+            "{LND}\n\"api\\u005fkey\" = [\"some \\\"text\", \"\\u0051{}\"]\n",
+            &value[1..]
+        );
+        assert!(credential_line(&doc) == 0, "case 0: decoded assignment");
+        assert!(
+            matches!(scanned(&doc), Err(e) if e.starts_with("the document has a secret shape")),
+            "case 0: decoded assignment"
+        );
+
+        for (i, token) in ["rpcpassword is set in bitcoin.conf", "rpcuser=regtest"]
+            .into_iter()
+            .enumerate()
+        {
+            for (place, doc) in round_23_token_documents(token).into_iter().take(3) {
+                assert!(scanned(&doc).is_ok(), "case {i}: {place}");
+                assert!(credential_line(&doc) == 0, "case {i}: {place}");
             }
         }
     }
