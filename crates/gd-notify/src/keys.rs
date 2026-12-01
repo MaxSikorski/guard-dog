@@ -1,8 +1,8 @@
-//! Guard Dog's own Nostr key pair.
+//! Guard Dog's own Nostr key pair and validated notification recipients.
 
-use crate::encoding::hex_encode;
+use crate::encoding::{hex_encode, npub_decode};
 use crate::{Entropy, NotifyError};
-use k256::schnorr::SigningKey;
+use k256::schnorr::{SigningKey, VerifyingKey};
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -50,6 +50,29 @@ impl SenderKey {
 impl fmt::Debug for SenderKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SenderKey(<redacted>)")
+    }
+}
+
+/// The recipient's x-only public key, read from a lowercase NIP-19 `npub`.
+pub struct Recipient([u8; 32]);
+
+impl Recipient {
+    /// Reads a valid secp256k1 public key from lowercase `npub` text.
+    pub fn from_npub(text: &str) -> Result<Recipient, NotifyError> {
+        let bytes = npub_decode(text)?;
+        VerifyingKey::from_slice(&bytes)
+            .map_err(|_| NotifyError::Invalid("recipient is not a valid public key"))?;
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Recipient(npub)")
     }
 }
 

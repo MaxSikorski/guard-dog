@@ -7,14 +7,38 @@
     clippy::panic
 )]
 
-use gd_notify::encoding::{
-    base64_decode, base64_encode, hex_decode, hex_encode, hex32, hex32_secret, npub_decode,
-    npub_encode, parse_recipient,
+use gd_notify::{
+    NotifyError, Recipient,
+    encoding::{
+        base64_decode, base64_encode, hex_decode, hex_encode, hex32, hex32_secret, npub_decode,
+        npub_encode, parse_recipient,
+    },
 };
 
 // Public-key example from NIP-19 (a published test pair, not a real account).
 const NPUB: &str = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
 const HEX: &str = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+const NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
+
+#[test]
+fn a_recipient_requires_a_lowercase_npub_of_a_valid_x_coordinate() {
+    assert!(
+        Recipient::from_npub(NPUB).is_ok(),
+        "valid recipient refused"
+    );
+
+    // This x coordinate is outside the secp256k1 field.
+    let invalid_x = npub_encode(&[0xff; 32]);
+    for (index, text) in [NSEC, HEX, &NPUB.to_ascii_uppercase(), &invalid_x]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            matches!(Recipient::from_npub(text), Err(NotifyError::Invalid(_))),
+            "expected an invalid-input error for recipient fixture {index}"
+        );
+    }
+}
 
 #[test]
 fn an_npub_is_the_recipient_form_and_hex_is_refused() {
@@ -39,7 +63,7 @@ fn recipients_that_are_not_a_key_are_refused() {
         "".to_owned(),
         bad_checksum,
         // An nsec (secret key) must never be accepted as a recipient.
-        "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5".to_owned(),
+        NSEC.to_owned(),
         // Wrong prefix and wrong length.
         "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p".to_owned(),
         HEX[..62].to_owned(),

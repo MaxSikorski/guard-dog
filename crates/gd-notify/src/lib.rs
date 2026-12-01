@@ -7,7 +7,8 @@
 //! NIP-59 seal and gift wrap, NIP-17 kind-14 rumors, and BIP-340 signatures.
 //!
 //! The only production send entry point is [`send_alerts`]. It requires the
-//! key store's [`SenderKey`] and uses [`OsEntropy`] and [`SystemClock`].
+//! key store's [`SenderKey`] and a [`Recipient`] from [`Recipient::from_npub`].
+//! It uses [`OsEntropy`] and [`SystemClock`].
 //! Guard Dog's own key pair is never the user's `nsec`; it
 //! lives in `<state_dir>/notify.key`. That key store runs only on Linux (extended
 //! ACLs on macOS and the BSDs are not visible in the mode bits); elsewhere it
@@ -44,16 +45,24 @@
 //! ```
 //! use gd_notify::alert::{Alert, Chain};
 //! use gd_notify::relay::{PublishOutcome, RelayUrl};
-//! use gd_notify::{NotifyError, SenderKey, send_alerts};
-//! let _: fn(&RelayUrl, &SenderKey, &[u8; 32], &[Alert], &[Chain])
+//! use gd_notify::{NotifyError, Recipient, SenderKey, send_alerts};
+//! let _: fn(&RelayUrl, &SenderKey, &Recipient, &[Alert], &[Chain])
 //!     -> Result<Vec<PublishOutcome>, NotifyError> = send_alerts;
 //! ```
 //!
 //! ```compile_fail,E0308
-//! use gd_notify::{OsEntropy, relay::RelayUrl, send_alerts, test_support};
-//! let sender = test_support::keys_generate(&mut OsEntropy).unwrap();
-//! let relay = RelayUrl::parse("ws://strfry:7777").unwrap();
-//! let _ = send_alerts(&relay, &sender, &[0; 32], &[], &[]);
+//! use gd_notify::{OsEntropy, Recipient, relay::RelayUrl, send_alerts, test_support};
+//! fn send_with_fixture_key(relay: &RelayUrl, recipient: &Recipient) {
+//!     let sender = test_support::keys_generate(&mut OsEntropy).unwrap();
+//!     let _ = send_alerts(relay, &sender, recipient, &[], &[]);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use gd_notify::{SenderKey, relay::RelayUrl, send_alerts};
+//! fn send_to_raw_bytes(relay: RelayUrl, sender: SenderKey) {
+//!     let _ = send_alerts(&relay, &sender, &[0u8; 32], &[], &[]);
+//! }
 //! ```
 //!
 //! # The raw publisher is private
@@ -82,7 +91,7 @@ mod error;
 mod sources;
 
 pub use error::NotifyError;
-pub use keys::{Keys, SenderKey};
+pub use keys::{Keys, Recipient, SenderKey};
 pub use sources::{Clock, Entropy, OsEntropy, SystemClock};
 
 const _: () = assert!(
@@ -166,7 +175,8 @@ pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest o
 /// Plans the direct messages for `alerts` (policy, cap and summary included),
 /// wraps each for `recipient`, and publishes them to the lab relay.
 ///
-/// Uses the key store's sender key, the OS random generator and the system clock.
+/// Uses the key store's sender key, a recipient from [`Recipient::from_npub`],
+/// the OS random generator and the system clock.
 ///
 /// Only the chain refusals happen before touching the network: it refuses
 /// unless [`notify_allowed`] says the node's chains are regtest or signet only.
@@ -182,14 +192,14 @@ pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest o
 pub fn send_alerts(
     relay: &RelayUrl,
     sender: &SenderKey,
-    recipient: &[u8; 32],
+    recipient: &Recipient,
     alerts: &[Alert],
     chains: &[Chain],
 ) -> Result<Vec<PublishOutcome>, NotifyError> {
     send_alerts_with(
         relay,
         sender.keys(),
-        recipient,
+        recipient.bytes(),
         alerts,
         chains,
         &SystemClock,
