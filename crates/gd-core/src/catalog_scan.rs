@@ -10,8 +10,9 @@
 //! The *raw view* is the file as written. The *decoded view* reads strings as
 //! TOML does. The whole-text seed rule S runs on both views, with
 //! whitespace, newlines, `\`, quotes, brackets, braces, `:`, `,` and `;` as
-//! separators. The *comment stream* is everything after the first `#` on each line, all
-//! lines joined in file order, so a secret split across several comment lines
+//! separators. The *comment stream* is the text of every comment the TOML lexer finds (a `#` inside a
+//! string of any of the four kinds is string content, not a comment), all
+//! comments joined in file order, so a secret split across several comment lines
 //! (with value lines or blank lines between them) is one token again. The
 //! rules (T0 to T13 and S) are in `catalog/README.md`. The loader shares S,
 //! the long-hex rule and the private-key header rule. Each rule is linear.
@@ -47,7 +48,12 @@ const fn in_class(c: u8, class: u8) -> bool {
         B58 => {
             matches!(c, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
         }
-        BECH => matches!(c, b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z'),
+        // The Bech32 data alphabet, in either case (a mixed spelling is invalid Bech32 and
+        // is still shaped like a key).
+        BECH => matches!(
+            c.to_ascii_lowercase(),
+            b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z'
+        ),
         TOKEN_DASH => matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'),
         ALNUM => c.is_ascii_alphanumeric(),
         ALNUM_UNDER => is_word(c),
@@ -152,6 +158,20 @@ const fn prefix_run(v: &[u8], i: usize, prefix: &[u8], class: u8, need: usize) -
     }
 }
 
+/// T5: `nsec1` then at least 20 Bech32 characters, all in any case: the index of the byte
+/// that completes the minimal match, or `NONE`.
+const fn nsec_end(v: &[u8], i: usize) -> usize {
+    if !starts_with(v, i, b"nsec1", true) {
+        return NONE;
+    }
+    let after = i + 5;
+    if count_class(v, after, BECH, 20) == 20 {
+        after + 19
+    } else {
+        NONE
+    }
+}
+
 /// The end of the earliest-ending prefix-shaped credential that starts at `i`
 /// (rules T3 to T12), or `NONE`.
 const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
@@ -182,9 +202,9 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
                 best = min(best, i + 23);
             }
         }
-        b'n' => {
-            // T5: nsec1.
-            best = min(best, prefix_run(v, i, b"nsec1", BECH, 20));
+        b'n' | b'N' => {
+            // T5: nsec1, in any case.
+            best = min(best, nsec_end(v, i));
         }
         b'-' => {
             // T6: a private key block header.
@@ -213,9 +233,9 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
                 best = min(best, prefix_run(v, i, b"sk-", TOKEN_DASH, 20));
             }
         }
-        b'l' => {
-            // T11: Lightning invoices.
-            if boundary_before(v, i) && starts_with(v, i, b"ln", false) {
+        b'l' | b'L' => {
+            // T11: Lightning invoices (BOLT 11 may be spelled in upper case).
+            if boundary_before(v, i) && starts_with(v, i, b"ln", true) {
                 let mut k = 0;
                 while k < 3 {
                     let net: &[u8] = match k {
@@ -223,7 +243,7 @@ const fn prefix_hit(v: &[u8], i: usize, c: u8) -> usize {
                         1 => b"tb",
                         _ => b"bcrt",
                     };
-                    if starts_with(v, i + 2, net, false)
+                    if starts_with(v, i + 2, net, true)
                         && count_class(v, i + 2 + net.len(), DIGIT, 1) == 1
                     {
                         best = min(best, i + 2 + net.len());
@@ -261,6 +281,18 @@ const fn hex_end(v: &[u8], need: usize) -> usize {
 
 pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
     hex_end(v, 64) != NONE
+}
+
+/// Does `v` hold an `nsec1` key in any case? The loader's check is this function.
+pub(crate) const fn has_nsec(v: &[u8]) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if nsec_end(v, i) != NONE {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The end of the earliest-ending token credential (T1 or T2, T3 to T13) in
@@ -554,70 +586,104 @@ const fn continuation_end(t: &[u8], i: usize) -> Option<usize> {
     Some(k)
 }
 
+/// In a basic string, the escape or line-ending backslash at `i`: the code point it
+/// decodes to (none for a continuation) and the input index after it.
+const fn skip_escape(t: &[u8], i: usize, state: StringState) -> Option<(Option<u32>, usize)> {
+    use StringState::{Basic, MlBasic};
+
+    if !matches!(state, Basic | MlBasic) || !matches!(at(t, i), Some(b'\\')) {
+        return None;
+    }
+    if matches!(state, MlBasic)
+        && let Some(end) = continuation_end(t, i)
+    {
+        return Some((None, end));
+    }
+    match basic_escape(t, i) {
+        Some((cp, width)) => Some((Some(cp), i + width)),
+        None => None,
+    }
+}
+
+/// The one TOML lexer step for byte `b` at `i`, outside an escape: the next state, the
+/// width of the token (a multi-line opener or closer is three to five bytes), and whether a
+/// newline right after a multi-line opener is dropped. `build_decoded` and `next_comment`
+/// both walk the text with this step, so they always agree on where a string or a comment is.
+const fn lex_step(t: &[u8], i: usize, b: u8, state: StringState) -> (StringState, usize, bool) {
+    use StringState::{Basic, Comment, Literal, MlBasic, MlLiteral, Normal};
+
+    let mut state = state;
+    let mut width = 1;
+    let mut drop_newline = false;
+    match state {
+        Normal if b == b'#' => state = Comment,
+        Normal if matches!(b, b'"' | b'\'') => {
+            let multiline = matches!(at(t, i + 1), Some(q) if q == b)
+                && matches!(at(t, i + 2), Some(q) if q == b);
+            state = match (b, multiline) {
+                (b'"', true) => MlBasic,
+                (b'"', false) => Basic,
+                (_, true) => MlLiteral,
+                (_, false) => Literal,
+            };
+            if multiline {
+                width = 3;
+                drop_newline = true;
+            }
+        }
+        Comment if b == b'\n' => state = Normal,
+        Basic if matches!(b, b'"' | b'\n') => state = Normal,
+        Literal if matches!(b, b'\'' | b'\n') => state = Normal,
+        MlBasic | MlLiteral
+            if (matches!(state, MlBasic) && b == b'"')
+                || (matches!(state, MlLiteral) && b == b'\'') =>
+        {
+            while width < 5 && matches!(at(t, i + width), Some(q) if q == b) {
+                width += 1;
+            }
+            if width >= 3 {
+                state = Normal;
+            }
+        }
+        _ => {}
+    }
+    (state, width, drop_newline)
+}
+
+/// The length of the one newline (`\n` or `\r\n`) at `i`, or zero.
+const fn newline_len(t: &[u8], i: usize) -> usize {
+    if matches!(at(t, i), Some(b'\n')) {
+        1
+    } else if matches!(at(t, i), Some(b'\r')) && matches!(at(t, i + 1), Some(b'\n')) {
+        2
+    } else {
+        0
+    }
+}
+
 /// Writes the decoded view and returns its length and the input byte that
 /// produced view byte `target` (`NONE` when out of range). All bytes of a decoded
 /// escape map to its backslash.
 const fn build_decoded(t: &[u8], out: &mut [u8], target: usize) -> (usize, usize) {
-    use StringState::{Basic, Comment, Literal, MlBasic, MlLiteral, Normal};
-
     let mut i = 0;
     let mut n = 0;
     let mut orig = NONE;
-    let mut state = Normal;
+    let mut state = StringState::Normal;
     while let Some(b) = at(t, i) {
-        if b == b'\\' && matches!(state, Basic | MlBasic) {
-            if matches!(state, MlBasic)
-                && let Some(end) = continuation_end(t, i)
-            {
-                i = end;
-                continue;
-            }
-            if let Some((cp, width)) = basic_escape(t, i) {
+        if let Some((cp, next)) = skip_escape(t, i, state) {
+            if let Some(cp) = cp {
                 let end = push_utf8(out, n, cp);
                 if n <= target && target < end {
                     orig = i;
                 }
                 n = end;
-                i += width;
-                continue;
             }
+            i = next;
+            continue;
         }
 
-        let mut width = 1;
-        let mut drop_newline = false;
-        match state {
-            Normal if b == b'#' => state = Comment,
-            Normal if matches!(b, b'"' | b'\'') => {
-                let multiline = matches!(at(t, i + 1), Some(q) if q == b)
-                    && matches!(at(t, i + 2), Some(q) if q == b);
-                state = match (b, multiline) {
-                    (b'"', true) => MlBasic,
-                    (b'"', false) => Basic,
-                    (_, true) => MlLiteral,
-                    (_, false) => Literal,
-                };
-                if multiline {
-                    width = 3;
-                    drop_newline = true;
-                }
-            }
-            Comment if b == b'\n' => state = Normal,
-            Basic if matches!(b, b'"' | b'\n') => state = Normal,
-            Literal if matches!(b, b'\'' | b'\n') => state = Normal,
-            MlBasic | MlLiteral
-                if (matches!(state, MlBasic) && b == b'"')
-                    || (matches!(state, MlLiteral) && b == b'\'') =>
-            {
-                while width < 5 && matches!(at(t, i + width), Some(q) if q == b) {
-                    width += 1;
-                }
-                if width >= 3 {
-                    state = Normal;
-                }
-            }
-            _ => {}
-        }
-
+        let (next, width, drop_newline) = lex_step(t, i, b, state);
+        state = next;
         let end = i + width;
         while i < end {
             set(out, n, b);
@@ -628,11 +694,7 @@ const fn build_decoded(t: &[u8], out: &mut [u8], target: usize) -> (usize, usize
             i += 1;
         }
         if drop_newline {
-            if matches!(at(t, i), Some(b'\n')) {
-                i += 1;
-            } else if matches!(at(t, i), Some(b'\r')) && matches!(at(t, i + 1), Some(b'\n')) {
-                i += 2;
-            }
+            i += newline_len(t, i);
         }
     }
     (n, orig)
@@ -663,56 +725,64 @@ const fn line_of(t: &[u8], idx: usize) -> usize {
     line
 }
 
-/// The line starting at `ls`: its end (the index of `\n`, or the text's end) and,
-/// when it has a `#`, the comment part `(start, end)` (leading blanks after the
-/// `#` and trailing blanks and `\r` dropped).
-const fn line_part(t: &[u8], ls: usize) -> (usize, Option<(usize, usize)>) {
-    let mut le = ls;
-    let mut hash = NONE;
-    while let Some(c) = at(t, le) {
-        if c == b'\n' {
-            break;
+/// The first comment the TOML lexer finds at or after `from` (a point outside every string
+/// and comment): the comment's text `(start, end)` (leading blanks after the `#` and
+/// trailing blanks and `\r` dropped) and the index of its line's end (the `\n`, or the
+/// text's end). A `#` inside any of the four string kinds is string content, not a comment.
+const fn next_comment(t: &[u8], from: usize) -> Option<(usize, usize, usize)> {
+    let mut i = from;
+    let mut state = StringState::Normal;
+    while let Some(b) = at(t, i) {
+        if let Some((_, next)) = skip_escape(t, i, state) {
+            i = next;
+            continue;
         }
-        if c == b'#' && hash == NONE {
-            hash = le;
+        if matches!(state, StringState::Normal) && b == b'#' {
+            let mut le = i;
+            while let Some(c) = at(t, le) {
+                if c == b'\n' {
+                    break;
+                }
+                le += 1;
+            }
+            let mut cs = i + 1;
+            while cs < le && matches!(at(t, cs), Some(b' ' | b'\t')) {
+                cs += 1;
+            }
+            let mut ce = le;
+            while ce > cs && matches!(at(t, ce - 1), Some(b' ' | b'\t' | b'\r')) {
+                ce -= 1;
+            }
+            return Some((cs, ce, le));
         }
-        le += 1;
+        let (next, width, drop_newline) = lex_step(t, i, b, state);
+        state = next;
+        i += width;
+        if drop_newline {
+            i += newline_len(t, i);
+        }
     }
-    if hash == NONE {
-        return (le, None);
-    }
-    let mut cs = hash + 1;
-    while cs < le && matches!(at(t, cs), Some(b' ' | b'\t')) {
-        cs += 1;
-    }
-    let mut ce = le;
-    while ce > cs && matches!(at(t, ce - 1), Some(b' ' | b'\t' | b'\r')) {
-        ce -= 1;
-    }
-    (le, Some((cs, ce)))
+    None
 }
 
 /// Builds the comment stream twice: `a` with a JOIN byte (0) after each comment
 /// part, `b` with no JOIN at all. Returns both lengths.
 const fn build_streams(t: &[u8], a: &mut [u8], b: &mut [u8]) -> (usize, usize) {
     let (mut la, mut lb) = (0, 0);
-    let mut ls = 0;
-    while ls < t.len() {
-        let (le, part) = line_part(t, ls);
-        if let Some((cs, ce)) = part {
-            let mut k = cs;
-            while k < ce {
-                let Some(c) = at(t, k) else { break };
-                set(a, la, c);
-                set(b, lb, c);
-                la += 1;
-                lb += 1;
-                k += 1;
-            }
-            set(a, la, 0);
+    let mut pos = 0;
+    while let Some((cs, ce, le)) = next_comment(t, pos) {
+        let mut k = cs;
+        while k < ce {
+            let Some(c) = at(t, k) else { break };
+            set(a, la, c);
+            set(b, lb, c);
             la += 1;
+            lb += 1;
+            k += 1;
         }
-        ls = le + 1;
+        set(a, la, 0);
+        la += 1;
+        pos = le + 1;
     }
     (la, lb)
 }
@@ -721,19 +791,22 @@ const fn build_streams(t: &[u8], a: &mut [u8], b: &mut [u8]) -> (usize, usize) {
 /// bytes and 0 for the one without.
 const fn stream_line(t: &[u8], idx: usize, join: usize) -> usize {
     let mut line = 1;
+    let mut counted = 0;
     let mut acc = 0;
-    let mut ls = 0;
-    while ls < t.len() {
-        let (le, part) = line_part(t, ls);
-        if let Some((cs, ce)) = part {
-            let len = ce - cs;
-            if idx < acc + len {
-                return line;
+    let mut pos = 0;
+    while let Some((cs, ce, le)) = next_comment(t, pos) {
+        while counted < cs {
+            if matches!(at(t, counted), Some(b'\n')) {
+                line += 1;
             }
-            acc += len + join;
+            counted += 1;
         }
-        line += 1;
-        ls = le + 1;
+        let len = ce - cs;
+        if idx < acc + len {
+            return line;
+        }
+        acc += len + join;
+        pos = le + 1;
     }
     1
 }

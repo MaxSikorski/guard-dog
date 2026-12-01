@@ -25,7 +25,7 @@ use toml::{Table, Value};
 
 use crate::Untrusted;
 use crate::catalog_files::FILES;
-use crate::catalog_scan::{credential_line, has_key_block, has_long_hex, has_seed_run};
+use crate::catalog_scan::{credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run};
 
 /// The 1-based line of the first credential-shaped text in `text` (comments
 /// included, a secret split across comment lines too), or 0 when there is none.
@@ -1770,44 +1770,79 @@ fn fixed() -> R<&'static Fixed> {
     FIXED.as_ref().map_err(Clone::clone)
 }
 
+/// The loader's own regexes that are not secret shapes.
+const INLINE_FLAGS: &str = r"\(\?[a-zA-Z-]+[:)]";
+const HOST_LIKE: &str = r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+\b";
+const FORTY_HEX: &str = r"\b[0-9a-fA-F]{40}\b";
+
+/// The secret shapes: a regex, or a scan shared with the compile-time guard.
+///
+/// Every built-in pattern is listed here (with [`INLINE_FLAGS`], [`HOST_LIKE`] and
+/// [`FORTY_HEX`]; see [`builtin_patterns`]). Test builds unify extra regex features from
+/// dev-dependencies, so a pattern that needs them would pass here and fail in a normal
+/// build; keep built-ins inside std + unicode-perl: no inline flags, no `\p{..}` classes.
+const SHAPES: [(&str, Shape<&str>); 15] = [
+    (
+        "extended key (xpub/xprv family)",
+        Shape::Regex(r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}"),
+    ),
+    ("nsec", Shape::Shared(has_nsec)),
+    (SEED_SHAPE, Shape::Shared(has_seed_run)),
+    (
+        "long hex (macaroon, key or hash)",
+        Shape::Shared(has_long_hex),
+    ),
+    (
+        "base64 macaroon",
+        Shape::Regex(r"Ag[EF][A-Za-z0-9+/_=-]{30,}"),
+    ),
+    ("onion address", Shape::Regex(r"\.[Oo][Nn][Ii][Oo][Nn]\b")),
+    ("private key block", Shape::Shared(has_key_block)),
+    (
+        "Lightning invoice",
+        Shape::Regex(r"\b[Ll][Nn](?:[Bb][Cc]|[Tt][Bb]|[Bb][Cc][Rr][Tt])[0-9]"),
+    ),
+    (
+        "Cashu token",
+        Shape::Regex(r"\bcashu[AB][A-Za-z0-9_-]{10,}"),
+    ),
+    (
+        "GitHub token",
+        Shape::Regex(r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"),
+    ),
+    ("AWS access key", Shape::Regex(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("API key (sk-)", Shape::Regex(r"\bsk-[A-Za-z0-9_-]{20,}")),
+    ("IPv4 address", Shape::Regex(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")),
+    ("IPv6 candidate", Shape::Regex(r"[0-9A-Fa-f:]{2,}")),
+    // A rune or other high-entropy token: only when it mixes cases and digits.
+    ("high-entropy token", Shape::Regex(r"[A-Za-z0-9+=_-]{40,}")),
+];
+
+/// Every regex the loader builds for itself, as text.
+#[cfg(test)]
+fn builtin_patterns() -> Vec<&'static str> {
+    let mut all = vec![INLINE_FLAGS, HOST_LIKE, FORTY_HEX];
+    for (_, shape) in &SHAPES {
+        if let Shape::Regex(pattern) = shape {
+            all.push(pattern);
+        }
+    }
+    all
+}
+
 fn build_fixed() -> Result<Fixed, regex::Error> {
-    use Shape::{Regex as Pattern, Shared};
-    let shapes: [(&'static str, Shape<&str>); 15] = [
-        (
-            "extended key (xpub/xprv family)",
-            Pattern(r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}"),
-        ),
-        ("nsec", Pattern(r"nsec1[02-9ac-hj-np-z]{20,}")),
-        (SEED_SHAPE, Shared(has_seed_run)),
-        ("long hex (macaroon, key or hash)", Shared(has_long_hex)),
-        ("base64 macaroon", Pattern(r"Ag[EF][A-Za-z0-9+/_=-]{30,}")),
-        ("onion address", Pattern(r"(?i)\.onion\b")),
-        ("private key block", Shared(has_key_block)),
-        ("Lightning invoice", Pattern(r"\bln(?:bc|tb|bcrt)[0-9]")),
-        ("Cashu token", Pattern(r"\bcashu[AB][A-Za-z0-9_-]{10,}")),
-        (
-            "GitHub token",
-            Pattern(r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"),
-        ),
-        ("AWS access key", Pattern(r"\bAKIA[0-9A-Z]{16}\b")),
-        ("API key (sk-)", Pattern(r"\bsk-[A-Za-z0-9_-]{20,}")),
-        ("IPv4 address", Pattern(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")),
-        ("IPv6 candidate", Pattern(r"[0-9A-Fa-f:]{2,}")),
-        // A rune or other high-entropy token: only when it mixes cases and digits.
-        ("high-entropy token", Pattern(r"[A-Za-z0-9+=_-]{40,}")),
-    ];
     let mut compiled = Vec::new();
-    for (name, shape) in shapes {
+    for (name, shape) in SHAPES {
         let shape = match shape {
-            Pattern(pattern) => Pattern(Regex::new(pattern)?),
-            Shared(scan) => Shared(scan),
+            Shape::Regex(pattern) => Shape::Regex(Regex::new(pattern)?),
+            Shape::Shared(scan) => Shape::Shared(scan),
         };
         compiled.push((name, shape));
     }
     Ok(Fixed {
-        inline_flags: Regex::new(r"\(\?[a-zA-Z-]+[:)]")?,
-        host_like: Regex::new(r"(?i)\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b")?,
-        forty_hex: Regex::new(r"\b[0-9a-fA-F]{40}\b")?,
+        inline_flags: Regex::new(INLINE_FLAGS)?,
+        host_like: Regex::new(HOST_LIKE)?,
+        forty_hex: Regex::new(FORTY_HEX)?,
         shapes: compiled,
     })
 }
@@ -2470,20 +2505,16 @@ fn no_secret_shapes(t: &Table) -> R<()> {
 }
 
 /// The same scan over the raw source text, line by line, comments included: a
-/// comment is never parsed, but `include_str!` ships it. A 40-hex string is
-/// only looked for in a comment (after a `#`), because a key fingerprint may
-/// sit in a value; the decoded-value scan covers values. The error names the
-/// line number only.
+/// comment is never parsed, but `include_str!` ships it. A 40-hex string in a
+/// comment, and every other comment rule, is the shared scan's (`credential_line`),
+/// which finds comments with the TOML lexer, never by the first `#` on a line; a
+/// key fingerprint may sit in a value, and the decoded-value scan covers values.
+/// The error names the line number only.
 fn raw_secret_shapes(text: &str) -> R<()> {
     let fx = fixed()?;
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
         if shape_hit(fx, line, false).is_some() {
-            return Err(format!("line {n} has a secret shape"));
-        }
-        if let Some((_, comment)) = line.split_once('#')
-            && fx.forty_hex.is_match(comment)
-        {
             return Err(format!("line {n} has a secret shape"));
         }
     }
@@ -3944,6 +3975,7 @@ mod tests {
         e.contains(SEED_SHAPE)
             || e.contains("long hex")
             || e.contains("private key block")
+            || e.ends_with(": nsec")
             || (raw != 0 && e == format!("line {raw} has a secret shape"))
     }
 
@@ -4145,6 +4177,220 @@ mod tests {
         assert_eq!(plain_major("99999999999999999999.1"), Some(u64::MAX));
         for not in ["28", "28.", ".1", "1..2", "1.2-beta", "v1.2", "", "1.a"] {
             assert_eq!(plain_major(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn built_in_patterns_need_only_the_production_regex_features() {
+        // Test builds unify extra regex features from dev-dependencies, so a pattern that needs
+        // them would pass here and fail in a normal build; keep built-ins inside std +
+        // unicode-perl. The same rule the loader applies to catalog patterns: no inline flags;
+        // and no Unicode class constructs.
+        let Ok(fx) = fixed() else {
+            panic!("the built-in patterns did not compile");
+        };
+        for (n, pattern) in builtin_patterns().into_iter().enumerate() {
+            assert!(
+                !fx.inline_flags.is_match(pattern),
+                "built-in pattern {n} uses an inline flag"
+            );
+            assert!(
+                !pattern.contains("\\p{") && !pattern.contains("\\P{"),
+                "built-in pattern {n} uses a Unicode class"
+            );
+        }
+    }
+
+    // ---------- round 17: Bech32 in every case, comments from the TOML lexer ----------
+
+    /// The Bech32 data alphabet; every key in these tests is made from it.
+    const BECH_CHARS: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Spelling {
+        Lower,
+        Upper,
+        Mixed,
+    }
+
+    /// `nsec1` plus `data` as a synthetic key, spelled in one of the three cases.
+    /// `mask` picks the upper-case letters of the mixed spelling.
+    fn nsec_spelled(data: &str, spelling: Spelling, mask: u64) -> String {
+        let plain = format!("nsec1{data}");
+        match spelling {
+            Spelling::Lower => plain,
+            Spelling::Upper => plain.to_ascii_uppercase(),
+            Spelling::Mixed => plain
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i == 0 || (i < 64 && mask & (1 << i) != 0) {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn nsec_documents(negative: bool) -> impl Strategy<Value = Untrusted<String>> {
+        use Container::{Basic, Literal, MultilineBasic, MultilineLiteral};
+        select(vec![Basic, MultilineBasic, Literal, MultilineLiteral]).prop_flat_map(
+            move |container| {
+                (
+                    select(vec![Spelling::Lower, Spelling::Upper, Spelling::Mixed]),
+                    any::<u64>(),
+                    prop::collection::vec(0..BECH_CHARS.len(), 20..=34),
+                    0usize..19,
+                    select(vec!['b', 'i', 'o', '1']),
+                )
+                    .prop_map(move |(spelling, mask, picks, at, bad)| {
+                        let mut data: Vec<char> = picks
+                            .iter()
+                            .filter_map(|i| BECH_CHARS.chars().nth(*i))
+                            .collect();
+                        if negative && let Some(slot) = data.get_mut(at) {
+                            *slot = bad;
+                        }
+                        let data: String = data.into_iter().collect();
+                        reply(&container.document(&nsec_spelled(&data, spelling, mask)))
+                    })
+            },
+        )
+    }
+
+    #[test]
+    fn nsec_is_one_function_for_build_and_load() {
+        for negative in [false, true] {
+            let result =
+                TestRunner::new(proptest_config(2048)).run(&nsec_documents(negative), |doc| {
+                    let text = doc.expose_untrusted();
+                    prop_assert!(
+                        toml::from_str::<Table>(text).is_ok(),
+                        "generated nsec TOML did not parse"
+                    );
+                    let detected = credential_line(text) != 0;
+                    prop_assert!(
+                        detected == loader_refuses(text),
+                        "nsec build and loader disagree"
+                    );
+                    prop_assert!(detected != negative, "the nsec guard got a spelling wrong");
+                    Ok(())
+                });
+            assert!(
+                result.is_ok(),
+                "nsec property failed with negative={negative}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_loader_has_no_nsec_pattern_of_its_own() {
+        // The nsec check is the shared scan, so the built-in shape table holds no regex for it.
+        let Ok(fx) = fixed() else {
+            panic!("the built-in patterns did not compile");
+        };
+        assert!(
+            fx.shapes
+                .iter()
+                .any(|(name, shape)| *name == "nsec" && matches!(shape, Shape::Shared(_))),
+            "the nsec shape is not the shared scan"
+        );
+    }
+
+    /// One string of each of the four kinds, holding a `#`; `spread` puts the `#` on a
+    /// line of its own inside the multi-line kinds.
+    fn hash_string(kind: usize, spread: bool) -> String {
+        let (open, body, close) = match (kind, spread) {
+            (0, _) => ("\"", "Issue #1", "\""),
+            (1, false) => ("\"\"\"", "Issue #1", "\"\"\""),
+            (1, true) => ("\"\"\"\n", "Issue #1\n", "\"\"\""),
+            (2, _) => ("'", "Issue #1", "'"),
+            (_, false) => ("'''", "Issue #1", "'''"),
+            (_, true) => ("'''\n", "Issue #1\n", "'''"),
+        };
+        format!("{open}{body}{close}")
+    }
+
+    fn comment_documents(negative: bool) -> impl Strategy<Value = Untrusted<String>> {
+        (
+            (0usize..4, 0usize..4, any::<bool>(), any::<bool>()),
+            any::<bool>(),
+            any::<[u8; 32]>(),
+            25usize..=39,
+            4usize..=8,
+        )
+            .prop_map(
+                move |((first, second, spread1, spread2), seed, key, split, words)| {
+                    let (one, two) = if negative {
+                        ("a plain note".to_string(), "another plain note".to_string())
+                    } else if seed {
+                        let (a, b) = WORDS.split_at(words);
+                        (a.join(" "), b.join(" "))
+                    } else {
+                        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                        let (a, b) = hex.split_at(split);
+                        (a.to_string(), b.to_string())
+                    };
+                    reply(&format!(
+                        "format = 1\nnote = {} # {one}\nnote2 = {} # {two}\n",
+                        hash_string(first, spread1),
+                        hash_string(second, spread2),
+                    ))
+                },
+            )
+    }
+
+    #[test]
+    fn a_hash_inside_a_string_does_not_hide_a_comment() {
+        // Codex catalog r17 HIGH 2: the first 32 hex digits of a synthetic key in a comment
+        // after `name = "LND"`, the last 32 in a comment after a string holding `#`.
+        let key = "0123456789abcdef".repeat(4);
+        let (left, right) = key.split_at(32);
+        let doc =
+            format!("format = 1\nname = \"LND\" # {left}\nsummary = \"Issue #1\" # {right}\n");
+        assert!(
+            credential_line(&doc) == 3,
+            "the guard missed a key split over two comments"
+        );
+        assert!(
+            scanned(&doc).is_err(),
+            "the loader accepted a key split over two comments"
+        );
+        // The same lines with plain comments are clean.
+        let plain = "format = 1\nname = \"LND\" # a note\nsummary = \"Issue #1\" # another\n";
+        assert!(
+            credential_line(plain) == 0 && scanned(plain).is_ok(),
+            "plain comments after a string with a hash were refused"
+        );
+    }
+
+    #[test]
+    fn comments_are_the_ones_the_toml_lexer_finds() {
+        for negative in [false, true] {
+            let result =
+                TestRunner::new(proptest_config(2048)).run(&comment_documents(negative), |doc| {
+                    let text = doc.expose_untrusted();
+                    prop_assert!(
+                        toml::from_str::<Table>(text).is_ok(),
+                        "generated comment TOML did not parse"
+                    );
+                    let detected = credential_line(text) != 0;
+                    prop_assert!(
+                        detected == loader_refuses(text),
+                        "comment build and loader disagree"
+                    );
+                    prop_assert!(
+                        detected != negative,
+                        "the comment guard got a document wrong"
+                    );
+                    Ok(())
+                });
+            assert!(
+                result.is_ok(),
+                "comment property failed with negative={negative}"
+            );
         }
     }
 }

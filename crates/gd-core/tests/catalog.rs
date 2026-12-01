@@ -557,7 +557,8 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
 }
 
 /// No entry's version regex or probe pattern may match another entry's recorded or real
-/// example reply. Advisory-derived examples (`source_kind = "advisory"`) are left out: they
+/// example reply, or the identity field of another service's recorded probe reply
+/// (`RECORDED_PROBES`, read through `recorded_reply`). Advisory-derived examples (`source_kind = "advisory"`) are left out: they
 /// were never sent by a product, so only recorded replies count as the other side.
 /// Rebuilding a pattern without permitted majors can only over-report: it matches
 /// a superset of what the loaded entry reads. Loaded entries expose version reads
@@ -571,6 +572,21 @@ fn check_negative(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Result
                 continue;
             }
             raws.push((id.clone(), string(ex, "raw", id)?.to_string()));
+        }
+    }
+    // The identity side: every recorded probe reply's identity fields, as the loaded
+    // entry's own probes name them.
+    for (owner, file, envelope) in RECORDED_PROBES {
+        let Some(e) = entries.get(owner) else {
+            continue;
+        };
+        for p in tables(table(e, "recognize", owner)?, "probes", owner)? {
+            let Some(Value::String(field)) = p.get("field") else {
+                continue;
+            };
+            if let Some(value) = recorded_reply(file, envelope, field) {
+                raws.push((owner.to_string(), value.expose_untrusted().clone()));
+            }
         }
     }
     for (id, e) in entries {
@@ -733,16 +749,45 @@ const PORT_FLAGS: [&str; 8] = [
 /// evidence. Every flag the shipped compose uses for it is here.
 const CROSS_SERVICE_FLAGS: [&str; 1] = ["--bitcoind.rpchost="];
 
-/// The container port of one compose `ports:` short-syntax item, or `None` when the item
-/// is not in that grammar (then it is no evidence).
-fn container_port_of(item: &str) -> Option<u64> {
-    let (addr, proto) = match item.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (item, None),
-    };
-    if proto.is_some_and(|p| !matches!(p, "tcp" | "udp" | "sctp")) {
-        return None;
+/// One piece of port evidence: the port and its transport protocol.
+type Evidence = (u64, &'static str);
+
+const TCP: &str = "tcp";
+
+/// The protocol a compose item or catalog port names; `None` for anything else.
+fn proto_of(text: &str) -> Option<&'static str> {
+    match text {
+        "tcp" => Some("tcp"),
+        "udp" => Some("udp"),
+        "sctp" => Some("sctp"),
+        _ => None,
     }
+}
+
+/// The arguments a service's `command` gives, one at a time. A list is its items; a scalar
+/// is split on spaces, and a scalar with a quote or an escape is no evidence at all (the
+/// shell would read it differently from a split on spaces).
+fn command_args(command: &Yaml) -> Vec<String> {
+    match command {
+        Yaml::String(s) if s.contains(['"', '\'', '\\', '`', '$']) => Vec::new(),
+        Yaml::String(s) => s.split_whitespace().map(str::to_string).collect(),
+        other => yaml_words(other),
+    }
+}
+
+/// The container port and protocol of one compose `ports:` short-syntax item (the
+/// protocol is `tcp` unless the item says otherwise), or `None` when the item is not in
+/// that grammar (then it is no evidence).
+fn container_port_of(item: &str) -> Option<Evidence> {
+    let (addr, proto) = match item.split_once('/') {
+        Some((a, p)) => (a, proto_of(p)?),
+        None => (item, TCP),
+    };
+    Some((container_port_digits(addr)?, proto))
+}
+
+/// The container port of the address part of a short-syntax item.
+fn container_port_digits(addr: &str) -> Option<u64> {
     // An IPv6 host is in brackets; everything after its `]:` is `[host-port:]container-port`.
     let ports_part = if let Some(rest) = addr.strip_prefix('[') {
         let (ip, tail) = rest.split_once("]:")?;
@@ -774,25 +819,29 @@ fn container_port_of(item: &str) -> Option<u64> {
     }
 }
 
+/// The ports of [`own_evidence`], without their protocol.
 fn own_ports(svc: &Yaml) -> BTreeSet<u64> {
+    own_evidence(svc)
+        .into_iter()
+        .map(|(port, _)| port)
+        .collect()
+}
+
+fn own_evidence(svc: &Yaml) -> BTreeSet<Evidence> {
     let mut out = BTreeSet::new();
     let after_last_colon = |v: &str| whole_port(v.rsplit(':').next().unwrap_or(""));
     for item in yaml_words(&svc["ports"]) {
         out.extend(container_port_of(&item));
     }
     for item in yaml_words(&svc["expose"]) {
-        let (port, proto) = match item.split_once('/') {
-            Some((a, p)) => (a.to_string(), Some(p.to_string())),
-            None => (item.clone(), None),
-        };
-        if proto.is_none_or(|p| matches!(p.as_str(), "tcp" | "udp" | "sctp")) {
-            out.extend(whole_port(&port));
-        }
+        out.extend(container_port_of(&item).filter(|_| !item.contains(':')));
     }
-    for word in yaml_words(&svc["command"]) {
+    // One argument at a time: a flag's value is never read across two arguments, and
+    // every flag in `PORT_FLAGS` is a TCP listener or RPC port.
+    for word in command_args(&svc["command"]) {
         for flag in PORT_FLAGS {
             if let Some(v) = word.strip_prefix(flag) {
-                out.extend(after_last_colon(v));
+                out.extend(after_last_colon(v).map(|port| (port, TCP)));
             }
         }
     }
@@ -814,13 +863,13 @@ fn own_ports(svc: &Yaml) -> BTreeSet<u64> {
     };
     for (k, v) in pairs {
         if k.ends_with("_PORT") {
-            out.extend(whole_port(&v));
+            out.extend(whole_port(&v).map(|port| (port, TCP)));
         }
     }
     let url = Regex::new(r"^http://127\.0\.0\.1:([0-9]+)(?:/|$)").unwrap();
     for word in yaml_words(&svc["healthcheck"]["test"]) {
         if let Some(c) = url.captures(&word) {
-            out.extend(whole_port(&c[1]));
+            out.extend(whole_port(&c[1]).map(|port| (port, TCP)));
         }
     }
     out
@@ -829,16 +878,16 @@ fn own_ports(svc: &Yaml) -> BTreeSet<u64> {
 /// The ports another service's `command` names for `svc`: only the value of a flag in
 /// `CROSS_SERVICE_FLAGS`, exactly `<svc>:<port>`. Never an environment value, a label or
 /// any other scalar.
-fn cross_ports(other: &Yaml, svc: &str) -> BTreeSet<u64> {
+fn cross_ports(other: &Yaml, svc: &str) -> BTreeSet<Evidence> {
     let mut out = BTreeSet::new();
-    for word in yaml_words(&other["command"]) {
+    for word in command_args(&other["command"]) {
         for flag in CROSS_SERVICE_FLAGS {
             if let Some(port) = word
                 .strip_prefix(flag)
                 .and_then(|v| v.strip_prefix(svc))
                 .and_then(|v| v.strip_prefix(':'))
             {
-                out.extend(whole_port(port));
+                out.extend(whole_port(port).map(|port| (port, TCP)));
             }
         }
     }
@@ -846,27 +895,35 @@ fn cross_ports(other: &Yaml, svc: &str) -> BTreeSet<u64> {
 }
 
 /// A port whose source is the lab file must be named in a port-bearing place of that
-/// service's own definition (`own_ports`), or as the `<service>:<port>` value of a
-/// reviewed cross-service flag (`cross_ports`) in another lab service's command.
+/// service's own definition (`own_evidence`), or as the `<service>:<port>` value of a
+/// reviewed cross-service flag (`cross_ports`) in another lab service's command, with the
+/// same protocol. An entry that cites the lab file must be a lab service.
 fn check_lab_ports(
     entries: &BTreeMap<String, Table>,
     services: &BTreeMap<String, Yaml>,
 ) -> Result<(), String> {
     for (id, e) in entries {
-        let Some(svc) = LAB_SERVICES.iter().find(|(_, i)| i == id).map(|(s, _)| *s) else {
-            continue;
-        };
+        let svc = LAB_SERVICES.iter().find(|(_, i)| i == id).map(|(s, _)| *s);
         for p in tables(table(e, "recognize", id)?, "ports", id)? {
             if p.get("source").and_then(Value::as_str) != Some(LAB_FILE) {
                 continue;
             }
+            // The citation comes first: only a lab service can take a port from the lab file.
+            let Some(svc) = svc else {
+                return Err(format!(
+                    "{id}: a port cites {LAB_FILE}, but the entry is not a lab service"
+                ));
+            };
             let port = u64::try_from(p["port"].as_integer().unwrap()).ok();
-            let found = services
-                .get(svc)
-                .is_some_and(|y| own_ports(y).iter().any(|own| Some(*own) == port))
-                || services
-                    .values()
-                    .any(|y| cross_ports(y, svc).iter().any(|c| Some(*c) == port));
+            let proto = p.get("proto").and_then(Value::as_str).and_then(proto_of);
+            let found = port.zip(proto).is_some_and(|wanted| {
+                services
+                    .get(svc)
+                    .is_some_and(|y| own_evidence(y).contains(&wanted))
+                    || services
+                        .values()
+                        .any(|y| cross_ports(y, svc).contains(&wanted))
+            });
             if !found {
                 return Err(format!(
                     "{id}: a port the entry takes from {LAB_FILE} is not in it for `{svc}`"
@@ -1942,6 +1999,22 @@ fn broken_entries_are_refused() {
     // IPv6 forms, a base64 macaroon, and token prefixes
     let nsec = format!("nsec1{}", "q".repeat(58));
     c(summary, &nsec, "nsec");
+    // Round 17 (Codex HIGH 1): Bech32 is valid in lower and in upper case, and a mixed-case
+    // spelling is invalid Bech32 but still shaped like a key. All are refused. The key is
+    // made up: the Bech32 alphabet, cycled to 58 characters.
+    let alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let data = format!("{alphabet}{}", &alphabet[..26]);
+    let (head, tail) = data.split_at(29);
+    c(
+        summary,
+        &format!("NSEC1{}", data.to_ascii_uppercase()),
+        "nsec",
+    );
+    c(
+        summary,
+        &format!("nSeC1{}{tail}", head.to_ascii_uppercase()),
+        "nsec",
+    );
     c(summary, "see abcdefghijklmnop.onion", "onion");
     c(summary, "node at 8.8.8.8", "IPv4");
     c(summary, "node at 2a01:4f8::1", "IPv6");
@@ -3988,17 +4061,62 @@ fn errors_never_quote_untrusted_values() {
 /// Known limit: nothing here proves the file came from the exact request the entry makes
 /// (transport, port, path, method, login). That lands in PR B, branch `lab-recorded-requests`.
 fn recorded_reply(file: &str, envelope: &str, field: &str) -> Option<Untrusted<String>> {
-    let path = root().join("fixtures/lab-recorded/replies").join(file);
-    assert!(
-        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()),
-        "a recorded reply is not a regular file"
-    );
-    let text = fs::read_to_string(path).expect("could not read a recorded reply");
-    let mut v = parse_json(&text, "a recorded reply").unwrap_or_else(|why| panic!("{why}"));
-    for part in format!("{envelope}{field}").split('.') {
-        v = v.get_mut(part)?.take();
+    recorded_reply_at(&root(), file, envelope, field).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// The recorded-reply folders below a repository root, in order.
+const REPLIES_CHAIN: [&str; 3] = ["fixtures", "lab-recorded", "replies"];
+
+/// Walks `parts` down from `root`: each step is checked with `symlink_metadata` to be a real
+/// directory, and the last one a real directory or a regular file as `last_is_file` says. A
+/// symlink anywhere on the way is refused, never followed. The one validator for recorded
+/// evidence: the reader and the reply inventory both go through it.
+fn real_chain(root: &Path, parts: &[&str], last_is_file: bool) -> Result<PathBuf, String> {
+    let mut path = root.to_path_buf();
+    for (n, part) in parts.iter().enumerate() {
+        path.push(part);
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|_| "a recorded-reply path cannot be read".to_string())?
+            .file_type();
+        let ok = if n + 1 == parts.len() && last_is_file {
+            kind.is_file()
+        } else {
+            kind.is_dir()
+        };
+        if !ok {
+            return Err("a recorded-reply path is not a real folder or regular file".into());
+        }
     }
-    v.as_str().map(u)
+    Ok(path)
+}
+
+/// The path of one recorded reply (`service/file.json`) below `root`, every component checked.
+fn reply_path(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let (service, name) = file
+        .split_once('/')
+        .ok_or("a recorded reply name is not service/file")?;
+    let mut parts = REPLIES_CHAIN.to_vec();
+    parts.extend([service, name]);
+    real_chain(root, &parts, true)
+}
+
+/// [`recorded_reply`] below an explicit repository root (a test can point it at a copy).
+fn recorded_reply_at(
+    root: &Path,
+    file: &str,
+    envelope: &str,
+    field: &str,
+) -> Result<Option<Untrusted<String>>, String> {
+    let path = reply_path(root, file)?;
+    let text = fs::read_to_string(path).map_err(|_| "could not read a recorded reply")?;
+    let mut v = parse_json(&text, "a recorded reply")?;
+    for part in format!("{envelope}{field}").split('.') {
+        let Some(next) = v.get_mut(part) else {
+            return Ok(None);
+        };
+        v = next.take();
+    }
+    Ok(v.as_str().map(u))
 }
 
 #[test]
@@ -4764,6 +4882,14 @@ fn credential_samples() -> Vec<(&'static str, String)> {
         ),
         ("T5 nsec", format!("k = \"{}1{}\"", "nsec", "q".repeat(20))),
         (
+            "T5 nsec upper",
+            format!("k = \"{}1{}\"", "NSEC", "Q".repeat(20)),
+        ),
+        (
+            "T5 nsec mixed",
+            format!("k = \"{}1{}\"", "nSeC", "qQ".repeat(10)),
+        ),
+        (
             "T6 key block",
             format!("{}BEGIN {}KEY", "-----", "OPENSSH PRIVATE "),
         ),
@@ -4786,6 +4912,10 @@ fn credential_samples() -> Vec<(&'static str, String)> {
         ("T9 aws", format!("k = \"{}{}\"", "AKIA", "A".repeat(16))),
         ("T10 sk", format!("k = \"{}-{}\"", "sk", "a".repeat(20))),
         ("T11 invoice", format!("k = \"{}{}\"", "lnbc", "1pabc")),
+        (
+            "T11 invoice upper",
+            format!("k = \"{}{}\"", "LNBC", "1PABC"),
+        ),
         (
             "T11 invoice regtest",
             format!("k = \"{}{}\"", "lnbcrt", "1pabc"),
@@ -5826,7 +5956,7 @@ fn cf_table_matches_unicode() {
     assert!(checked == 0x110000 - 0x800, "every code point was checked");
 }
 
-// ---------- round 13: requests, equivalences, port fields, one reader ----------
+// ---------- round 13: port fields, one reader ----------
 
 #[test]
 fn the_lab_port_judge_reads_only_port_fields() {
@@ -5954,58 +6084,266 @@ fn lab_ports_come_only_from_the_compose_grammar() {
     check_lab_ports(&entries(), &lab_texts()).unwrap();
 }
 
+/// The recorded reply files below the repository `root` as `service/file` names: regular
+/// files in real service folders under real `fixtures/lab-recorded/replies` folders only.
+/// Every component goes through [`real_chain`]; a symlink anywhere is refused, never followed.
 #[cfg(unix)]
-#[test]
-fn the_reply_inventory_refuses_symlinks() {
-    // Codex catalog r13 LOW: a symlinked reply file or service folder is refused.
-    use std::os::unix::fs::symlink;
-    let dir = std::env::temp_dir().join(format!("gd-replies-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("svc")).unwrap();
-    fs::write(dir.join("svc/a.json"), "{}").unwrap();
-    assert!(reply_files_in(&dir).unwrap() == vec!["svc/a.json".to_string()]);
-    symlink(dir.join("svc/a.json"), dir.join("svc/b.json")).unwrap();
-    assert!(
-        reply_files_in(&dir).is_err(),
-        "a symlinked reply file passed"
-    );
-    fs::remove_file(dir.join("svc/b.json")).unwrap();
-    symlink(dir.join("svc"), dir.join("other")).unwrap();
-    assert!(
-        reply_files_in(&dir).is_err(),
-        "a symlinked service folder passed"
-    );
-    fs::remove_dir_all(&dir).unwrap();
-    assert!(reply_files_in(&root().join("fixtures/lab-recorded/replies")).is_ok());
-}
-
-/// The recorded reply files under `dir` as `service/file` names: regular files in real
-/// service folders only. A symlinked service folder or reply file, or anything that is
-/// not a regular file, is refused (never followed).
-fn reply_files_in(dir: &Path) -> Result<Vec<String>, String> {
-    let kind = |p: &Path| fs::symlink_metadata(p).map(|m| m.file_type());
+fn reply_files(root: &Path) -> Result<Vec<String>, String> {
+    let replies = real_chain(root, &REPLIES_CHAIN, false)?;
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
     let mut out = Vec::new();
-    for svc in fs::read_dir(dir).map_err(|_| "the replies directory cannot be read")? {
-        let svc = svc.map_err(|_| "a service folder cannot be read")?.path();
-        if !kind(&svc).is_ok_and(|t| t.is_dir()) {
-            return Err("a recorded reply service entry is not a real folder".into());
-        }
-        for f in fs::read_dir(&svc).map_err(|_| "a service folder cannot be read")? {
-            let f = f.map_err(|_| "a reply file cannot be read")?.path();
-            if !kind(&f).is_ok_and(|t| t.is_file()) {
-                return Err("a recorded reply is not a regular file".into());
-            }
-            out.push(format!(
-                "{}/{}",
-                svc.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-                f.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-            ));
+    for svc in fs::read_dir(&replies).map_err(|_| "the replies directory cannot be read")? {
+        let svc = name(&svc.map_err(|_| "a service folder cannot be read")?.path())
+            .ok_or("a service folder has no usable name")?;
+        let mut parts = REPLIES_CHAIN.to_vec();
+        parts.push(&svc);
+        let folder = real_chain(root, &parts, false)?;
+        for f in fs::read_dir(&folder).map_err(|_| "a service folder cannot be read")? {
+            let f = name(&f.map_err(|_| "a reply file cannot be read")?.path())
+                .ok_or("a reply file has no usable name")?;
+            let file = format!("{svc}/{f}");
+            reply_path(root, &file)?;
+            out.push(file);
         }
     }
     out.sort();
     Ok(out)
 }
 
-// ---------- round 15: the recorded requests are data written by lab/up.sh ----------
+/// A temp copy of the recorded replies, laid out as `<root>/fixtures/lab-recorded/replies/..`.
+#[cfg(unix)]
+fn replies_copy(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("gd-replies-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let replies = root.join("fixtures/lab-recorded/replies");
+    fs::create_dir_all(replies.join("lnd")).unwrap();
+    fs::copy(
+        self::root().join("fixtures/lab-recorded/replies/lnd/state.json"),
+        replies.join("lnd/state.json"),
+    )
+    .unwrap();
+    root
+}
 
-// ---------- round 16: the judge compares the whole recorded request ----------
+#[cfg(unix)]
+#[test]
+fn the_reply_inventory_refuses_symlinks() {
+    // Codex catalog r13 LOW: a symlinked reply file or service folder is refused.
+    use std::os::unix::fs::symlink;
+    let dir = replies_copy("inventory");
+    let replies = dir.join("fixtures/lab-recorded/replies");
+    assert!(reply_files(&dir).unwrap() == vec!["lnd/state.json".to_string()]);
+    symlink(replies.join("lnd/state.json"), replies.join("lnd/b.json")).unwrap();
+    assert!(reply_files(&dir).is_err(), "a symlinked reply file passed");
+    fs::remove_file(replies.join("lnd/b.json")).unwrap();
+    symlink(replies.join("lnd"), replies.join("other")).unwrap();
+    assert!(
+        reply_files(&dir).is_err(),
+        "a symlinked service folder passed"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(reply_files(&root()).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_evidence_is_read_only_from_real_files_under_the_root() {
+    // Codex catalog r17 MEDIUM 5: a symlink anywhere between the repository root and a
+    // recorded reply is refused by the reader itself, in a temp copy of the tree.
+    use std::os::unix::fs::symlink;
+    let read_state = |root: &Path| recorded_reply_at(root, "lnd/state.json", "", "state");
+
+    let good = replies_copy("reader-good");
+    assert!(
+        read_state(&good).unwrap().is_some(),
+        "the real copy was not read"
+    );
+    fs::remove_dir_all(&good).unwrap();
+
+    // A symlinked `replies` root holding real service folders and files.
+    let linked_root = replies_copy("reader-root");
+    let replies = linked_root.join("fixtures/lab-recorded/replies");
+    let elsewhere = linked_root.join("elsewhere");
+    fs::rename(&replies, &elsewhere).unwrap();
+    symlink(&elsewhere, &replies).unwrap();
+    assert!(
+        read_state(&linked_root).is_err(),
+        "a symlinked replies root was read"
+    );
+    assert!(
+        reply_files(&linked_root).is_err(),
+        "a symlinked replies root was listed"
+    );
+    fs::remove_dir_all(&linked_root).unwrap();
+
+    // A symlinked service folder.
+    let linked_service = replies_copy("reader-service");
+    let replies = linked_service.join("fixtures/lab-recorded/replies");
+    fs::rename(replies.join("lnd"), linked_service.join("lnd-real")).unwrap();
+    symlink(linked_service.join("lnd-real"), replies.join("lnd")).unwrap();
+    assert!(
+        read_state(&linked_service).is_err(),
+        "a symlinked service folder was read"
+    );
+    fs::remove_dir_all(&linked_service).unwrap();
+
+    // A symlinked `fixtures` folder, the first step of the chain.
+    let linked_top = replies_copy("reader-top");
+    fs::rename(
+        linked_top.join("fixtures"),
+        linked_top.join("fixtures-real"),
+    )
+    .unwrap();
+    symlink(
+        linked_top.join("fixtures-real"),
+        linked_top.join("fixtures"),
+    )
+    .unwrap();
+    assert!(
+        read_state(&linked_top).is_err(),
+        "a symlinked fixtures folder was read"
+    );
+    fs::remove_dir_all(&linked_top).unwrap();
+}
+
+// ---------- round 17: typed port evidence, probe values in the negative judge ----------
+
+#[test]
+fn a_compose_command_is_read_one_argument_at_a_time() {
+    // Codex catalog r17 MEDIUM 2: a scalar `command:` holds a peer's port in a later
+    // argument; only the argument that carries the flag counts, and for itself.
+    let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
+    let scalar = yaml("command: \"--listen=0.0.0.0:9735 --bitcoind.rpchost=bitcoind:18443\"\n");
+    let own = own_ports(&scalar);
+    assert!(
+        own == BTreeSet::from([9735]),
+        "a scalar command credited a peer's port"
+    );
+    // The same arguments as a list give the same evidence.
+    let list = yaml("command:\n  - --listen=0.0.0.0:9735\n  - --bitcoind.rpchost=bitcoind:18443\n");
+    assert!(
+        own_ports(&list) == own,
+        "a list and a scalar command differ"
+    );
+    // A quote or an escape in a scalar command is no evidence at all.
+    for quoted in [
+        "command: \"--listen='0.0.0.0:9735'\"\n",
+        "command: '--listen=\"0.0.0.0:9735\"'\n",
+        "command: \"--listen=0.0.0.0:9735\\\\ --x\"\n",
+    ] {
+        assert!(
+            own_ports(&yaml(quoted)).is_empty(),
+            "a quoted or escaped scalar command counted"
+        );
+    }
+    // The cross-service flag is read the same way: the peer's port is the peer's.
+    let services: BTreeMap<String, Yaml> = BTreeMap::from([("lnd".to_string(), scalar)]);
+    assert!(
+        cross_ports(&services["lnd"], "bitcoind") == BTreeSet::from([(18443, "tcp")]),
+        "the cross-service flag was not read from its own argument"
+    );
+}
+
+#[test]
+fn only_a_lab_service_may_cite_the_lab_file() {
+    // Codex catalog r17 MEDIUM 3: an entry with no lab service that cites `lab/compose.yml`
+    // is refused before any port is compared.
+    let mut bad = entries();
+    let ports = bad
+        .get_mut("rtl")
+        .unwrap()
+        .get_mut("recognize")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .entry("ports")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .unwrap();
+    ports.push(Value::Table(Table::from_iter([
+        ("port".to_string(), Value::Integer(18443)),
+        ("proto".to_string(), Value::String("tcp".into())),
+        ("what".to_string(), Value::String("RPC".into())),
+        ("exposure".to_string(), Value::String("never-public".into())),
+        ("source".to_string(), Value::String(LAB_FILE.into())),
+    ])));
+    let Err(e) = check_lab_ports(&bad, &lab_texts()) else {
+        panic!("an entry with no lab service cited the lab file");
+    };
+    assert!(
+        e.starts_with("rtl:") && e.contains("not a lab service"),
+        "rtl: wrong refusal for a lab citation"
+    );
+}
+
+#[test]
+fn lab_port_evidence_carries_its_protocol() {
+    // Codex catalog r17 MEDIUM 4: Compose short syntax is TCP unless it says `/udp`, and the
+    // RPC and listen flags are TCP; a catalog port's `proto` must equal the evidence's.
+    let texts = lab_texts();
+    check_lab_ports(&entries(), &texts).unwrap();
+    let mut bad = entries();
+    bad.get_mut("bitcoin-core")
+        .unwrap()
+        .get_mut("recognize")
+        .unwrap()
+        .get_mut("ports")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("proto".into(), Value::String("udp".into()));
+    let Err(e) = check_lab_ports(&bad, &texts) else {
+        panic!("the lab-port judge certified 18443/udp");
+    };
+    assert!(
+        e.starts_with("bitcoin-core: a port the entry takes from"),
+        "bitcoin-core: wrong refusal for a protocol mismatch"
+    );
+    let yaml = |text: &str| parse_yaml(text, "inline").unwrap()[0].clone();
+    let evidence = own_evidence(&yaml(
+        "ports:\n  - \"5353/udp\"\n  - \"8080\"\nexpose:\n  - \"9735/tcp\"\ncommand:\n  - --listen=0.0.0.0:9736\n",
+    ));
+    assert!(
+        evidence == BTreeSet::from([(5353, "udp"), (8080, "tcp"), (9735, "tcp"), (9736, "tcp")]),
+        "the compose evidence has the wrong protocols"
+    );
+}
+
+#[test]
+fn the_negative_judge_compares_recorded_identity_values() {
+    // Codex catalog r17 MEDIUM 1, Cursor r16: strfry's identity pattern also accepts LND's
+    // recorded `state` value; the judge must see that, not only version text.
+    let good = entries();
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    check_negative(&good, &rec).unwrap();
+    let mut wide = good.clone();
+    wide.get_mut("strfry")
+        .unwrap()
+        .get_mut("recognize")
+        .unwrap()
+        .get_mut("probes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "match".into(),
+            Value::String(
+                r"^(?:git\+https://github\.com/hoytech/strfry(\.git)?|SERVER_ACTIVE)$".into(),
+            ),
+        );
+    let Err(e) = check_negative(&wide, &rec) else {
+        panic!("the negative judge accepted a probe that matches LND's state reply");
+    };
+    assert!(
+        e.starts_with("strfry:") && e.contains("probe pattern also matches"),
+        "strfry: wrong refusal for a probe that matches another service's reply"
+    );
+    assert!(
+        !e.contains("SERVER_ACTIVE"),
+        "the refusal printed a recorded reply"
+    );
+}
