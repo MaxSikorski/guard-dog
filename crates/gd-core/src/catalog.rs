@@ -677,16 +677,12 @@ pub enum IdentifiedBy {
     Image,
 }
 
-/// Which observation a piece of evidence came from: one host and port, or one
-/// container as its runtime reports it. The caller builds it where it takes the
-/// reply, and the same key must go to [`Entry::identify_endpoint`] (or
-/// [`Entry::identify_image`]) and [`Identified::read_version`], so identity
-/// proved on one endpoint or container is never used to read another's reply.
-/// An image proof is bound to the container instance, never to the image name.
-/// For container keys, `daemon` names the runtime instance as the scanner observed
-/// it in this scan: the daemon's reported id together with the connection the scanner
-/// used to reach it. Two connections are never the same daemon, even if they report
-/// the same ids.
+/// Which observation a piece of evidence came from: the connected peer address
+/// and port, or the container on the runtime connection the scanner used.
+/// The caller builds the key where it takes the reply and passes the same key to
+/// [`Entry::identify_endpoint`] (or [`Entry::identify_image`]) and
+/// [`Identified::read_version`]. The proof only applies to replies from that
+/// observation.
 /// Opaque: it can be compared, and nothing of its contents can be shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointKey {
@@ -701,12 +697,16 @@ enum KeyKind {
 }
 
 impl EndpointKey {
-    /// The key of a network endpoint (host as the scanner dialled it, and port).
+    /// The key of a network endpoint. The scanner passes the connected peer's
+    /// IP literal as `host`, including its zone id if any, and the peer's port.
+    /// Two connections to one DNS name that reach different peers get different
+    /// keys. DNS names are accepted for fixtures and tests only.
     /// Each part is normalised by its own grammar: a DNS name is ASCII-lowercased, an IP
     /// literal is stored in its canonical form, and an IPv6 zone id (after `%`, an
     /// interface name) is kept byte for byte, case included. A bracketed host is unwrapped.
     #[must_use]
     pub fn new(host: &str, port: u16) -> Self {
+        // TODO(C1): the scanner passes the connected peer address.
         let host = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
@@ -726,22 +726,29 @@ impl EndpointKey {
         }
     }
 
-    /// The key of one container on the daemon that reports it. `runtime` is a slug such
-    /// as `docker` or `podman`. `daemon` names the runtime instance as the scanner observed
-    /// it in this scan: the daemon's reported id together with the connection the scanner
-    /// used to reach it. Two connections are never the same daemon, even if they report
-    /// the same ids. `container_id` is the full id the daemon reports. Use the same spelling
-    /// throughout the scan. A missing or malformed id gives `None`, leaving the version unknown.
+    /// The key of one container on the runtime connection the scanner used.
+    /// `runtime` is a slug such as `docker` or `podman`. `connection` is the
+    /// scanner's label for how it reached the runtime in this scan, such as a
+    /// socket or context. It takes 1 to 128 bytes of ASCII letters, digits or
+    /// `_.-:/`. `daemon` and `container_id` are the full ids the daemon reports.
+    /// Two connections are never the same daemon, even if they report the same
+    /// ids. Use the same spelling throughout the scan. A missing or malformed
+    /// connection or id gives `None`, leaving the version unknown.
     #[must_use]
     pub fn for_container(
         runtime: &str,
+        connection: &str,
         daemon: &Untrusted<String>,
         container_id: &Untrusted<String>,
     ) -> Option<Self> {
-        // TODO(C1): The scanner must build `daemon` from both the reported id and its connection.
+        // TODO(C1): the scanner supplies the connection it actually used.
         // expose_untrusted: both ids are checked for length and characters, then only compared.
         let daemon = daemon.expose_untrusted();
         let id = container_id.expose_untrusted();
+        let connection_ok = (1..=128).contains(&connection.len())
+            && connection.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':' | b'/')
+            });
         let daemon_ok = (1..=128).contains(&daemon.len())
             && daemon
                 .bytes()
@@ -750,12 +757,12 @@ impl EndpointKey {
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-        if !is_slug(runtime) || !daemon_ok || !id_ok {
+        if !is_slug(runtime) || !connection_ok || !daemon_ok || !id_ok {
             return None;
         }
         Some(Self {
             kind: KeyKind::Container,
-            id: format!("{runtime}\u{0}{daemon}\u{0}{id}"),
+            id: format!("{runtime}\u{0}{connection}\u{0}{daemon}\u{0}{id}"),
         })
     }
 }
@@ -805,8 +812,9 @@ impl<'e> Identified<'e> {
     }
 
     /// Reads the version from a reply, for a product already identified.
-    /// `key` is the key of the endpoint (or image) the reply came from; if it
-    /// is not the one the product was identified on, `Unreadable(MissingEvidence)`.
+    /// `key` names the connected peer and port or the observed container on its
+    /// runtime connection. The reply must have the same key used to identify
+    /// the product. A different key gives `Unreadable(MissingEvidence)`.
     /// The evidence must fit the entry's version source (`rpc`, `grpc`, `http`
     /// and `nip11` need probes; `image-label` and a `cli` run in the container
     /// need the image); otherwise `Unreadable(MissingEvidence)`. The whole reply
@@ -1282,7 +1290,7 @@ impl Entry {
 
     /// Does this endpoint belong to this product? `key` names the endpoint, and
     /// `replies[i]` is the field value of `identity_probes()[i]`, taken from that
-    /// same host and port, which is where the version call goes, in the same
+    /// same connected peer address and port as the version call, in the same
     /// scan. Any probe that does not match is `NoMatch`; the wrong number of
     /// replies, no identity probe or a source with no endpoint is
     /// `Unreadable(MissingEvidence)`.
@@ -1327,7 +1335,7 @@ impl Entry {
     /// Does this container image (the reference the container runtime reports)
     /// belong to this product? `key` is the container's own key
     /// ([`EndpointKey::for_container`]): the proof is bound to that container
-    /// on the reporting daemon, so a second container of the same
+    /// on the runtime connection the scanner used, so a second container of the same
     /// image has to be identified on its own. A key that is not a container key,
     /// or an entry with no images, is `Unreadable(MissingEvidence)` (cannot
     /// tell), never `NoMatch`. A reference that is not well formed under one
@@ -5719,16 +5727,32 @@ mod tests {
     }
 
     #[test]
-    fn round_25_container_keys_distinguish_daemon_connections() {
+    fn round_26_container_keys_bind_the_connection() {
         let container = reply("fake-container");
-        let a =
-            EndpointKey::for_container("docker", &reply("fake-daemon:connection-a"), &container);
-        let b =
-            EndpointKey::for_container("docker", &reply("fake-daemon:connection-b"), &container);
-        let (Some(a), Some(b)) = (a, b) else {
-            panic!("case 0: container keys");
+        let key = |connection: &str, daemon: &str| {
+            EndpointKey::for_container("docker", connection, &reply(daemon), &container)
         };
-        assert!(a != b, "case 0: key comparison");
+        for (i, ((conn_a, daemon_a), (conn_b, daemon_b))) in [
+            (("a", "fake-daemon"), ("b", "fake-daemon")),
+            (("X", "R:Z"), ("Z:X", "R")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (Some(a), Some(b)) = (key(conn_a, daemon_a), key(conn_b, daemon_b)) else {
+                panic!("case {i}: container keys");
+            };
+            assert!(a != b, "case {i}: key comparison");
+        }
+        for (i, connection) in ["", &"a".repeat(129), "fake connection"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                key(connection, "fake-daemon").is_none(),
+                "case {i}: connection"
+            );
+        }
     }
 
     #[test]

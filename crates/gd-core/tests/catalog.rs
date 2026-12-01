@@ -519,6 +519,7 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
                     .ok_or_else(missing)?;
                 let key = EndpointKey::for_container(
                     "docker",
+                    RECORDING_CONNECTION,
                     &u(RECORDING_DAEMON),
                     &u(RECORDING_CONTAINER),
                 )
@@ -686,7 +687,8 @@ fn check_lab(
             .ok_or(format!("lab item {n} has no catalog entry"))?;
         // The production matcher decides on the lab file's image reference exactly as written.
         let loaded = loaded_entry(id, entry)?;
-        let key = EndpointKey::for_container("docker", &u(TEST_DAEMON), &u("lab")).unwrap();
+        let key = EndpointKey::for_container("docker", TEST_CONNECTION, &u(TEST_DAEMON), &u("lab"))
+            .unwrap();
         if !matches!(loaded.identify_image(&key, &u(repo)), ReplyMatch::Read(_)) {
             return Err(format!(
                 "{id}: lab item {n}: the image matches none of recognize.images"
@@ -2635,15 +2637,17 @@ const IDENTITY_REPLIES: [(&str, &str); 4] = [
     ("strfry", "git+https://github.com/hoytech/strfry.git"),
 ];
 
-/// The recording judge checks one recorded daemon, so one fixed id stands for it.
-/// The scanner (C1) supplies the real daemon id it observes.
+/// The recording judge uses one fixed connection label and daemon id for its recorded daemon.
+/// The scanner (C1) supplies the connection it used and the daemon id it observed.
+const RECORDING_CONNECTION: &str = "fake-recording-connection";
 const RECORDING_DAEMON: &str = "fake-recording-daemon";
 const RECORDING_CONTAINER: &str = "c1";
+const TEST_CONNECTION: &str = "fake-test-connection";
 const TEST_DAEMON: &str = "fake-test-daemon";
 
 /// A container key for tests that only need some container.
 fn ck() -> EndpointKey {
-    EndpointKey::for_container("docker", &u(TEST_DAEMON), &u("c1")).unwrap()
+    EndpointKey::for_container("docker", TEST_CONNECTION, &u(TEST_DAEMON), &u("c1")).unwrap()
 }
 
 /// The key of the one endpoint the tests observe.
@@ -4432,7 +4436,7 @@ fn identity_is_bound_to_one_observation() {
     // An image proof is bound to the container it was taken from, never to the image name.
     let cln = cat.get("core-lightning").unwrap();
     let cont = |runtime: &str, id: &str| {
-        EndpointKey::for_container(runtime, &u(TEST_DAEMON), &u(id)).unwrap()
+        EndpointKey::for_container(runtime, TEST_CONNECTION, &u(TEST_DAEMON), &u(id)).unwrap()
     };
     let ka = cont("docker", "aaaa1111");
     let kb = cont("docker", "bbbb2222");
@@ -4471,7 +4475,10 @@ fn identity_is_bound_to_one_observation() {
     ));
     // A container key needs a runtime slug and a well-formed id.
     let hex64 = "ab".repeat(32);
-    assert!(EndpointKey::for_container("docker", &u(TEST_DAEMON), &u(&hex64)).is_some());
+    assert!(
+        EndpointKey::for_container("docker", TEST_CONNECTION, &u(TEST_DAEMON), &u(&hex64))
+            .is_some()
+    );
     for (i, (runtime, id)) in [
         ("", "aaaa1111"),
         ("Docker", "aaaa1111"),
@@ -4483,11 +4490,38 @@ fn identity_is_bound_to_one_observation() {
     .enumerate()
     {
         assert!(
-            EndpointKey::for_container(runtime, &u(TEST_DAEMON), &u(id)).is_none(),
+            EndpointKey::for_container(runtime, TEST_CONNECTION, &u(TEST_DAEMON), &u(id)).is_none(),
             "case {i}: container key"
         );
     }
-    assert!(EndpointKey::for_container("docker", &u(TEST_DAEMON), &u(&"a".repeat(128))).is_some());
+    assert!(
+        EndpointKey::for_container(
+            "docker",
+            TEST_CONNECTION,
+            &u(TEST_DAEMON),
+            &u(&"a".repeat(128))
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn round_26_network_keys_differ_by_connected_peer() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let probe = recorded_reply("strfry/nip11.json", "", fry.identity_probes()[0].field())
+        .expect("case 0: probe reply");
+    let version = recorded_reply("strfry/nip11.json", "", fry.version_call().call().field())
+        .expect("case 0: version reply");
+    let a = EndpointKey::new("192.0.2.10", 7777);
+    let b = EndpointKey::new("192.0.2.11", 7777);
+    let ReplyMatch::Read(proof) = fry.identify_endpoint(&a, &[probe]) else {
+        panic!("case 0: identity proof");
+    };
+    assert!(
+        proof.read_version(&b, &version) == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 0: version read"
+    );
 }
 
 #[test]
@@ -4496,7 +4530,8 @@ fn round_24_container_proofs_do_not_cross_daemons() {
     let cln = cat
         .get("core-lightning")
         .unwrap_or_else(|| panic!("case 0: entry"));
-    let key = |daemon: &str| EndpointKey::for_container("docker", &u(daemon), &u("c1"));
+    let key =
+        |daemon: &str| EndpointKey::for_container("docker", TEST_CONNECTION, &u(daemon), &u("c1"));
     let a = key("fake-daemon:aaaa").unwrap_or_else(|| panic!("case 0: daemon key"));
     let b = key("fake-daemon:bbbb").unwrap_or_else(|| panic!("case 1: daemon key"));
     assert!(a != b, "case 0: key comparison");
