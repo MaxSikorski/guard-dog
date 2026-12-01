@@ -13,8 +13,9 @@
 //! pieces of 4 or more) and seed words (rule S: whitespace, quotes, `#`, `\`, brackets, braces,
 //! `:`, `,` and `;` separate words). Key and invoice prefixes (`nsec1`, `xpub`, `lnbc`, ...) and
 //! the other token shapes (see [`has_token`]: macaroon bodies, `sk-`, Stripe, GitHub, GitLab, Slack,
-//! AWS (`AKIA` and `ASIA`) and Google keys, and WIF private keys) are matched contiguously in
-//! the raw view, in any case where the format allows it. Both layers share the pasted-token
+//! AWS (`AKIA` and `ASIA`) and Google keys, WIF and mini private keys, named secrets, age keys,
+//! and Telegram bot tokens) are matched contiguously in the raw view, in any case where the
+//! format allows it. Both layers share the pasted-token
 //! check. A quote, a `#` or an escape inside a prefix or body can break the byte-level match.
 //! It may refuse harmless text. It does not decode TOML escapes, so a secret
 //! written with `\u` escapes inside a string is caught by the run-time loader and the CI test
@@ -29,7 +30,7 @@
 //!
 //! Two views of the bytes, and a finding in either one fails the build:
 //! 1. the *raw view*, the file as written: control bytes, 64 hex digits in a row,
-//!    the token shapes in `prefix_hit`, and rule S (twelve seed-like words in a
+//!    the token shapes in `scan_tokens`, and rule S (twelve seed-like words in a
 //!    row; whitespace, quotes, `#`, `\`, brackets, braces, `:`, `,` and `;` separate
 //!    words, so a seed split by a quote, a trailing comment or a line break is one run);
 //! 2. the *folded view*, a copy in ASCII lower case in which every byte that is
@@ -232,6 +233,131 @@ const fn wif_end_at(v: &[u8], i: usize) -> usize {
     }
 }
 
+const fn telegram_end_at(v: &[u8], i: usize) -> usize {
+    if i > 0
+        && matches!(at(v, i - 1), Some(c) if c.is_ascii_alphanumeric())
+        && !(i >= 4 && starts_with(v, i - 4, b"/bot", false))
+    {
+        return NONE;
+    }
+    let digits = count_class(v, i, DIGIT, 13);
+    let colon = i + digits;
+    if digits >= 6
+        && digits <= 12
+        && matches!(at(v, colon), Some(b':'))
+        && count_class(v, colon + 1, TOKEN_DASH, 36) == 35
+    {
+        colon + 35
+    } else {
+        NONE
+    }
+}
+
+/// Find the first key-like value after a secret-sounding name on the same line.
+pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
+    const NAMES: &[&[u8]] = &[
+        b"api_key",
+        b"apikey",
+        b"x_api_key",
+        b"api_token",
+        b"access_token",
+        b"auth_token",
+        b"token",
+        b"secret",
+        b"client_secret",
+        b"secret_key",
+        b"access_key",
+        b"private_key",
+        b"password",
+        b"passwd",
+        b"pass",
+        b"auth",
+        b"authorization",
+        b"bearer",
+    ];
+    let mut i = 0;
+    let mut checked_through = 0;
+    while let Some(first) = at(v, i) {
+        let start = i;
+        i += 1;
+        if !first.is_ascii_alphabetic()
+            || (start > 0 && matches!(at(v, start - 1), Some(c) if c.is_ascii_alphanumeric()))
+        {
+            continue;
+        }
+        let mut names = NAMES;
+        while let Some((name, rest)) = names.split_first() {
+            names = rest;
+            let mut j = start;
+            let mut spelling = *name;
+            while let (Some(c), Some((wanted, remaining))) = (at(v, j), spelling.split_first()) {
+                let c = if c == b'-' {
+                    b'_'
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                if c != *wanted {
+                    break;
+                }
+                spelling = remaining;
+                j += 1;
+            }
+            if !spelling.is_empty() {
+                continue;
+            }
+
+            if matches!(at(v, j), Some(b'"' | b'\'')) {
+                j += 1;
+            }
+            let after_name = j;
+            while matches!(at(v, j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            if matches!(at(v, j), Some(b':' | b'=')) {
+                j += 1;
+                while matches!(at(v, j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+            } else if matches!(*name, b"bearer") && matches!(at(v, after_name), Some(b' ')) {
+                j = after_name + 1;
+            } else {
+                continue;
+            }
+            if matches!(at(v, j), Some(b'"' | b'\'')) {
+                j += 1;
+            }
+            if matches!(*name, b"authorization") {
+                if starts_with(v, j, b"bearer ", true) {
+                    j += 7;
+                } else if starts_with(v, j, b"basic ", true) {
+                    j += 6;
+                }
+            }
+
+            // A later value starting inside a failed run is a suffix of that run and
+            // cannot pass either. It may still start past the run, after whitespace.
+            if j < checked_through {
+                continue;
+            }
+            let value_start = j;
+            let (mut letter, mut digit) = (false, false);
+            while let Some(c) = at(v, j) {
+                if !in_class(c, MIX) {
+                    break;
+                }
+                letter |= c.is_ascii_alphabetic();
+                digit |= c.is_ascii_digit();
+                j += 1;
+                if j - value_start >= 16 && letter && digit {
+                    return Some(j - 1);
+                }
+            }
+            checked_through = j;
+        }
+    }
+    None
+}
+
 const fn mini_key_end_at(v: &[u8], i: usize) -> usize {
     if !matches!(at(v, i), Some(b'S'))
         || (i > 0 && matches!(at(v, i - 1), Some(c) if in_class(c, B58)))
@@ -262,12 +388,21 @@ pub(crate) fn has_mini_key(v: &[u8]) -> bool {
 /// - Google `AIza`, then 35 of `[A-Za-z0-9_-]`;
 /// - WIF private key: a maximal Base58 run of 51 bytes starting `5` or `9`, or 52 starting
 ///   `K`, `L` or `c`;
-/// - Casascius mini private key: a maximal Base58 run of 22 or 30 bytes starting `S`.
+/// - Casascius mini private key: a maximal Base58 run of 22 or 30 bytes starting `S`;
+/// - native age secret key: `AGE-SECRET-KEY-1` followed by 20 Bech32 bytes, any case;
+/// - Telegram bot token: 6 to 12 digits, a colon and exactly 35 of `[A-Za-z0-9_-]`.
 const fn token_end_at(v: &[u8], i: usize) -> usize {
     let mut best = NONE;
     let Some(c) = at(v, i) else { return NONE };
+    if c.is_ascii_digit() {
+        best = telegram_end_at(v, i);
+    }
     match c {
-        b'A' => {
+        b'A' | b'a' => {
+            best = min(
+                best,
+                prefix_run_any_case(v, i, b"age-secret-key-1", BECH, 20),
+            );
             best = min(best, prefix_run(v, i, b"AgE", B64, 30));
             best = min(best, prefix_run(v, i, b"AgF", B64, 30));
             best = min(best, prefix_run(v, i, b"AIza", TOKEN_DASH, 35));
@@ -319,14 +454,14 @@ const fn token_end_at(v: &[u8], i: usize) -> usize {
             best = min(best, prefix_run_any_case(v, i, b"rk_test_", ALNUM, 20));
             best = min(best, mini_key_end_at(v, i));
         }
-        b'5' | b'9' | b'K' | b'L' | b'c' => best = wif_end_at(v, i),
+        b'5' | b'9' | b'K' | b'L' | b'c' => best = min(best, wif_end_at(v, i)),
         _ => {}
     }
     best
 }
 
-/// Does `v` hold a pasted token of a well-known format (see [`token_end_at`])? The loader's
-/// check on every decoded value and key is this function.
+/// Does `v` hold a pasted token shape or named secret? The loader checks every decoded
+/// value and key with this function.
 pub(crate) const fn has_token(v: &[u8]) -> bool {
     let mut i = 0;
     while i < v.len() {
@@ -335,7 +470,7 @@ pub(crate) const fn has_token(v: &[u8]) -> bool {
         }
         i += 1;
     }
-    false
+    named_secret_end(v).is_some()
 }
 
 /// The end of the earliest-ending prefix-shaped credential that starts at `i`
@@ -430,6 +565,9 @@ pub(crate) const fn has_nsec(v: &[u8]) -> bool {
 /// `v`, or `NONE`.
 const fn scan_tokens(v: &[u8]) -> usize {
     let mut best = hex_end(v, 64);
+    if let Some(end) = named_secret_end(v) {
+        best = min(best, end);
+    }
     let mut i = 0;
     let mut mix = 0;
     let (mut up, mut lo, mut dg) = (false, false, false);

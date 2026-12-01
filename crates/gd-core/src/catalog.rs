@@ -45,7 +45,7 @@ use crate::Untrusted;
 use crate::catalog_files::FILES;
 use crate::catalog_scan::{
     credential_line, has_key_block, has_long_hex, has_nsec, has_seed_run, has_token,
-    joined_hex_run, joined_prefix,
+    joined_hex_run, joined_prefix, named_secret_end,
 };
 
 /// The 1-based line of the first credential-shaped text in `text` (comments
@@ -1801,6 +1801,7 @@ const INLINE_FLAGS: &str = r"\(\?[a-zA-Z-]+[:)]";
 const HOST_LIKE: &str = r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+\b";
 const FORTY_HEX: &str = r"\b[0-9a-fA-F]{40}\b";
 const IPV6_CANDIDATE: &str = r"[0-9A-Fa-f:]{2,}";
+const PASTED_TOKEN_SHAPE: &str = "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, WIF or mini private key, named secret, age key or Telegram bot token)";
 
 /// The secret shapes: a regex, or a scan shared with the compile-time guard.
 ///
@@ -1818,10 +1819,7 @@ const SHAPES: [(&str, Shape<&str>); 10] = [
         "long hex (macaroon, key or hash)",
         Shape::Shared(has_long_hex),
     ),
-    (
-        "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, or WIF private key)",
-        Shape::Shared(has_token),
-    ),
+    (PASTED_TOKEN_SHAPE, Shape::Shared(has_token)),
     ("onion address", Shape::Regex(r"\.[Oo][Nn][Ii][Oo][Nn]\b")),
     ("private key block", Shape::Shared(has_key_block)),
     (
@@ -2857,6 +2855,7 @@ fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
 ///   words with the next line's, in every catalog file; a seed spread over two separate lines
 ///   is the documented blind spot of two separate values. On the comments alone (keys and values
 ///   dropped) every non-letter byte is a separator.
+/// - The decoded stream also keeps the assignment punctuation for the named-secret check.
 ///
 /// False refusals are accepted. The error names a rule, never the text.
 ///
@@ -2865,6 +2864,11 @@ fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
 /// comments are not caught; each needs a deliberate obfuscation of one's own secret.
 fn stream_secret_shapes(text: &str) -> R<()> {
     let views = document_views(text)?;
+    if named_secret_end(&views.stream).is_some() {
+        return Err(format!(
+            "the document has a secret shape: {PASTED_TOKEN_SHAPE}"
+        ));
+    }
     let mut comment_words = Vec::with_capacity(views.comments.len());
     letters_only(&mut comment_words, &views.comments);
     for (bytes, masked, words) in [
@@ -5211,10 +5215,7 @@ mod tests {
         ("nsec", || format!("nsec1{}", "q".repeat(24))),
         (SEED_SHAPE, || WORDS.join(" ")),
         ("long hex (macaroon, key or hash)", || "ab".repeat(32)),
-        (
-            "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, or WIF private key)",
-            || format!("ASIA{}", "Q".repeat(16)),
-        ),
+        (PASTED_TOKEN_SHAPE, || format!("ASIA{}", "Q".repeat(16))),
         ("onion address", || "qqqq.onion".into()),
         ("private key block", || "-----BEGIN PRIVATE KEY-----".into()),
         ("Lightning invoice", || format!("lnbc1{}", "q".repeat(10))),
@@ -5418,6 +5419,129 @@ mod tests {
             ] {
                 assert!(scanned(&doc).is_ok(), "case {i}: {place}");
                 assert!(credential_line(&doc) == 0, "case {i}: {place}");
+            }
+        }
+    }
+
+    fn round_23_token_documents(token: &str) -> [(&'static str, String); 4] {
+        [
+            ("summary", lnd_with_summary(&format!("summary = '{token}'"))),
+            ("comment", format!("{LND}\n# {token}\n")),
+            ("array element", format!("{LND}\nextra = ['{token}']\n")),
+            (
+                "inline table",
+                format!("{LND}\nextra = {{ note = '{token}' }}\n"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn round_23_values_after_secret_names_are_refused() {
+        for (i, token) in [
+            format!("X-Api-Key: {}", "ab12".repeat(8)),
+            format!("api_key = {}", "Q7m2".repeat(5)),
+            format!("Authorization: Bearer {}", "Zx9".repeat(7)),
+            "password: hunter2hunter2hunter2".into(),
+            format!("token={}", "a1".repeat(10)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in round_23_token_documents(&token) {
+                assert!(load_refuses_as_secret(&doc), "case {i} {place}");
+                assert!(credential_line(&doc) != 0, "case {i} {place}");
+            }
+        }
+
+        let body = "Q7m2".repeat(5);
+        for (i, (place, doc, raw)) in [
+            ("assignment", format!("{LND}\napi_key = \"{body}\"\n"), true),
+            (
+                "decoded assignment",
+                format!("{LND}\n\"api\\u005fkey\" = \"\\u0051{}\"\n", &body[1..]),
+                false,
+            ),
+            (
+                "decoded key",
+                format!("\"X-Api-Key: \\u0051{}\" = 1\n{LND}", &body[1..]),
+                false,
+            ),
+            (
+                "decoded inline table",
+                format!("{LND}\nextra = {{ \"api\\u005fkey\" = \"{body}\" }}\n"),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(load_refuses_as_secret(&doc), "case {i} {place}");
+            assert!((credential_line(&doc) != 0) == raw, "case {i} {place}");
+        }
+
+        for (i, text) in [
+            "token_path is /data/lnd",
+            "auth = \"macaroon\"",
+            "password: not needed on regtest",
+            "api_key is optional",
+            "secret: see the README",
+            "token: abcdefghijklmnopqrstu",
+            "token: 12345678901234567890",
+            "api_key: ab12",
+            "tokenizer2024abcdefghij",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", lnd_with_summary(&format!("summary = '{text}'"))),
+                ("comment", format!("{LND}\n# {text}\n")),
+            ] {
+                assert!(load("lnd", &doc).is_ok(), "case {i} {place}");
+                assert!(credential_line(&doc) == 0, "case {i} {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_23_native_age_secret_keys_are_refused() {
+        let upper = format!("AGE-SECRET-KEY-1{}", "Q".repeat(58));
+        for (i, token) in [upper.to_ascii_lowercase(), upper].into_iter().enumerate() {
+            for (place, doc) in round_23_token_documents(&token) {
+                assert!(load_refuses_as_secret(&doc), "case {i} {place}");
+                assert!(credential_line(&doc) != 0, "case {i} {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_23_telegram_bot_tokens_are_refused() {
+        let body = format!("{}XY", "Q7m".repeat(11));
+        for (i, token) in [
+            format!("123456789:{body}"),
+            format!("https://api.telegram.org/bot123456789:{body}/sendMessage"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in round_23_token_documents(&token) {
+                assert!(load_refuses_as_secret(&doc), "case {i} {place}");
+                assert!(credential_line(&doc) != 0, "case {i} {place}");
+            }
+        }
+
+        for (i, text) in [
+            "10:30:45".into(),
+            "port 9735: a note about the new local network service".into(),
+            format!("123456789:{}", &body[..34]),
+            format!("123456789:{body}Z"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in round_23_token_documents(&text) {
+                assert!(scanned(&doc).is_ok(), "case {i} {place}");
+                assert!(credential_line(&doc) == 0, "case {i} {place}");
             }
         }
     }
