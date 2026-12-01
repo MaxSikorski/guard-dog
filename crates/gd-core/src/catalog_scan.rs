@@ -13,11 +13,10 @@
 //! pieces of 4 or more) and seed words (rule S: whitespace, quotes, `#`, `\`, brackets, braces,
 //! `:`, `,` and `;` separate words). Key and invoice prefixes (`nsec1`, `xpub`, `lnbc`, ...) and
 //! the other token shapes (see [`has_token`]: macaroon bodies, `sk-`, Stripe, GitHub, GitLab, Slack,
-//! AWS and Google keys, one function for both layers) are matched only where they sit contiguously
-//! in the raw view, in any case where the format allows it (in the
-//! folded view with one separator in place of any other byte, so `ghp_` still reads); a prefix cut
-//! by a quote, a `#` or an escape is not seen here, and a base58 or Bech32 body split that way
-//! is not either. It may refuse harmless text. It does not decode TOML escapes, so a secret
+//! AWS (`AKIA` and `ASIA`) and Google keys, and WIF private keys) are matched contiguously in
+//! the raw view, in any case where the format allows it. Both layers share the pasted-token
+//! check. A quote, a `#` or an escape inside a prefix or body can break the byte-level match.
+//! It may refuse harmless text. It does not decode TOML escapes, so a secret
 //! written with `\u` escapes inside a string is caught by the run-time loader and the CI test
 //! that loads every embedded file, not here. Someone who builds from a modified copy without
 //! running the tests could embed such a file.
@@ -38,15 +37,15 @@
 //!    space. Long hex is joined over separators here; key and invoice prefixes are
 //!    matched here without regard to case, but only contiguously (a separator inside
 //!    the prefix, or between the prefix and its body other than the single one the
-//!    format has, ends the match). A match for a case-sensitive format such as base58
-//!    is a deliberate over-match.
+//!    format has, ends the match). The folded AWS prefixes are `akia` and `asia`. A match
+//!    for a case-sensitive format such as an extended Base58 key is a deliberate over-match.
 //!
 //! Rule S stays on the raw view: in the folded view every `=` and `.` would
 //! separate words too, and the ordinary words of a TOML file (`repo = "https://...`)
 //! would add up to twelve in every catalog file.
 //!
 //! The rules are in `catalog/README.md`. The loader shares the seed, long-hex,
-//! `nsec` and private-key-header functions, and scans its decoded document stream with
+//! `nsec`, private-key-header and pasted-token functions, and scans its decoded document stream with
 //! [`joined_prefix`], [`joined_hex_run`] and [`has_seed_run`]. Each rule is linear.
 
 /// Largest text this scan accepts, in bytes; a bigger text reports line 1.
@@ -218,6 +217,21 @@ const fn prefix_run_any_case(v: &[u8], i: usize, prefix: &[u8], class: u8, need:
     }
 }
 
+const fn wif_end_at(v: &[u8], i: usize) -> usize {
+    if i > 0 && matches!(at(v, i - 1), Some(c) if in_class(c, B58)) {
+        return NONE;
+    }
+    let c = at(v, i);
+    let n = count_class(v, i, B58, 53);
+    if (n == 51 && matches!(c, Some(b'5' | b'9')))
+        || (n == 52 && matches!(c, Some(b'K' | b'L' | b'c')))
+    {
+        i + n - 1
+    } else {
+        NONE
+    }
+}
+
 /// The well-known pasted token shapes (rules T3 and T8 to T10 and the later formats), matched
 /// contiguously at `i`: the index of the byte that completes the minimal match, or `NONE`.
 /// Both layers use this one function (the loader through [`has_token`]), so they agree.
@@ -229,8 +243,10 @@ const fn prefix_run_any_case(v: &[u8], i: usize, prefix: &[u8], class: u8, need:
 ///   then 20 of `[A-Za-z0-9_]`, any case;
 /// - GitLab `glpat-`, then 20 of `[A-Za-z0-9_-]`, any case;
 /// - Slack `xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, then 10 of `[A-Za-z0-9_-]`;
-/// - AWS `AKIA` or `ASIA`, then exactly 16 capitals or digits, on word boundaries;
-/// - Google `AIza`, then 35 of `[A-Za-z0-9_-]`.
+/// - AWS `AKIA` or `ASIA`, then 16 capitals or digits, anywhere, no word boundary;
+/// - Google `AIza`, then 35 of `[A-Za-z0-9_-]`;
+/// - WIF private key: a maximal Base58 run of 51 bytes starting `5` or `9`, or 52 starting
+///   `K`, `L` or `c`.
 const fn token_end_at(v: &[u8], i: usize) -> usize {
     let mut best = NONE;
     let Some(c) = at(v, i) else { return NONE };
@@ -239,10 +255,8 @@ const fn token_end_at(v: &[u8], i: usize) -> usize {
             best = min(best, prefix_run(v, i, b"AgE", B64, 30));
             best = min(best, prefix_run(v, i, b"AgF", B64, 30));
             best = min(best, prefix_run(v, i, b"AIza", TOKEN_DASH, 35));
-            if boundary_before(v, i)
-                && (starts_with(v, i, b"AKIA", false) || starts_with(v, i, b"ASIA", false))
+            if (starts_with(v, i, b"AKIA", false) || starts_with(v, i, b"ASIA", false))
                 && count_class(v, i + 4, UPPER_DIGIT, 16) == 16
-                && boundary_after(v, i + 20)
             {
                 best = min(best, i + 19);
             }
@@ -287,6 +301,7 @@ const fn token_end_at(v: &[u8], i: usize) -> usize {
             best = min(best, prefix_run_any_case(v, i, b"sk_test_", ALNUM, 20));
             best = min(best, prefix_run_any_case(v, i, b"rk_live_", ALNUM, 20));
         }
+        b'5' | b'9' | b'K' | b'L' | b'c' => best = wif_end_at(v, i),
         _ => {}
     }
     best
@@ -734,7 +749,7 @@ const fn folded_prefix_at(f: &[u8], i: usize) -> usize {
         best = min(best, i + 13);
     }
     // An AWS access key id.
-    if starts_with(f, i, b"akia", false)
+    if (starts_with(f, i, b"akia", false) || starts_with(f, i, b"asia", false))
         && count_class(f, i + 4, ALNUM, 16) == 16
         && token_end(f, i + 20)
     {
@@ -787,10 +802,10 @@ pub(crate) const fn has_long_hex(v: &[u8]) -> bool {
 /// Does the joined view `j` (the decoded document stream with every byte that is not
 /// `[A-Za-z0-9]` removed, case kept) hold a key, invoice or token prefix with enough body after
 /// it? Every prefix is matched at any position and in any case (case-sensitive only where the
-/// format is: `cashuA`, `cashuB`, `AKIA`, `AgE`, `AgF`, base58 bodies), because the joined view has no word
-/// boundaries. This over-matches on purpose. Not checked here: `sk-` keys, `ghp_`-style GitHub tokens (every entry has a `ghsa` key) and runs
-/// of 40 mixed-case characters, which cannot be told from joined prose (the loader checks them
-/// on each value).
+/// format is: `cashuA`, `cashuB`, `AKIA`, `ASIA`, `AgE`, `AgF`, Base58 bodies), because
+/// the joined view has no word boundaries. This over-matches on purpose. The loader checks
+/// `sk-` keys, `ghp_`-style GitHub tokens, WIF private keys and high-entropy tokens on each
+/// decoded value and key.
 pub(crate) const fn joined_prefix(j: &[u8]) -> bool {
     let mut i = 0;
     while let Some(c) = at(j, i) {
@@ -846,7 +861,9 @@ const fn joined_prefix_at(j: &[u8], i: usize, c: u8) -> bool {
         return true;
     }
     // An AWS access key id.
-    if starts_with(j, i, b"AKIA", false) && count_class(j, i + 4, UPPER_DIGIT, 16) == 16 {
+    if (starts_with(j, i, b"AKIA", false) || starts_with(j, i, b"ASIA", false))
+        && count_class(j, i + 4, UPPER_DIGIT, 16) == 16
+    {
         return true;
     }
     if starts_with(j, i, b"githubpat", false) && count_class(j, i + 9, ALNUM, 20) == 20 {

@@ -4341,6 +4341,55 @@ fn identity_matches_the_product_marker_only() {
 }
 
 #[test]
+fn round_21_only_core_release_numbers_identify_bitcoin_core() {
+    let cat = catalog::embedded().unwrap();
+    let core = cat.get("bitcoin-core").unwrap();
+    for (i, reply) in [
+        "/Satoshi:32.1.0/",
+        "/Satoshi:22.0.0/",
+        "/Satoshi:0.21.0rc1/",
+        "/Satoshi:0.20.0/",
+        "/Satoshi:28.0.0rc1/",
+        "/Satoshi:28.1.0(mynode)/",
+        "/Satoshi:100.0/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(
+                core.identify_endpoint(&ep(), &[u(reply)]),
+                ReplyMatch::Read(_)
+            ),
+            "accepted case {i}"
+        );
+        assert!(
+            identified(core, reply).entry().id() == "bitcoin-core",
+            "accepted case {i}"
+        );
+    }
+    for (i, reply) in [
+        "/Satoshi:1.14.6/",
+        "/Satoshi:21.0.0/",
+        "/Satoshi:9.0.0/",
+        "/Satoshi:1.0.0(fork)/",
+        "/Satoshi:0/",
+        "/Satoshi:2/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(
+                core.identify_endpoint(&ep(), &[u(reply)]),
+                ReplyMatch::NoMatch
+            ),
+            "refused case {i}"
+        );
+    }
+}
+
+#[test]
 fn identity_is_bound_to_one_observation() {
     // Opus r3 LOW 3 and Codex r3 MED 2: proof from one endpoint is not used for another's reply.
     let cat = catalog::embedded().unwrap();

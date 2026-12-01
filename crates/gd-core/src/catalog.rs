@@ -28,9 +28,10 @@
 //! stream of the whole document (keys, values and comments in byte order, with every key and
 //! string decoded), joined across every boundary, in two views (see `stream_secret_shapes`):
 //! joined (64 and 40 hex digits, key, token and invoice prefixes) and words (seed runs). It also
-//! scans every decoded key and value on its own with the regexes and shared functions below. The
-//! compile-time guard (`catalog_scan.rs`) is a byte-level backstop that decodes no escape: it
-//! joins only hex and seed words across separators and matches prefixes contiguously.
+//! scans every decoded key and value on its own, and checks addresses there and on every raw
+//! line, including comments. The compile-time guard (`catalog_scan.rs`) is a byte-level backstop
+//! that decodes no escape: it joins only hex and seed words across separators and matches
+//! prefixes contiguously. The guard and loader share the contiguous pasted-token check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1783,6 +1784,7 @@ struct Fixed {
     inline_flags: Regex,
     host_like: Regex,
     forty_hex: Regex,
+    ipv6_candidate: Regex,
     shapes: Vec<(&'static str, Shape<Regex>)>,
 }
 
@@ -1798,14 +1800,14 @@ fn fixed() -> R<&'static Fixed> {
 const INLINE_FLAGS: &str = r"\(\?[a-zA-Z-]+[:)]";
 const HOST_LIKE: &str = r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+\b";
 const FORTY_HEX: &str = r"\b[0-9a-fA-F]{40}\b";
+const IPV6_CANDIDATE: &str = r"[0-9A-Fa-f:]{2,}";
 
 /// The secret shapes: a regex, or a scan shared with the compile-time guard.
 ///
-/// Every built-in pattern is listed here (with [`INLINE_FLAGS`], [`HOST_LIKE`] and
-/// [`FORTY_HEX`]; see [`builtin_patterns`]). Test builds unify extra regex features from
+/// Every built-in pattern is listed in [`builtin_patterns`]. Test builds unify extra regex features from
 /// dev-dependencies, so a pattern that needs them would pass here and fail in a normal
 /// build; keep built-ins inside std + unicode-perl: no inline flags, no `\p{..}` classes.
-const SHAPES: [(&str, Shape<&str>); 12] = [
+const SHAPES: [(&str, Shape<&str>); 10] = [
     (
         "extended key (xpub/xprv family)",
         Shape::Regex(r"[xyztuvXYZTUV](?:pub|prv)[1-9A-HJ-NP-Za-km-z]{20,}"),
@@ -1817,7 +1819,7 @@ const SHAPES: [(&str, Shape<&str>); 12] = [
         Shape::Shared(has_long_hex),
     ),
     (
-        "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key)",
+        "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, or WIF private key)",
         Shape::Shared(has_token),
     ),
     ("onion address", Shape::Regex(r"\.[Oo][Nn][Ii][Oo][Nn]\b")),
@@ -1832,8 +1834,6 @@ const SHAPES: [(&str, Shape<&str>); 12] = [
         "Cashu token",
         Shape::Regex(r"\bcashu[AB][A-Za-z0-9_-]{10,}"),
     ),
-    ("IPv4 address", Shape::Shared(has_public_ipv4)),
-    ("IPv6 candidate", Shape::Regex(r"[0-9A-Fa-f:]{2,}")),
     // A rune or other high-entropy token: only when it mixes cases and digits.
     ("high-entropy token", Shape::Regex(r"[A-Za-z0-9+=_-]{40,}")),
 ];
@@ -1841,7 +1841,7 @@ const SHAPES: [(&str, Shape<&str>); 12] = [
 /// Every regex the loader builds for itself, as text.
 #[cfg(test)]
 fn builtin_patterns() -> Vec<&'static str> {
-    let mut all = vec![INLINE_FLAGS, HOST_LIKE, FORTY_HEX];
+    let mut all = vec![INLINE_FLAGS, HOST_LIKE, FORTY_HEX, IPV6_CANDIDATE];
     for (_, shape) in &SHAPES {
         if let Shape::Regex(pattern) = shape {
             all.push(pattern);
@@ -1863,6 +1863,7 @@ fn build_fixed() -> Result<Fixed, regex::Error> {
         inline_flags: Regex::new(INLINE_FLAGS)?,
         host_like: Regex::new(HOST_LIKE)?,
         forty_hex: Regex::new(FORTY_HEX)?,
+        ipv6_candidate: Regex::new(IPV6_CANDIDATE)?,
         shapes: compiled,
     })
 }
@@ -2416,37 +2417,23 @@ fn check_field(t: &Table, ctx: &str) -> R<String> {
 
 // ---------- secret shapes ----------
 
-/// Is this token a real IPv6 address outside the documentation range 2001:db8::/32?
-fn is_public_ipv6(token: &str) -> bool {
-    if token.matches(':').count() < 2 {
-        return false;
-    }
-    match token.parse::<Ipv6Addr>() {
-        Ok(a) => {
-            let s = a.segments();
-            !(s.first() == Some(&0x2001) && s.get(1) == Some(&0x0db8))
-        }
-        Err(_) => false,
-    }
-}
-
 /// Does `v` hold a dotted-decimal address (four groups of one to three digits) outside the three
-/// documentation ranges? A candidate starts at any digit that is not preceded by a digit or a
-/// `.` (not at a regex word boundary, so `peer_10.0.0.1` is read), is parsed whole, and must not
-/// run on into another digit; the documentation ranges apply to that whole parse.
+/// documentation ranges? A candidate can start at any ASCII digit except after another digit
+/// or after a dot that follows a digit. The four groups are parsed whole, without running into
+/// another digit, and the documentation ranges apply to that whole parse.
 fn has_public_ipv4(v: &[u8]) -> bool {
     let digits_at = |i: usize| {
         v.get(i..).map_or(0, |r| {
             r.iter().take(3).take_while(|c| c.is_ascii_digit()).count()
         })
     };
-    let mut i = 0;
-    while i < v.len() {
-        let starts = v.get(i).is_some_and(u8::is_ascii_digit)
-            && !i
-                .checked_sub(1)
-                .and_then(|p| v.get(p))
-                .is_some_and(|c| c.is_ascii_digit() || *c == b'.');
+    for (i, c) in v.iter().enumerate() {
+        let previous = i.checked_sub(1).and_then(|p| v.get(p));
+        let preceded_by_digit_and_dot =
+            previous == Some(&b'.') && i >= 2 && v.get(i - 2).is_some_and(u8::is_ascii_digit);
+        let starts = c.is_ascii_digit()
+            && !previous.is_some_and(u8::is_ascii_digit)
+            && !preceded_by_digit_and_dot;
         if starts {
             let mut pos = i;
             let mut groups = 0;
@@ -2475,7 +2462,6 @@ fn has_public_ipv4(v: &[u8]) -> bool {
                 }
             }
         }
-        i += 1;
     }
     false
 }
@@ -2484,51 +2470,36 @@ fn has_public_ipv4(v: &[u8]) -> bool {
 /// is at most 39 bytes (45 with an embedded IPv4 address, which this alphabet cannot spell).
 const MAX_IPV6_FROM_START: usize = 45;
 
-/// Does this candidate (a run of hex digits and colons, which may carry a label's colon, as
-/// in `Endpoint:fd00::1`) hold a real IPv6 address outside the documentation range? Every
-/// plausible start (the beginning, or just after a `:`) is tried, each with at most
-/// [`MAX_IPV6_FROM_START`] bytes, so a long candidate is never skipped. At a start, the ends
-/// (the end, or just before a `:`) are tried longest first. A parse outside the documentation
-/// range decides at once. A documentation address does not: the next start is the first one
-/// after its shortest parse, so a private address behind it (`2001:db8::1:fd00::1`) is still
-/// found while the address's own tail (`db8::1`) is not read again.
+/// Try every IPv6 parse with at least two colons, starting at the beginning of the candidate
+/// or just after a colon and ending at the end or just before a colon, within
+/// [`MAX_IPV6_FROM_START`] bytes of the start. A parse outside `2001:db8::/32` is a finding
+/// unless a documentation parse starts at or before it and ends at or after it.
 fn candidate_has_public_ipv6(candidate: &str) -> bool {
     let b = candidate.as_bytes();
-    let mut start = 0;
-    while start < b.len() {
+    let mut covered_until = None;
+    for start in 0..b.len() {
+        if start != 0 && b.get(start - 1) != Some(&b':') {
+            continue;
+        }
         let limit = b.len().min(start + MAX_IPV6_FROM_START);
-        let mut longest: Option<&str> = None;
-        let mut shortest_end = None;
+        let mut longest_public_end = None;
         for end in (start + 1..=limit).filter(|&j| j == b.len() || b.get(j) == Some(&b':')) {
             let Some(part) = candidate.get(start..end) else {
                 continue;
             };
-            if part.matches(':').count() >= 2 && part.parse::<Ipv6Addr>().is_ok() {
-                longest = Some(part);
-                shortest_end.get_or_insert(end);
+            if part.matches(':').count() >= 2
+                && let Ok(address) = part.parse::<Ipv6Addr>()
+            {
+                let segments = address.segments();
+                if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+                    covered_until = covered_until.max(Some(end));
+                } else {
+                    longest_public_end = Some(end);
+                }
             }
         }
-        if let Some(part) = longest {
-            if is_public_ipv6(part) {
-                return true;
-            }
-            // A complete documentation literal is no finding, and its own tail (`db8::1`) is
-            // not read again. The next start is just after its `::` (so `2001:db8::fd00::1`
-            // still shows `fd00::1`), or after its shortest parse when it has none.
-            let after = shortest_end.map_or(start + 1, |e| e + 1);
-            start = candidate
-                .get(start..after)
-                .and_then(|t| t.find("::"))
-                .map_or(after, |p| start + p + 2);
-            continue;
-        }
-        // The next start: just after the next `:`.
-        match b
-            .get(start..)
-            .and_then(|r| r.iter().position(|c| *c == b':'))
-        {
-            Some(p) => start += p + 1,
-            None => break,
+        if longest_public_end > covered_until {
+            return true;
         }
     }
     false
@@ -2572,7 +2543,23 @@ fn is_fingerprint_path(path: &str) -> bool {
     path.starts_with("signing.keys[") && path.ends_with("].fingerprint")
 }
 
+fn address_hit(fx: &Fixed, s: &str) -> Option<&'static str> {
+    if has_public_ipv4(s.as_bytes()) {
+        Some("IPv4 address")
+    } else if fx
+        .ipv6_candidate
+        .find_iter(s)
+        .any(|m| candidate_has_public_ipv6(m.as_str()))
+    {
+        Some("IPv6 address")
+    } else {
+        None
+    }
+}
+
 /// The first secret shape in `s`, by name. The 40-hex shape is left to the caller.
+/// `include_shared` skips only shared functions that [`credential_line`] already runs
+/// on the same raw text. Both modes check addresses with [`address_hit`].
 fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> {
     for (name, shape) in &fx.shapes {
         let re = match shape {
@@ -2586,7 +2573,6 @@ fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> 
         };
         for m in re.find_iter(s) {
             let flagged = match *name {
-                "IPv6 candidate" => candidate_has_public_ipv6(m.as_str()),
                 // Same rule as the compile-time scan (T13).
                 "high-entropy token" => {
                     let t = m.as_str();
@@ -2597,15 +2583,11 @@ fn shape_hit(fx: &Fixed, s: &str, include_shared: bool) -> Option<&'static str> 
                 _ => true,
             };
             if flagged {
-                return Some(if *name == "IPv6 candidate" {
-                    "IPv6 address"
-                } else {
-                    name
-                });
+                return Some(name);
             }
         }
     }
-    None
+    address_hit(fx, s)
 }
 
 fn no_secret_shapes(t: &Table) -> R<()> {
@@ -2636,10 +2618,11 @@ fn no_secret_shapes(t: &Table) -> R<()> {
 }
 
 /// The same scan over the raw source text, line by line, comments included: a
-/// comment is never parsed into a value, but `include_str!` ships it. The shared
-/// byte-level scan (`credential_line`) runs over the whole text as written. The error
-/// names the line number only. Splits across keys, values and comments, and escapes,
-/// are [`stream_secret_shapes`]'s job.
+/// comment is never parsed into a value, but `include_str!` ships it. Every raw line
+/// gets the same address check as decoded text. The per-line scan skips only shared
+/// functions that [`credential_line`] runs over the same raw text. The error names the
+/// line number only. Splits across keys, values and comments, and escapes, are
+/// [`stream_secret_shapes`]'s job.
 fn raw_secret_shapes(text: &str) -> R<()> {
     let fx = fixed()?;
     for (i, line) in text.lines().enumerate() {
@@ -2853,7 +2836,8 @@ fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
 ///
 /// - The *joined* view removes every byte that is not `[A-Za-z0-9]`, so a secret cut by a key,
 ///   a quote, a `#`, a line break or an escape is one run: key, token and invoice prefixes,
-///   64 hex digits, and 40 hex digits outside `signing.keys.fingerprint`.
+///   64 hex digits, and 40 hex digits outside `signing.keys.fingerprint`. This view drops dots
+///   and colons, so addresses are checked on the raw lines and decoded keys and values instead.
 /// - The *words* view is rule S (the shared seed scan) over the decoded stream: a key, a value
 ///   or a comment is read as decoded text, and the bytes between them (`=`, brackets, commas,
 ///   quotes) are separators, so a seed cut by a key, a quote, an escape or a comment is one
@@ -5191,6 +5175,239 @@ mod tests {
             // accepted. The other three are documentation literals.
             assert_eq!(ok, !text.starts_with("1.2.3.4"), "wrong verdict for a case");
         }
+        for (i, comment) in [
+            "# peer 10.0.0.1",
+            "# my node 192.168.1.10",
+            "# 172.16.0.5:9735",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                load_refuses_as_secret(&format!("{LND}\n{comment}\n")),
+                "comment {i}"
+            );
+        }
+        assert!(
+            load("lnd", &format!("{LND}\n# docs 203.0.113.7\n")).is_ok(),
+            "documentation comment"
+        );
+    }
+
+    // ---- Round 21: close the remaining honest-paste gaps ----
+
+    type ShapeSample = (&'static str, fn() -> String);
+
+    const SHAPE_SAMPLES: &[ShapeSample] = &[
+        ("extended key (xpub/xprv family)", || {
+            format!("xpub{}", "Q".repeat(24))
+        }),
+        ("nsec", || format!("nsec1{}", "q".repeat(24))),
+        (SEED_SHAPE, || WORDS.join(" ")),
+        ("long hex (macaroon, key or hash)", || "ab".repeat(32)),
+        (
+            "pasted token (base64 macaroon, API key, GitHub token, AWS access key, GitLab, Slack or Google key, or WIF private key)",
+            || format!("ASIA{}", "Q".repeat(16)),
+        ),
+        ("onion address", || "qqqq.onion".into()),
+        ("private key block", || "-----BEGIN PRIVATE KEY-----".into()),
+        ("Lightning invoice", || format!("lnbc1{}", "q".repeat(10))),
+        ("Cashu token", || format!("cashuA{}", "q".repeat(12))),
+        ("high-entropy token", || "Aa1".repeat(14)),
+        ("IPv4 address", || "10.0.0.1".into()),
+        ("IPv6 address", || "fd00::1".into()),
+    ];
+
+    #[test]
+    fn round_21_every_shape_is_refused_in_every_position() {
+        for (name, _) in SHAPES {
+            assert!(
+                SHAPE_SAMPLES.iter().any(|(sample, _)| *sample == name),
+                "missing sample for {name}"
+            );
+        }
+        for (name, sample) in SHAPE_SAMPLES {
+            let s = sample();
+            for (place, doc) in [
+                ("summary", lnd_with_summary(&format!("summary = \"{s}\""))),
+                ("key", format!("\"{s}\" = 1\n{LND}")),
+                ("array element", format!("{LND}\nnest = [\"x\", \"{s}\"]\n")),
+                (
+                    "inline-table value",
+                    format!("{LND}\nnest = {{ k = \"{s}\" }}\n"),
+                ),
+                ("whole-line comment", format!("{LND}\n# {s}\n")),
+                (
+                    "trailing comment",
+                    lnd_with_summary(&format!("summary = \"ok\" # {s}")),
+                ),
+            ] {
+                assert!(load_refuses_as_secret(&doc), "{name}: {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_21_wif_shapes_are_refused_and_ordinary_text_is_not() {
+        for (i, token) in [
+            format!("5{}", "H".repeat(50)),
+            format!("9{}", "H".repeat(50)),
+            format!("K{}", "Q".repeat(51)),
+            format!("L{}", "Q".repeat(51)),
+            format!("c{}", "Q".repeat(51)),
+            format!("profile_K{}", "Q".repeat(51)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                (
+                    "summary",
+                    lnd_with_summary(&format!("summary = \"{token}\"")),
+                ),
+                ("comment", format!("{LND}\n# {token}\n")),
+                (
+                    "array element",
+                    format!("{LND}\nnest = [\"x\", \"{token}\"]\n"),
+                ),
+                ("key", format!("\"{token}\" = 1\n{LND}")),
+            ] {
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+                assert!(credential_line(&doc) != 0, "case {i}: {place}");
+            }
+        }
+        for (i, text) in [
+            format!("K{}", "Q".repeat(50)),
+            format!("K{}", "Q".repeat(52)),
+            format!("5{}", "H".repeat(49)),
+            format!("5{}", "H".repeat(51)),
+            "Q".repeat(52),
+            format!("K{}l{}", "Q".repeat(25), "Q".repeat(25)),
+            "Keep the node on a quiet network".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", format!("format = 1\nsummary = \"{text}\"\n")),
+                ("comment", format!("format = 1\n# {text}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok(), "case {i}: {place}");
+                assert!(credential_line(&doc) == 0, "case {i}: {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_21_aws_key_ids_are_refused_wherever_pasted() {
+        for (i, prefix) in ["AKIA", "ASIA"].into_iter().enumerate() {
+            let id = format!("{prefix}{}", "Q7".repeat(8));
+            for (place, doc) in [
+                ("profile comment", format!("{LND}\n# profile_{id}\n")),
+                (
+                    "profile summary",
+                    lnd_with_summary(&format!("summary = \"profile_{id}\"")),
+                ),
+                ("prefixed comment", format!("{LND}\n# x{id}\n")),
+                ("suffixed comment", format!("{LND}\n# {id}_backup\n")),
+            ] {
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+                assert!(credential_line(&doc) != 0, "case {i}: {place}");
+            }
+            let (first, last) = id.split_at(10);
+            let doc = lnd_with_summary(&format!("summary = \"{first}\" # {last}"));
+            assert!(
+                load_refuses_as_secret(&doc),
+                "case {i}: split summary and comment"
+            );
+        }
+        for (i, text) in [
+            "Servers in Asia and Europe",
+            "ASIA-PACIFIC region",
+            "Akia valley",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", format!("format = 1\nsummary = \"{text}\"\n")),
+                ("comment", format!("format = 1\n# {text}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok(), "case {i}: {place}");
+                assert!(credential_line(&doc) == 0, "case {i}: {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_21_ipv4_after_a_host_label_dot_is_refused() {
+        for (i, (text, accepted)) in [
+            ("relay.10.0.0.1.nip.io", false),
+            ("node.192.168.1.10", false),
+            (".10.0.0.1", false),
+            ("relay.203.0.113.7.nip.io", true),
+            ("see v32.1.0 notes", true),
+            ("blob/v32.1/src", true),
+            ("lnd v0.18.3", true),
+            // These retain the documented false refusals.
+            ("1.2.3.4.5 is not an address", false),
+            ("v1.0.0.1-beta", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (place, doc) in [
+                ("summary", format!("format = 1\nsummary = \"{text}\"\n")),
+                ("comment", format!("format = 1\n# {text}\n")),
+            ] {
+                assert!(scanned(&doc).is_ok() == accepted, "case {i}: {place}");
+            }
+        }
+        assert!(
+            load_refuses_as_secret(&format!("{LND}\n# relay.10.0.0.1.nip.io\n")),
+            "LND comment"
+        );
+    }
+
+    #[test]
+    fn round_21_documentation_exception_needs_a_containing_documentation_parse() {
+        let long = format!("{}fd00::1", "a:".repeat(30));
+        for (i, text) in [
+            "2001:db8:1:2:3:4:fd00:0::1",
+            "2001:db8:1:2:3:4:5:6:fd00::1",
+            "fd00::1:2001:db8::1",
+            "2001:db8::fd00::1",
+            "2001:db8::1:fd00::1",
+            &long,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(
+                matches!(scanned(&doc), Err(e) if e.contains("IPv6")),
+                "refused case {i}"
+            );
+        }
+        for (i, text) in [
+            "2001:db8::1",
+            "Endpoint:2001:db8::1",
+            "2001:db8:1:2:3:4:5:6",
+            "[2001:db8::1]:9735",
+            "at 2001:db8::1: the node",
+            "2001:db8::1:9735",
+            "10:30:45",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc = format!("format = 1\nsummary = \"{text}\"\n");
+            assert!(scanned(&doc).is_ok(), "accepted case {i}");
+        }
+        assert!(
+            load_refuses_as_secret(&format!("{LND}\n# 2001:db8:1:2:3:4:fd00:0::1\n")),
+            "LND comment"
+        );
     }
 
     #[test]
