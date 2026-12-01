@@ -454,6 +454,14 @@ fn lab_id(service: &str) -> Option<&'static str> {
 /// request the entry makes (transport, port, path, method, login). That lands in PR B,
 /// branch `lab-recorded-requests`.
 fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Result<(), String> {
+    check_recordings_with_documents(entries, rec, |file| recorded_document_at(&root(), file))
+}
+
+fn check_recordings_with_documents(
+    entries: &BTreeMap<String, Table>,
+    rec: &[Recorded],
+    read_document: impl Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
     for (svc, _) in LAB_SERVICES {
         if !rec.iter().any(|r| r.service == svc) {
             return Err(format!("lab service `{svc}` has no recorded reply"));
@@ -496,7 +504,7 @@ fn check_recordings(entries: &BTreeMap<String, Table>, rec: &[Recorded]) -> Resu
             .ok_or(format!(
                 "recording {n} ({id}): no recorded version reply file"
             ))?;
-        let document = recorded_document_at(&root(), vfile)
+        let document = read_document(vfile)
             .map_err(|_| format!("{id}: recording {n}: could not read the version reply"))?;
         let reply = reply_field(&document, venvelope, field).ok_or(format!(
             "{id}: recording {n}: version.call.field has no string value in the recorded reply"
@@ -2764,6 +2772,82 @@ fn round_29_one_request_entries_read_one_document() {
         );
         assert!(version.is_none(), "case {i}: document version");
     }
+}
+
+#[test]
+fn round_30_repeated_members_are_not_evidence() {
+    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
+    let fry = cat.get("strfry").expect("case 0: entry");
+    let key = ep();
+    for (i, members) in [
+        r#""version":"0.9.0","version":"1.1.2""#,
+        r#""version":"0.9.0","vers\u0069on":"1.1.2""#,
+        r#""version":"1.1.2","unrelated":[{"name":"fake-a","name":"fake-b"}]"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let document = u(&format!(r#"{{"software":"{STRFRY_SOFTWARE}",{members}}}"#));
+        let (identity, version) = fry.identify_and_read_reply(&key, &document);
+        assert!(
+            matches!(
+                identity,
+                ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+            ),
+            "case {i}: identity"
+        );
+        assert!(version.is_none(), "case {i}: version");
+    }
+
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let n = rec
+        .iter()
+        .position(|recording| recording.id == "strfry")
+        .expect("case 3: recording");
+    let Err(e) = check_recordings_with_documents(&entries(), &rec, |file| {
+        let document = recorded_document_at(&root(), file)?;
+        Ok(if file == "strfry/nip11.json" {
+            document.replacen('{', r#"{"version":"0.9.0","#, 1)
+        } else {
+            document
+        })
+    }) else {
+        panic!("case 3: recording judge");
+    };
+    assert!(
+        e == format!(
+            "strfry: recording {n}: version.call.field has no string value in the recorded reply"
+        ),
+        "case 3: recording error"
+    );
+    assert!(
+        !e.contains("0.9.0") && !e.contains(&rec[n].version),
+        "case 3: recording error contents"
+    );
+}
+
+#[test]
+fn round_30_one_request_entries_refuse_a_probe_on_another_request() {
+    let text = replaced(
+        &text_of("strfry"),
+        "[version]",
+        r#"[[recognize.probes]]
+kind = "nip11"
+method = "GET"
+path = "/"
+port = 7777
+field = "software"
+match = '^fake-relay$'
+
+[version]"#,
+    );
+    let Err(e) = catalog::load("strfry", &text) else {
+        panic!("case 0: catalog load");
+    };
+    assert!(
+        e.message() == "recognize.probes[1] must use the same request as version.call",
+        "case 0: catalog error"
+    );
 }
 
 #[test]

@@ -137,6 +137,8 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `round_26_network_keys_differ_by_connected_peer` | same | AY: an LND identity proof for one connected peer returns `Unreadable(MissingEvidence)` for a version reply from a different peer on the same port. |
 | `round_27_network_keys_bind_the_requested_authority` | same | BA: an LND identity proof reads a version for the same peer, port and authority and gives `Unreadable(MissingEvidence)` for another authority. DNS authority case does not change the key. |
 | `round_29_one_request_entries_read_one_document` | same | BE/BF: strfry, Bitcoin Core and Nutshell use a single JSON document for identity and version, reject detached fields and enforce document size and depth limits. |
+| `round_30_repeated_members_are_not_evidence` | same | BG: literal, escaped and unrelated nested duplicate JSON members prevent identity and version reads, and the recording judge refuses a duplicate without printing either version. |
+| `round_30_one_request_entries_refuse_a_probe_on_another_request` | same | BH: strfry refuses an extra read-only probe on the version port whose request omits the version call's Accept header. |
 | `round_28_internal_name_apexes_are_refused` | same | BD: website URLs at reserved apexes and descendants are refused. A name that shares only a partial label is accepted. |
 | `signet_invoices_are_refused_in_any_case` | same | Codex r17 M1: `lntbs1...` in lower and upper case and `lnsb1...` are refused by the byte layer and by the loader. |
 | `what_needs_a_toml_decoder_is_the_loaders_job` | same | A `\u0073` escape and a line continuation inside a seed word are left clean by the byte layer and refused by the loader. |

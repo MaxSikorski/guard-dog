@@ -39,6 +39,8 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
+use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
+use serde_json::Value as JsonValue;
 use toml::{Table, Value};
 
 use crate::Untrusted;
@@ -667,7 +669,70 @@ impl VersionMatch {
     }
 }
 
-fn reply_field(document: &str, field: &str) -> Option<String> {
+// Deserialize every member before looking up fields, rejecting repeated decoded
+// names even in objects outside the field's path.
+struct ReplyJson(JsonValue);
+
+impl<'de> Deserialize<'de> for ReplyJson {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ReplyJsonVisitor).map(Self)
+    }
+}
+
+struct ReplyJsonVisitor;
+
+impl<'de> Visitor<'de> for ReplyJsonVisitor {
+    type Value = JsonValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON without repeated object members")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<JsonValue, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("repeated JSON object member"));
+            }
+            object.insert(key, entries.next_value::<ReplyJson>()?.0);
+        }
+        Ok(JsonValue::Object(object))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<JsonValue, A::Error> {
+        let mut array = Vec::new();
+        while let Some(value) = entries.next_element::<ReplyJson>()? {
+            array.push(value.0);
+        }
+        Ok(JsonValue::Array(array))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<JsonValue, E> {
+        Ok(JsonValue::Null)
+    }
+}
+
+fn parse_reply(document: &str) -> Option<JsonValue> {
     if document.len() > 64 * 1024 {
         return None;
     }
@@ -693,18 +758,22 @@ fn reply_field(document: &str, field: &str) -> Option<String> {
         }
     }
 
-    let value: serde_json::Value = serde_json::from_str(document).ok()?;
-    let mut current = &value;
+    serde_json::from_str::<ReplyJson>(document)
+        .ok()
+        .map(|reply| reply.0)
+}
+
+fn reply_field<'a>(mut current: &'a JsonValue, field: &str) -> Option<&'a str> {
     for part in field.split('.') {
         current = current.as_object()?.get(part)?;
     }
-    current.as_str().map(str::to_owned)
+    current.as_str()
 }
 
 /// Field extraction for the recorded-reply judge.
 #[doc(hidden)]
 pub fn __test_only_reply_field(document: &str, field: &str) -> Option<String> {
-    reply_field(document, field)
+    reply_field(&parse_reply(document)?, field).map(str::to_owned)
 }
 
 /// How a product was identified.
@@ -870,11 +939,10 @@ impl<'e> Identified<'e> {
     /// container on its runtime connection. The reply must have the same key
     /// used to identify the product. A different key gives
     /// `Unreadable(MissingEvidence)`.
-    /// `http` need probes. `image-label` and a `cli` run in the container need
     /// Network sources need probes. `image-label` and a `cli` run in the container need
-    /// the image. One-request entries give `Unreadable(MissingEvidence)` here
-    /// and use [`Entry::identify_and_read_reply`]. The whole reply field
-    /// must match the entry's anchored regex; a reply that does not is
+    /// the image. For one-request entries, this method returns `Unreadable(MissingEvidence)`
+    /// because [`Entry::identify_and_read_reply`] must read identity and version from one JSON reply.
+    /// The whole reply field must match the entry's anchored regex; a reply that does not is
     /// `Unreadable(NotAVersion)`, a reply over [`MAX_REPLY`] bytes or with
     /// non-ASCII text is `Unreadable(TooLong)` or `Unreadable(NonAscii)`. A read
     /// result is a valid version token. `Unreadable` is version unknown with
@@ -1404,8 +1472,9 @@ impl Entry {
     }
 
     /// Identifies a one-request entry and reads its version from one whole JSON
-    /// reply, at most 64 KiB and 32 levels deep. JSON-RPC fields are under
-    /// `result`. The version is read only after identity is proved. Other entries
+    /// reply, at most 64 KiB and 32 levels deep, with no repeated object
+    /// members. JSON-RPC fields are under `result`. The version is read only
+    /// after identity is proved. Other entries
     /// return `Unreadable(MissingEvidence)` and `None` and use
     /// [`Self::identify_endpoint`] and [`Identified::read_version`].
     pub fn identify_and_read_reply(
@@ -1419,15 +1488,16 @@ impl Entry {
         }
         // expose_untrusted: bounded JSON extraction, then the same field matchers as
         // the detached methods. The raw document never leaves this method.
-        let document = document.expose_untrusted();
-        let field_value = |field: &str| {
-            let value = if self.version.source == Source::Rpc {
-                reply_field(document, &format!("result.{field}"))
-            } else {
-                reply_field(document, field)
-            };
-            value.map(Untrusted::new)
+        let Some(document) = parse_reply(document.expose_untrusted()) else {
+            return (ReplyMatch::Unreadable(missing), None);
         };
+        let fields = if self.version.source == Source::Rpc {
+            document.get("result")
+        } else {
+            Some(&document)
+        };
+        let field_value =
+            |field: &str| reply_field(fields?, field).map(|value| Untrusted::new(value.to_owned()));
         let Some(replies) = self
             .identity_probes()
             .iter()
