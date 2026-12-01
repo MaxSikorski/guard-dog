@@ -253,7 +253,15 @@ const fn telegram_end_at(v: &[u8], i: usize) -> usize {
     }
 }
 
-const fn named_value_start(v: &[u8], start: usize, name: &[u8]) -> usize {
+const fn named_value_start(v: &[u8], mut start: usize, name: &[u8], escaped_quotes: bool) -> usize {
+    loop {
+        match at(v, start) {
+            Some(b' ' | b'\t' | b'"' | b'\'') => start += 1,
+            // The decoded stream escapes embedded double quotes to keep string boundaries.
+            Some(b'\\') if escaped_quotes && matches!(at(v, start + 1), Some(b'"')) => start += 2,
+            _ => break,
+        }
+    }
     if matches!(name, b"authorization") {
         if starts_with(v, start, b"bearer ", true) {
             return start + 7;
@@ -294,9 +302,15 @@ const fn named_value_run(v: &[u8], start: usize) -> (usize, bool) {
 
 /// Check strings in a bracketed value. The loader supplies decoded strings with their
 /// boundaries marked, and the compile-time guard sees the quotes as written.
-const fn named_collection_run(v: &[u8], start: usize, name: &[u8]) -> (usize, bool) {
+const fn named_collection_run(
+    v: &[u8],
+    start: usize,
+    name: &[u8],
+    escaped_quotes: bool,
+) -> (usize, bool) {
     let mut j = start + 1;
     let mut depth = 1;
+    let mut unchecked = v.len();
     while let Some(c) = at(v, j) {
         j += 1;
         match c {
@@ -308,27 +322,38 @@ const fn named_collection_run(v: &[u8], start: usize, name: &[u8]) -> (usize, bo
                 }
             }
             b'#' => {
+                unchecked = min(unchecked, j - 1);
                 while matches!(at(v, j), Some(byte) if byte != b'\n') {
                     j += 1;
                 }
             }
             b'\'' | b'"' => {
+                // This checks only the string's value start. A named assignment
+                // inside the quotes still needs its own scan.
+                unchecked = min(unchecked, j - 1);
                 let value = j;
                 while let Some(byte) = at(v, j) {
-                    j += 1;
                     if byte == c {
                         break;
                     }
-                    if c == b'"' && byte == b'\\' {
+                    j += 1;
+                    if c == b'"' && byte == b'\\' && j < v.len() {
                         j += 1;
                     }
+                }
+                let value_text = head(v, j);
+                if j < v.len() {
+                    j += 1;
                 }
                 let mut next = j;
                 while matches!(at(v, next), Some(b' ' | b'\t')) {
                     next += 1;
                 }
                 if !matches!(at(v, next), Some(b'=' | b':')) {
-                    let (end, found) = named_value_run(v, named_value_start(v, value, name));
+                    let (end, found) = named_value_run(
+                        value_text,
+                        named_value_start(value_text, value, name, escaped_quotes),
+                    );
                     if found {
                         return (end, true);
                     }
@@ -337,12 +362,15 @@ const fn named_collection_run(v: &[u8], start: usize, name: &[u8]) -> (usize, bo
             _ => {}
         }
     }
-    (j, false)
+    (min(j, unchecked), false)
 }
 
 /// Find the first key-like value after a secret-sounding name.
-pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
+pub(crate) const fn named_secret_end(v: &[u8], stream: bool) -> Option<usize> {
     let mut i = 0;
+    let mut comment_end = None;
+    let mut line_quote = None;
+    let mut escaped = false;
     let mut checked_through = 0;
     let mut collection_checked_through = 0;
     let mut authorization_checked_through = 0;
@@ -350,6 +378,30 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
     while let Some(first) = at(v, i) {
         let start = i;
         i += 1;
+        if first == b'\n' {
+            comment_end = None;
+            line_quote = None;
+            escaped = false;
+        } else if comment_end.is_none() {
+            // An earlier line cannot hide a comment. On this line, a hash
+            // inside a quoted string must not truncate a later collection.
+            match first {
+                _ if escaped => escaped = false,
+                b'\\' if matches!(line_quote, Some(b'"')) => escaped = true,
+                b'\'' | b'"' if line_quote.is_none() => line_quote = Some(first),
+                b'\'' | b'"' if matches!(line_quote, Some(quote) if quote == first) => {
+                    line_quote = None;
+                }
+                b'#' if line_quote.is_none() => {
+                    let mut end = i;
+                    while matches!(at(v, end), Some(byte) if byte != b'\n') {
+                        end += 1;
+                    }
+                    comment_end = Some(end);
+                }
+                _ => {}
+            }
+        }
         if !first.is_ascii_alphabetic()
             || (start > 0 && matches!(at(v, start - 1), Some(c) if c.is_ascii_alphanumeric()))
         {
@@ -415,15 +467,21 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
             } else {
                 continue;
             }
+            let escaped_quotes = stream && comment_end.is_none();
             if matches!(separator, Some(b'=')) && matches!(at(v, j), Some(b'[' | b'{')) {
-                // A containing collection already checked these strings with the same rule.
+                // Reuse only the contiguous portion a containing collection examined.
                 let checked = match *name {
                     b"authorization" => &mut authorization_checked_through,
                     b"rpcauth" => &mut rpcauth_checked_through,
                     _ => &mut collection_checked_through,
                 };
                 if j >= *checked {
-                    let (end, found) = named_collection_run(v, j, name);
+                    // A collection in a comment cannot cover any later line.
+                    let collection = match comment_end {
+                        Some(end) => head(v, end),
+                        None => v,
+                    };
+                    let (end, found) = named_collection_run(collection, j, name, escaped_quotes);
                     if found {
                         return Some(end - 1);
                     }
@@ -431,10 +489,7 @@ pub(crate) const fn named_secret_end(v: &[u8]) -> Option<usize> {
                 }
                 continue;
             }
-            if matches!(at(v, j), Some(b'"' | b'\'')) {
-                j += 1;
-            }
-            j = named_value_start(v, j, name);
+            j = named_value_start(v, j, name, escaped_quotes);
 
             // A later value starting inside a failed run is a suffix of that run and
             // cannot pass either. It may still start past the run, after whitespace.
@@ -563,7 +618,7 @@ pub(crate) const fn has_token(v: &[u8]) -> bool {
         }
         i += 1;
     }
-    named_secret_end(v).is_some()
+    named_secret_end(v, false).is_some()
 }
 
 /// The end of the earliest-ending prefix-shaped credential that starts at `i`
@@ -658,7 +713,7 @@ pub(crate) const fn has_nsec(v: &[u8]) -> bool {
 /// `v`, or `NONE`.
 const fn scan_tokens(v: &[u8]) -> usize {
     let mut best = hex_end(v, 64);
-    if let Some(end) = named_secret_end(v) {
+    if let Some(end) = named_secret_end(v, false) {
         best = min(best, end);
     }
     let mut i = 0;

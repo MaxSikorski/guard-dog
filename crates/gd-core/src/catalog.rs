@@ -683,6 +683,10 @@ pub enum IdentifiedBy {
 /// [`Entry::identify_image`]) and [`Identified::read_version`], so identity
 /// proved on one endpoint or container is never used to read another's reply.
 /// An image proof is bound to the container instance, never to the image name.
+/// For container keys, `daemon` names the runtime instance as the scanner observed
+/// it in this scan: the daemon's reported id together with the connection the scanner
+/// used to reach it. Two connections are never the same daemon, even if they report
+/// the same ids.
 /// Opaque: it can be compared, and nothing of its contents can be shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointKey {
@@ -723,16 +727,18 @@ impl EndpointKey {
     }
 
     /// The key of one container on the daemon that reports it. `runtime` is a slug such
-    /// as `docker` or `podman`. `daemon` is the observed runtime instance id (for example,
-    /// Docker's `info` ID), and `container_id` is the full id the daemon reports. Use the
-    /// same spelling throughout the scan. A missing or malformed id gives `None`, leaving
-    /// the version unknown.
+    /// as `docker` or `podman`. `daemon` names the runtime instance as the scanner observed
+    /// it in this scan: the daemon's reported id together with the connection the scanner
+    /// used to reach it. Two connections are never the same daemon, even if they report
+    /// the same ids. `container_id` is the full id the daemon reports. Use the same spelling
+    /// throughout the scan. A missing or malformed id gives `None`, leaving the version unknown.
     #[must_use]
     pub fn for_container(
         runtime: &str,
         daemon: &Untrusted<String>,
         container_id: &Untrusted<String>,
     ) -> Option<Self> {
+        // TODO(C1): The scanner must build `daemon` from both the reported id and its connection.
         // expose_untrusted: both ids are checked for length and characters, then only compared.
         let daemon = daemon.expose_untrusted();
         let id = container_id.expose_untrusted();
@@ -2910,7 +2916,7 @@ fn joined(bytes: &[u8], masked: &[std::ops::Range<usize>]) -> Vec<u8> {
 /// comments are not caught; each needs a deliberate obfuscation of one's own secret.
 fn stream_secret_shapes(text: &str) -> R<()> {
     let views = document_views(text)?;
-    if named_secret_end(&views.stream).is_some() {
+    if named_secret_end(&views.stream, true).is_some() {
         return Err(format!(
             "the document has a secret shape: {PASTED_TOKEN_SHAPE}"
         ));
@@ -5667,6 +5673,62 @@ mod tests {
                 assert!(credential_line(&doc) == 0, "case {i}: {place}");
             }
         }
+    }
+
+    #[test]
+    fn round_25_named_values_start_after_spaces_and_quotes() {
+        let value = "Q7m2".repeat(5);
+        for (i, assignment) in [
+            format!(r#"api_key = " {value}""#),
+            format!(r#"api_key = '"{value}"'"#),
+            format!(r#"api_key = [" {value}"]"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let summary = assignment.replace('"', "\\\"");
+            for (place, doc) in [
+                (
+                    "summary",
+                    lnd_with_summary(&format!(r#"summary = "{summary}""#)),
+                ),
+                ("comment", format!("{LND}\n# {assignment}\n")),
+                ("assignment", format!("{LND}\n{assignment}\n")),
+            ] {
+                assert!(load_refuses_as_secret(&doc), "case {i}: {place}");
+            }
+        }
+
+        let doc = format!("{LND}\napi_key = \"\"\"\n  {value}\n\"\"\"\n");
+        assert!(load_refuses_as_secret(&doc), "case 3: multiline assignment");
+    }
+
+    #[test]
+    fn round_25_comment_collections_do_not_hide_assignments() {
+        let value = "Q7m2".repeat(5);
+        for (i, tail) in [
+            format!("# token = [\n# ]\n# api_key = [\"{value}\"]\n"),
+            format!("# token = [see the docs\napi_key = [\"{value}\"]\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let doc = format!("{LND}\n{tail}");
+            assert!(load_refuses_as_secret(&doc), "case {i}: catalog");
+        }
+    }
+
+    #[test]
+    fn round_25_container_keys_distinguish_daemon_connections() {
+        let container = reply("fake-container");
+        let a =
+            EndpointKey::for_container("docker", &reply("fake-daemon:connection-a"), &container);
+        let b =
+            EndpointKey::for_container("docker", &reply("fake-daemon:connection-b"), &container);
+        let (Some(a), Some(b)) = (a, b) else {
+            panic!("case 0: container keys");
+        };
+        assert!(a != b, "case 0: key comparison");
     }
 
     #[test]
