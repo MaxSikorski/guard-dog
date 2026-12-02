@@ -49,8 +49,7 @@ fn signet_findings_become_two_alerts() {
 
 #[test]
 fn mainnet_is_refused_before_the_key_store() {
-    let dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("absent-state-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("absent-state-{}", std::process::id()));
     assert!(!dir.exists());
     let report = scan_lnd_with_euid(&Fake("mainnet"), None).unwrap();
     assert!(matches!(

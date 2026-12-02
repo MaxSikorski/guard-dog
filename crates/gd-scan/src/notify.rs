@@ -30,7 +30,7 @@ fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<A
         .version()
         .filter(|version| version_token(version))
         .unwrap_or("unknown");
-    let playbook = match details.release_line_guidance(report.version()) {
+    let playbook = match details.fix_guidance(report.version()) {
         Some(guidance) => Untrusted::new(format!(
             "{guidance} {}",
             details.playbook().expose_untrusted()
@@ -82,106 +82,7 @@ pub fn send(
         .map_err(|_| ScanError::Notify(NotifyError::Invalid("the system clock is before 1970")))?
         .as_secs();
     let alerts = alerts(report, checked_at)?;
-    #[cfg(target_os = "linux")]
-    let created = create_state_dir(state_dir)?;
-    let key = match load_or_create(state_dir) {
-        Ok(key) => key,
-        Err(error) => {
-            #[cfg(target_os = "linux")]
-            if created {
-                // remove_dir only removes empty directories.
-                let _ = std::fs::remove_dir(state_dir);
-            }
-            return Err(ScanError::Notify(error));
-        }
-    };
+    let key = load_or_create(state_dir).map_err(ScanError::Notify)?;
     let relay = RelayUrl::parse("ws://strfry:7777").map_err(ScanError::Notify)?;
     gd_notify::send_alerts(&relay, &key, &recipient, &alerts, &chains).map_err(ScanError::Notify)
-}
-
-#[cfg(target_os = "linux")]
-fn create_state_dir(path: &Path) -> Result<bool, ScanError> {
-    use std::{
-        fs::{DirBuilder, symlink_metadata},
-        io::ErrorKind,
-        os::unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt},
-        },
-    };
-    let bytes = path.as_os_str().as_bytes();
-    // Reject ambiguous paths before creating anything. The key store repeats
-    // these checks and verifies the ownership, permissions and filesystem.
-    if !path.is_absolute()
-        || (bytes.len() > 1 && bytes.ends_with(b"/"))
-        || bytes
-            .split(|&b| b == b'/')
-            .any(|part| part == b"." || part == b"..")
-    {
-        return Err(ScanError::Notify(NotifyError::KeyFile(
-            "give the state folder's absolute path with no dot segments or trailing slash",
-        )));
-    }
-    let uid = rustix::process::geteuid().as_raw();
-    if !path
-        .parent()
-        .and_then(|parent| symlink_metadata(parent).ok())
-        .is_some_and(|parent| {
-            parent.is_dir()
-                && (parent.uid() == uid || parent.uid() == 0)
-                && parent.mode() & 0o022 == 0
-        })
-    {
-        // Let the key store report why it cannot use this path.
-        return Ok(false);
-    }
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => Err(ScanError::Notify(NotifyError::KeyFile(
-            "could not create the state folder; make sure its parent exists and is writable",
-        ))),
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::create_state_dir;
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt, symlink},
-        path::{Path, PathBuf},
-    };
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn state_leaf_is_only_created_under_a_trusted_parent() {
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("state-parent-test-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let scratch = Scratch(root);
-        let parent = scratch.0.join("parent");
-        fs::create_dir(&parent).unwrap();
-        let leaf = parent.join("state");
-
-        let alias = scratch.0.join("alias");
-        symlink(&parent, &alias).unwrap();
-        assert!(!create_state_dir(&alias.join("state")).unwrap());
-        assert!(!leaf.exists());
-
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(!create_state_dir(&leaf).unwrap());
-        assert!(!leaf.exists());
-
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(create_state_dir(&leaf).unwrap());
-        assert!(leaf.is_dir());
-    }
 }

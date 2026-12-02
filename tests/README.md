@@ -632,11 +632,15 @@ Five tests:
 | `corpus_matches_the_hand_computed_sets` | `crates/gd-scan/tests/lnd_check.rs` | The six installed versions give the exact expected advisory sets and counts. |
 | `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | The report and DM describe the DNS fix as on the current or a newer release line as appropriate. The DM keeps the whole playbook and avoids "or later". |
 | `gossip_dm_keeps_single_fix_guidance` | `crates/gd-scan/tests/lnd_check.rs` | The gossip-stall DM still says to update to 0.20.1-beta or later. |
+| `remaining_corpus_fixes_keep_single_fix_guidance` | `crates/gd-scan/tests/lnd_check.rs` | The Brontide, tapd and CVE findings still give their single-fix DM guidance. |
 | `fix_follows_the_deciding_event_in_a_range` | `crates/gd-scan/tests/lnd_check.rs` | In a range with two release lines, the deciding event selects the second fix and keeps the first as another fix. |
 | `deciding_fix_follows_version_order` | `crates/gd-scan/tests/lnd_check.rs` | Unsorted events yield the same deciding fix as version order. |
-| `a_reopening_suppresses_or_later_in_the_dm` | `crates/gd-scan/tests/lnd_check.rs` | A later reopening in the same range, another range, or another LND entry prevents "or later" guidance. |
-| `last_affected_interval_has_no_deciding_fix` | `crates/gd-scan/tests/lnd_check.rs` | An inclusive last-affected boundary supplies no fix from a later interval. |
-| `a_different_lnd_package_key_is_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An LND Git package with a different key is counted and reported as undecided. |
+| `a_fix_must_clear_every_lnd_entry` | `crates/gd-scan/tests/lnd_check.rs` | An overlapping or undecidable range or entry prevents the report and DM from naming the proposed fix. |
+| `later_events_or_versions_suppress_or_later` | `crates/gd-scan/tests/lnd_check.rs` | Later reintroductions, limits and listed versions, plus an unparseable limit, replace "or later" guidance with a warning. |
+| `other_fixes_include_other_lnd_entries` | `crates/gd-scan/tests/lnd_check.rs` | A fix in another LND entry appears in the release-line guidance along with the later-release warning. |
+| `last_affected_interval_has_no_deciding_fix` | `crates/gd-scan/tests/lnd_check.rs` | A range mixing closing kinds is undecided. Across ranges, an inclusive last-affected boundary supplies no fix from a later interval. |
+| `last_affected_wins_a_tie_with_fixed` | `crates/gd-scan/src/lnd.rs` | A fixed and last-affected boundary at the same version yield no deciding fix in either event order. |
+| `a_different_lnd_package_key_is_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An LND Git package with a different key is undecided and its DM asks the user to check the advisory. |
 | `unrelated_package_keys_are_ignored` | `crates/gd-scan/tests/lnd_check.rs` | Another product is ignored with either a Git key or an unreadable key. |
 | `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report and DM say so. |
 | `root_check_reads_the_os_and_refuses_uid_zero` | `crates/gd-scan/tests/lnd_check.rs` | The real Unix user passes when unprivileged, and injected uid zero gets the privilege fix text. |
@@ -650,9 +654,9 @@ Five tests:
 | `signet_findings_become_two_alerts` | `crates/gd-scan/tests/notify_alerts.rs` | Both findings become affected signet alerts with three bounded blind spots. |
 | `mainnet_is_refused_before_the_key_store` | `crates/gd-scan/tests/notify_alerts.rs` | A mainnet refusal leaves the missing state directory untouched. |
 | `signet_reaches_the_unsupported_platform_error` | `crates/gd-scan/tests/notify_alerts.rs` | A signet send reports the key-store restriction on non-Linux systems. |
-| `state_leaf_is_only_created_under_a_trusted_parent` | `crates/gd-scan/src/notify.rs` | On Linux, a symlink or group-writable parent skips pre-creation, while a private parent permits it. |
 | `affected_scan_exits_one` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints both expected findings and the scan limits, then exits 1. |
 | `scan_without_findings_exits_zero` | `crates/guard-dog/tests/scan_cli.rs` | The real binary reports no named advisory for the fixture version and exits 0. |
+| `notify_requires_an_existing_state_dir` | `crates/guard-dog/tests/scan_cli.rs` | With a missing state folder, the real binary prints the mkdir command with the supplied path, exits 2 and creates no directory. |
 | `missing_macaroon_prints_the_bake_command` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints the exact bake command and exits 2. |
 | `clap_refuses_a_hostname` | `crates/guard-dog/tests/scan_cli.rs` | The address parser refuses a DNS name and exits 2. |
 | `parse_errors_do_not_echo_arguments` | `crates/guard-dog/tests/scan_cli.rs` | An invalid address and unexpected positional argument exit 2 without echoing their values. |
