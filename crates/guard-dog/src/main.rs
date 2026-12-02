@@ -84,6 +84,15 @@ impl ScanArgs {
                 .state_dir
                 .or_else(default_state_dir)
                 .unwrap_or_default();
+            if state_dir
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                let path = state_dir.display();
+                return Err(format!(
+                    "Guard Dog keeps its sending key in {path}. Create that folder first: mkdir -p -m 700 {path}"
+                ));
+            }
             let outcomes = send(&report, &recipient, &state_dir).map_err(|err| err.to_string())?;
             if outcomes.is_empty() {
                 writeln!(out, "No message sent: nothing to report.").map_err(output_error)?;
@@ -130,7 +139,6 @@ fn main() -> ExitCode {
                 ErrorKind::UnknownArgument => {
                     "guard-dog: an argument was not recognised. Run guard-dog --help."
                 }
-                ErrorKind::MissingRequiredArgument => MISSING_MACAROON,
                 _ => "guard-dog: that command line was not understood. Run guard-dog --help.",
             };
             let _ = writeln!(io::stderr().lock(), "{message}");

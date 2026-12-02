@@ -8,7 +8,7 @@ use gd_scan::{
     lnd_rest::LndCall,
     notify::{Chain, alerts, send},
 };
-use std::{net::SocketAddr, path::Path};
+use std::net::SocketAddr;
 
 struct Fake(&'static str);
 
@@ -49,8 +49,7 @@ fn signet_findings_become_two_alerts() {
 
 #[test]
 fn mainnet_is_refused_before_the_key_store() {
-    let dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("absent-state-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("absent-state-{}", std::process::id()));
     assert!(!dir.exists());
     let report = scan_lnd_with_euid(&Fake("mainnet"), None).unwrap();
     assert!(matches!(
@@ -71,7 +70,7 @@ fn signet_reaches_the_unsupported_platform_error() {
     let recipient = gd_notify::encoding::npub_encode(&public);
     let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
     assert!(matches!(
-        send(&report, &recipient, Path::new("unused")),
+        send(&report, &recipient, std::path::Path::new("unused")),
         Err(ScanError::Notify(
             gd_notify::NotifyError::UnsupportedPlatform
         ))

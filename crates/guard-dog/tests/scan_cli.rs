@@ -35,7 +35,7 @@ fn binary() -> Command {
     command
 }
 
-fn scan(version: &'static str) -> Output {
+fn scan(version: &'static str, scratch: &Scratch, extra_args: &[&str]) -> Output {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let generated = generate_simple_self_signed(vec!["test.invalid".to_owned()]).unwrap();
@@ -50,15 +50,6 @@ fn scan(version: &'static str) -> Output {
             )
             .unwrap(),
     );
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let relative = PathBuf::from(format!(
-        "target/scan-cli-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let path = root().join(&relative);
-    fs::create_dir(&path).unwrap();
-    let scratch = Scratch(path);
     fs::write(scratch.0.join("tls.cert"), generated.cert.pem()).unwrap();
     let id = b"\x03\x0a\x10FAKE-NONCE-01234\x12\x04fake\x1a\x0c\x0a\x04info\x12\x04read";
     let mut macaroon = vec![2, 2, id.len() as u8];
@@ -91,22 +82,35 @@ fn scan(version: &'static str) -> Output {
         }
     });
     let output = binary()
+        .current_dir(&scratch.0)
         .args(["scan", "--lnd", "--lnd-rest"])
         .arg(address.to_string())
         .arg("--lnd-tlscert")
-        .arg(relative.join("tls.cert"))
+        .arg("tls.cert")
         .arg("--lnd-macaroon")
-        .arg(relative.join("demo.macaroon"))
+        .arg("demo.macaroon")
+        .args(extra_args)
         .output()
         .unwrap();
-    assert!(output.status.code().is_some_and(|code| code < 2));
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("Guard Dog scan:"));
     server.join().unwrap();
     output
 }
 
+fn scratch() -> Scratch {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "guard-dog-scan-cli-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&path).unwrap();
+    Scratch(path)
+}
+
 #[test]
 fn affected_scan_exits_one() {
-    let out = scan("0.20.0-beta");
+    let out = scan("0.20.0-beta", &scratch(), &[]);
     assert_eq!(out.status.code(), Some(1));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("x_lightning-labs-2026-lnd-gossip-validation-barrier-stall"));
@@ -116,13 +120,32 @@ fn affected_scan_exits_one() {
 
 #[test]
 fn scan_without_findings_exits_zero() {
-    let out = scan("0.20.8-beta");
+    let out = scan("0.20.8-beta", &scratch(), &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
             .contains("No advisory in Guard Dog's list names LND 0.20.8-beta.")
     );
+}
+
+#[test]
+fn notify_requires_an_existing_state_dir() {
+    let scratch = scratch();
+    let state = "./missing-parent/state";
+    let out = scan(
+        "0.20.0-beta",
+        &scratch,
+        &["--notify", "unused", "--state-dir", state],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).trim_end()
+            == format!(
+                "Guard Dog keeps its sending key in {state}. Create that folder first: mkdir -p -m 700 {state}"
+            )
+    );
+    assert!(!scratch.0.join("missing-parent").exists());
 }
 
 #[test]

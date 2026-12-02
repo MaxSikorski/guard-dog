@@ -30,17 +30,12 @@ fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<A
         .version()
         .filter(|version| version_token(version))
         .unwrap_or("unknown");
-    let playbook = match details.release_line_guidance() {
+    let playbook = match details.fix_guidance(report.version()) {
         Some(guidance) => Untrusted::new(format!(
             "{guidance} {}",
             details.playbook().expose_untrusted()
         )),
         None => details.playbook().clone(),
-    };
-    let fixed_in = if details.other_fixes().is_empty() {
-        details.fixed().first().cloned()
-    } else {
-        None
     };
     Alert::new(AlertParts {
         product: "LND",
@@ -49,7 +44,7 @@ fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<A
         advisory_id: details.id().to_owned(),
         result,
         severity: details.severity(),
-        fixed_in,
+        fixed_in: details.single_fix(),
         summary: details.summary().clone(),
         playbook,
         question,
@@ -87,48 +82,7 @@ pub fn send(
         .map_err(|_| ScanError::Notify(NotifyError::Invalid("the system clock is before 1970")))?
         .as_secs();
     let alerts = alerts(report, checked_at)?;
-    #[cfg(target_os = "linux")]
-    let created = create_state_dir(state_dir)?;
-    let key = match load_or_create(state_dir) {
-        Ok(key) => key,
-        Err(error) => {
-            #[cfg(target_os = "linux")]
-            if created {
-                // remove_dir only removes empty directories.
-                let _ = std::fs::remove_dir(state_dir);
-            }
-            return Err(ScanError::Notify(error));
-        }
-    };
+    let key = load_or_create(state_dir).map_err(ScanError::Notify)?;
     let relay = RelayUrl::parse("ws://strfry:7777").map_err(ScanError::Notify)?;
     gd_notify::send_alerts(&relay, &key, &recipient, &alerts, &chains).map_err(ScanError::Notify)
-}
-
-#[cfg(target_os = "linux")]
-fn create_state_dir(path: &Path) -> Result<bool, ScanError> {
-    use std::{
-        fs::DirBuilder,
-        io::ErrorKind,
-        os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
-    };
-    let bytes = path.as_os_str().as_bytes();
-    // Reject ambiguous paths before creating anything. The key store repeats
-    // these checks and verifies the ownership, permissions and filesystem.
-    if !path.is_absolute()
-        || (bytes.len() > 1 && bytes.ends_with(b"/"))
-        || bytes
-            .split(|&b| b == b'/')
-            .any(|part| part == b"." || part == b"..")
-    {
-        return Err(ScanError::Notify(NotifyError::KeyFile(
-            "give the state folder's absolute path with no dot segments or trailing slash",
-        )));
-    }
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => Err(ScanError::Notify(NotifyError::KeyFile(
-            "could not create the state folder; make sure its parent exists and is writable",
-        ))),
-    }
 }

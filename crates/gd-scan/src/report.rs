@@ -1,4 +1,4 @@
-use crate::lnd::{BLIND_SPOTS, Finding, LndReport};
+use crate::lnd::{BLIND_SPOTS, Finding, LndReport, NO_CLEAR_FIX};
 use gd_core::Untrusted;
 use gd_notify::alert::Chain;
 use std::fmt::Write as _;
@@ -48,14 +48,14 @@ pub fn render(report: &LndReport) -> String {
                     out,
                     "  Why: LND {version} is inside the version range this advisory lists."
                 );
-                if let Some(guidance) = details.release_line_guidance() {
+                if let Some(guidance) = details.fix_guidance(report.version()) {
                     let _ = write!(out, " {guidance}");
                 } else if let Some(fixed) = details.fixed().first() {
                     let _ = write!(out, " Fixed in {fixed}.");
                 }
                 out.push_str("\n  Not checked: the advisory's other conditions (settings, exposure, add-ons). Read the advisory before acting.\n");
                 if details.fixed().is_empty() {
-                    out.push_str("  What to do: read the advisory; it names no fixed release for this version.\n");
+                    let _ = writeln!(out, "  What to do: {NO_CLEAR_FIX}");
                 } else {
                     out.push_str("  What to do: update LND to a fixed release.\n");
                 }

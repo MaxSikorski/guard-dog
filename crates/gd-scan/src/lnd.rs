@@ -6,8 +6,9 @@ use crate::{
     lnd_rest::{CATALOG_REST_PATHS, LndCall, LndRest},
 };
 use gd_advisories::{
-    Advisory, AffectedEntry, ChannelScheme, Event, Location, PackageKey, Place, SeverityKind,
-    Source, VersionEvidence, canonical_package, evaluate_channel_entry, parse_advisory_from,
+    Advisory, AffectedEntry, ChannelScheme, ChannelVersion, Event, Location, PackageKey, Place,
+    SeverityKind, Source, VersionEvidence, VersionScheme, canonical_package,
+    evaluate_channel_entry, parse_advisory_from,
 };
 use gd_core::{
     Untrusted,
@@ -18,6 +19,12 @@ use gd_core::{
 };
 use gd_notify::alert::{Chain, Severity};
 use std::net::SocketAddr;
+
+/// The shared wording when an affected finding has no verified fix.
+pub(crate) const NO_CLEAR_FIX: &str =
+    "This advisory names no release that is clear of it for your version; read the advisory.";
+const LATER_RELEASE_WARNING: &str =
+    "A later release is named in this advisory too, so read it before choosing a version.";
 
 /// The scan's source of replies and the address those replies belong to.
 #[cfg(feature = "test-support")]
@@ -69,6 +76,7 @@ pub struct FindingDetails {
     playbook: Untrusted<String>,
     fixed: Option<String>,
     other_fixes: Vec<String>,
+    later_release: bool,
     severity: Severity,
 }
 
@@ -93,20 +101,45 @@ impl FindingDetails {
         self.fixed.as_slice()
     }
 
-    /// Gives the other distinct fixed versions in the same affected entry.
+    /// Gives the other distinct fixed versions named in the advisory's LND entries.
     pub fn other_fixes(&self) -> &[String] {
         &self.other_fixes
     }
 
-    pub(crate) fn release_line_guidance(&self) -> Option<String> {
+    /// Describes the deciding fix when the advisory needs more than a single update line.
+    pub(crate) fn fix_guidance(&self, installed: Option<&str>) -> Option<String> {
         let fixed = self.fixed.as_deref()?;
         if self.other_fixes.is_empty() {
-            return None;
+            return self
+                .later_release
+                .then(|| format!("Fixed in {fixed}. {LATER_RELEASE_WARNING}"));
         }
+        let same_line = installed
+            .and_then(release_line)
+            .zip(release_line(fixed))
+            .is_some_and(|(installed, fixed)| installed == fixed);
+        let mut guidance = if same_line {
+            format!("Fixed in {fixed} on your current release line.")
+        } else {
+            format!("The nearest fixed release is {fixed}, on a newer release line.")
+        };
         let others = self.other_fixes.join(", ");
-        Some(format!(
-            "Fixed in {fixed} on your current release line. Other release lines have their own fix ({others}), so read the advisory before moving to another line."
-        ))
+        guidance.push_str(&format!(
+            " Other release lines have their own fix ({others}), so read the advisory before moving to another line."
+        ));
+        if self.later_release {
+            guidance.push(' ');
+            guidance.push_str(LATER_RELEASE_WARNING);
+        }
+        Some(guidance)
+    }
+
+    /// Gives the fix when the alert can safely say "or later".
+    pub(crate) fn single_fix(&self) -> Option<String> {
+        self.fixed
+            .as_deref()
+            .filter(|_| !self.later_release && self.other_fixes.is_empty())
+            .map(str::to_owned)
     }
 
     /// Gives the severity derived from the advisory's score.
@@ -331,12 +364,7 @@ fn record_result(advisory: &Advisory, package: &PackageKey, report: &mut LndRepo
     let scheme = ChannelScheme::beta();
     for (index, entry) in advisory.affected.iter().enumerate() {
         if entry.package.key.as_ref() != Ok(package) {
-            unmatched |= entry
-                .package
-                .name
-                .expose_untrusted()
-                .to_ascii_lowercase()
-                .contains("lightningnetwork/lnd");
+            unmatched |= names_lnd(entry);
             continue;
         }
         named = true;
@@ -356,9 +384,12 @@ fn record_result(advisory: &Advisory, package: &PackageKey, report: &mut LndRepo
     }
     report.records_checked += 1;
     if let Some(location) = affected {
-        report
-            .findings
-            .push(Finding::AffectedVersion(details(advisory, Some(location))));
+        report.findings.push(Finding::AffectedVersion(details(
+            advisory,
+            package,
+            Some(location),
+            report.version.as_deref(),
+        )));
         return;
     }
     if unmatched {
@@ -368,12 +399,21 @@ fn record_result(advisory: &Advisory, package: &PackageKey, report: &mut LndRepo
     }
     if let Some(question) = undecided {
         report.findings.push(Finding::Undecided(UndecidedFinding {
-            details: details(advisory, None),
+            details: details(advisory, package, None, report.version.as_deref()),
             question,
         }));
     } else {
         report.not_named += 1;
     }
+}
+
+fn names_lnd(entry: &AffectedEntry) -> bool {
+    entry
+        .package
+        .name
+        .expose_untrusted()
+        .to_ascii_lowercase()
+        .contains("lightningnetwork/lnd")
 }
 
 pub(crate) fn version_token(text: &str) -> bool {
@@ -383,16 +423,39 @@ pub(crate) fn version_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".+~-".contains(&b))
 }
 
-fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
+fn details(
+    advisory: &Advisory,
+    package: &PackageKey,
+    location: Option<Location>,
+    installed: Option<&str>,
+) -> FindingDetails {
+    let scheme = ChannelScheme::beta();
+    let lnd_entries = || {
+        advisory
+            .affected
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.package.key.as_ref() == Ok(package) || names_lnd(entry))
+    };
     let deciding_entry = location
         .and_then(|location| Some((advisory.affected.get(location.entry)?, location.place)));
     let fixed = deciding_entry
-        .and_then(|(entry, place)| deciding_fix(entry, place))
-        .filter(|value| version_token(value));
+        .and_then(|(entry, place)| {
+            let installed = scheme.parse(installed?).ok()?;
+            deciding_fix(&scheme, entry, place, &installed)
+        })
+        .filter(|value| version_token(value))
+        .filter(|fixed| {
+            lnd_entries().all(|(index, _)| {
+                evaluate_channel_entry(&scheme, advisory, index, Some(fixed))
+                    == VersionEvidence::OutOfRange
+            })
+        });
     let mut other_fixes = Vec::new();
-    for value in deciding_entry
+    for value in fixed
         .into_iter()
-        .flat_map(|(entry, _)| &entry.ranges)
+        .flat_map(|_| lnd_entries())
+        .flat_map(|(_, entry)| &entry.ranges)
         .flat_map(|range| &range.events)
         .filter_map(fixed_value)
     {
@@ -403,6 +466,26 @@ fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
             other_fixes.push(value.to_owned());
         }
     }
+    let later_release = fixed
+        .and_then(|fixed| scheme.parse(fixed).ok())
+        .is_some_and(|fixed| {
+            lnd_entries()
+                .flat_map(|(_, entry)| {
+                    entry
+                        .ranges
+                        .iter()
+                        .flat_map(|range| &range.events)
+                        .filter_map(event_value)
+                        .chain(
+                            entry
+                                .versions
+                                .iter()
+                                .map(|value| value.expose_untrusted().as_str()),
+                        )
+                })
+                .map(str::trim_ascii)
+                .any(|value| value != "0" && !scheme.parse(value).is_ok_and(|v| v <= fixed))
+        });
     let playbook = advisory
         .curation
         .playbook
@@ -410,10 +493,14 @@ fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
         .map(|line| line.expose_untrusted().as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let playbook = if playbook.is_empty() {
-        "Update LND to a fixed release.".to_owned()
-    } else {
-        playbook
+    let playbook = match (location.is_some(), fixed.is_some(), playbook.is_empty()) {
+        (false, _, true) => {
+            "Read the advisory to check whether your LND version is affected.".to_owned()
+        }
+        (true, false, true) => NO_CLEAR_FIX.to_owned(),
+        (true, false, false) => format!("{NO_CLEAR_FIX} {playbook}"),
+        (true, true, true) => "Update LND to a fixed release.".to_owned(),
+        _ => playbook,
     };
     FindingDetails {
         id: advisory.id.as_str().to_owned(),
@@ -424,28 +511,65 @@ fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
         playbook: Untrusted::new(playbook),
         fixed: fixed.map(str::to_owned),
         other_fixes,
+        later_release,
         severity: severity(advisory),
     }
 }
 
-fn deciding_fix(entry: &AffectedEntry, place: Place) -> Option<&str> {
-    let Place::Range { range, event } = place else {
+fn release_line(version: &str) -> Option<String> {
+    let canonical = ChannelScheme::beta().parse(version).ok()?.to_string();
+    let (major, rest) = canonical.split_once('.')?;
+    let (minor, _) = rest.split_once('.')?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn deciding_fix<'a>(
+    scheme: &ChannelScheme,
+    entry: &'a AffectedEntry,
+    place: Place,
+    installed: &ChannelVersion,
+) -> Option<&'a str> {
+    let Place::Range { range, .. } = place else {
         return None;
     };
-    let events = &entry.ranges.get(range)?.events;
-    let start = match event {
-        Some(index) => match events.get(index)? {
-            Event::Fixed(_) | Event::LastAffected(_) => return None,
-            _ => index + 1,
-        },
-        None => 0,
-    };
-    events.iter().skip(start).find_map(fixed_value)
+    // The evaluator has already verified that the range is open at this
+    // version. The first closing boundary in version order ends that interval.
+    entry
+        .ranges
+        .get(range)?
+        .events
+        .iter()
+        .filter_map(|event| {
+            let (value, is_fixed) = match event {
+                Event::Fixed(value) => (value, true),
+                Event::LastAffected(value) => (value, false),
+                _ => return None,
+            };
+            let value = value.expose_untrusted().trim_ascii();
+            let boundary = scheme.parse(value).ok()?;
+            let closes_interval = &boundary > installed || (!is_fixed && &boundary == installed);
+            closes_interval.then_some((boundary, is_fixed.then_some(value)))
+        })
+        .min_by(|(left, left_fix), (right, right_fix)| {
+            left.cmp(right)
+                .then_with(|| left_fix.is_some().cmp(&right_fix.is_some()))
+        })
+        .and_then(|(_, fixed)| fixed)
 }
 
 fn fixed_value(event: &Event) -> Option<&str> {
     match event {
         Event::Fixed(value) => Some(value.expose_untrusted().as_str()),
+        _ => None,
+    }
+}
+
+fn event_value(event: &Event) -> Option<&str> {
+    match event {
+        Event::Introduced(value)
+        | Event::Fixed(value)
+        | Event::LastAffected(value)
+        | Event::Limit(value) => Some(value.expose_untrusted().as_str()),
         _ => None,
     }
 }
@@ -483,4 +607,44 @@ fn severity(advisory: &Advisory) -> Severity {
         })
         .max_by_key(|(rank, _)| *rank)
         .map_or(Severity::Unknown, |(_, severity)| severity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn last_affected_wins_a_tie_with_fixed() {
+        let boundary = Untrusted::new("0.20.2-beta".to_owned());
+        let advisory = parse_advisory_from(
+            br#"{
+                "id": "x_test-1",
+                "modified": "2026-11-17T00:00:00Z",
+                "affected": [{
+                    "package": {"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"},
+                    "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]
+                }]
+            }"#,
+            Source::GuardDogCorpus,
+        )
+        .unwrap();
+        let mut entry = advisory.affected.into_iter().next().unwrap();
+        let range = entry.ranges.first_mut().unwrap();
+        // The evaluator rejects mixed closing kinds before deciding_fix runs.
+        // Exercise the tie-break directly with fixed first, then in reverse.
+        range.events.extend([
+            Event::Fixed(boundary.clone()),
+            Event::LastAffected(boundary),
+        ]);
+        let scheme = ChannelScheme::beta();
+        let installed = scheme.parse("0.20.0-beta").unwrap();
+        let place = Place::Range {
+            range: 0,
+            event: None,
+        };
+        assert_eq!(deciding_fix(&scheme, &entry, place, &installed), None);
+        entry.ranges.first_mut().unwrap().events.reverse();
+        assert_eq!(deciding_fix(&scheme, &entry, place, &installed), None);
+    }
 }
