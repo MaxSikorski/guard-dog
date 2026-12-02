@@ -770,6 +770,36 @@ fn reply_field<'a>(mut current: &'a JsonValue, field: &str) -> Option<&'a str> {
     current.as_str()
 }
 
+/// Reads a string field from a whole reply for scanners, with the same bounds
+/// as [`Entry::identify_and_read_reply`]. One- and two-digit path parts index
+/// arrays without leading zeroes. Other parts name object members.
+pub fn reply_document_field(document: &Untrusted<String>, path: &str) -> Option<Untrusted<String>> {
+    let parsed = parse_reply(document.expose_untrusted())?;
+    let value = reply_document_value(&parsed, path)?;
+    Some(Untrusted::new(value.as_str()?.to_owned()))
+}
+
+/// Counts the entries in an array at a path in a bounded whole reply.
+/// Uses the same path rules as [`reply_document_field`].
+pub fn reply_document_array_len(document: &Untrusted<String>, path: &str) -> Option<usize> {
+    let parsed = parse_reply(document.expose_untrusted())?;
+    Some(reply_document_value(&parsed, path)?.as_array()?.len())
+}
+
+fn reply_document_value<'a>(mut current: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
+    for part in path.split('.') {
+        current = if (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) {
+            if part.len() > 1 && part.starts_with('0') {
+                return None;
+            }
+            current.as_array()?.get(part.parse::<usize>().ok()?)?
+        } else {
+            current.as_object()?.get(part)?
+        };
+    }
+    Some(current)
+}
+
 /// Field extraction for the recorded-reply judge.
 #[doc(hidden)]
 pub fn __test_only_reply_field(document: &str, field: &str) -> Option<String> {
@@ -4359,6 +4389,90 @@ mod tests {
     use proptest::prelude::*;
     use proptest::sample::select;
     use proptest::test_runner::{RngSeed, TestRunner};
+
+    #[test]
+    fn document_field_reads_nested_objects() {
+        let doc = Untrusted::new(r#"{"result":{"version":"test"}}"#.to_owned());
+        assert!(
+            reply_document_field(&doc, "result.version")
+                .unwrap()
+                .expose_untrusted()
+                == "test"
+        );
+    }
+
+    #[test]
+    fn document_field_reads_array_indexes() {
+        let doc = Untrusted::new(r#"{"chains":[{"network":"signet"}]}"#.to_owned());
+        assert!(
+            reply_document_field(&doc, "chains.0.network")
+                .unwrap()
+                .expose_untrusted()
+                == "signet"
+        );
+    }
+
+    #[test]
+    fn document_field_rejects_out_of_range_indexes() {
+        let doc = Untrusted::new(r#"{"chains":[{"network":"signet"}]}"#.to_owned());
+        assert!(reply_document_field(&doc, "chains.1.network").is_none());
+    }
+
+    #[test]
+    fn document_array_len_reads_only_arrays() {
+        let doc = Untrusted::new(r#"{"chains":[{"networks":["signet",null]},[]]}"#.to_owned());
+        assert_eq!(reply_document_array_len(&doc, "chains"), Some(2));
+        assert_eq!(reply_document_array_len(&doc, "chains.0.networks"), Some(2));
+        assert_eq!(reply_document_array_len(&doc, "chains.1"), Some(0));
+        for path in ["chains.0", "chains.0.networks.0", "chains.2", "missing"] {
+            assert_eq!(reply_document_array_len(&doc, path), None);
+        }
+        let duplicate = Untrusted::new(r#"{"chains":[],"chains":[null]}"#.to_owned());
+        assert_eq!(reply_document_array_len(&duplicate, "chains"), None);
+    }
+
+    #[test]
+    fn document_paths_reject_indexes_with_leading_zeroes() {
+        let doc = Untrusted::new(
+            r#"{"chains":[{"network":"signet","items":[]},{"network":"regtest","items":[]}]}"#
+                .to_owned(),
+        );
+        for index in ["00", "01"] {
+            assert!(reply_document_field(&doc, &format!("chains.{index}.network")).is_none());
+            assert_eq!(
+                reply_document_array_len(&doc, &format!("chains.{index}.items")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn document_field_rejects_duplicate_members() {
+        let doc = Untrusted::new(r#"{"version":"first","version":"second"}"#.to_owned());
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_oversized_documents() {
+        let doc = Untrusted::new(format!(r#"{{"version":"{}"}}"#, "x".repeat(65 * 1024)));
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_depth_33() {
+        let doc = Untrusted::new(format!(
+            r#"{{"version":"test","deep":{}0{}}}"#,
+            "[".repeat(32),
+            "]".repeat(32)
+        ));
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_non_string_values() {
+        let doc = Untrusted::new(r#"{"version":1}"#.to_owned());
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
 
     const DEFAULT_PROPTEST_SEED: u64 = 0x6764_5f70_726f_7074;
     const WORDS: [&str; 12] = [

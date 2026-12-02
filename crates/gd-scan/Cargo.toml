@@ -1,0 +1,38 @@
+[package]
+name = "gd-scan"
+description = "Guard Dog's scanner. For now: a narrow, labelled LND version check over LND's local REST API, for the live demo."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gd-core = { path = "../gd-core" }
+gd-advisories = { path = "../gd-advisories" }
+gd-notify = { path = "../gd-notify" }
+# TLS to LND's REST port with a pinned certificate. ring provider (Apache-2.0 AND ISC); no aws-lc, no CA roots.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+# Response head parser (MIT OR Apache-2.0).
+httparse = { version = "=1.10.1", default-features = false }
+# Wipes the macaroon from memory when dropped. Already in the tree.
+zeroize = "=1.9.1"
+
+[target.'cfg(unix)'.dependencies]
+# geteuid without `unsafe`. Already locked through gd-notify.
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "process"] }
+
+[features]
+# Test-only entry points (uid injection, a caller-given corpus) for this crate's own
+# integration tests. Off by default, so no release build ships them.
+test-support = []
+
+[dev-dependencies]
+gd-scan = { path = ".", features = ["test-support"] }
+# Makes a throwaway self-signed certificate at test time for the fake LND server. No key is committed.
+rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }

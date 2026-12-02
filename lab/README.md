@@ -107,3 +107,5 @@ Each new service in the catalog adds itself here in Phase 1.4. Two existing proj
 | [Nigiri](https://github.com/vulpemventures/nigiri) | A command-line tool that runs bitcoind, electrs, Esplora and Liquid on regtest, with an optional LND and Core Lightning | MIT | v0.5.17 (2026-05-13) |
 
 Polar suits trying many Lightning node types by hand. Nigiri suits adding an Electrum server and a block explorer. Neither replaces this lab: both publish ports on your machine, and how they pin their images would need checking first.
+
+The [Pi demo relay](pi-relay/README.md) carries private demo alerts on the Pi’s LAN.
