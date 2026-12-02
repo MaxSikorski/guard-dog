@@ -596,3 +596,44 @@ Five tests:
 | `strfry_nested_describe_fragment_in_the_residual_tag_is_refused` | `crates/gd-advisories/tests/version_schemes.rs` (fix round 6) | A describe fragment left in the tag after the outer `-N-g<hex>` is cut (`2.0.0+vendor-1-g-1-gabcd`, `2.0.0-1-g-1-gabcd`, `2.0.0-1-gabcd-1-gabcd`, a dotted one) makes the installed strfry version `Unknown(InstalledVersionUnparseable)`. |
 | `strfry_tag_budget_counts_the_whole_version` | same (fix round 6) | The 64-component budget counts the strfry tag's release, prerelease and metadata together: `1.0.0-` plus 33 prerelease and 33 metadata components is refused by `parse` and `parse_describe` and, as a listed version, is `Unknown(UnreadableListedVersion)`; 30 plus 30 still reads. |
 | `no_assert_message_prints_a_test_input` | `crates/gd-advisories/tests/version_schemes.rs` (fix round 8) | Reads the test file from disk and fails if any line with `assert`, `panic!` or `.expect(`, or a line that starts with a string literal (a message on its own line), contains `{s}`, `{bad}`, `{v}`, `{raw}`, `{input}`, `{s:?}` or `{bad:?}`; a failing assertion prints a fixed label and a case number, never a test input. |
+
+## LND demo scan and notifications
+
+| Test | Where | What it proves |
+|---|---|---|
+| `document_field_reads_nested_objects` | `crates/gd-core/src/catalog.rs` | A dotted path reads a string nested inside objects. |
+| `document_field_reads_array_indexes` | `crates/gd-core/src/catalog.rs` | A numeric path segment selects an array entry. |
+| `document_field_rejects_out_of_range_indexes` | `crates/gd-core/src/catalog.rs` | An absent array entry cannot supply a field. |
+| `document_field_rejects_duplicate_members` | `crates/gd-core/src/catalog.rs` | Repeated object members invalidate the whole reply. |
+| `document_field_rejects_oversized_documents` | `crates/gd-core/src/catalog.rs` | A 65 KiB reply is refused. |
+| `document_field_rejects_depth_33` | `crates/gd-core/src/catalog.rs` | Excessive nesting invalidates the reply even outside the requested path. |
+| `document_field_rejects_non_string_values` | `crates/gd-core/src/catalog.rs` | A non-string leaf supplies no value. |
+| `pi_relay_matches_the_lab_image_and_address` | `crates/gd-core/tests/lab_compose.rs` | Both Compose files pin the same strfry image digest and network address. |
+| `pinned_certificate_and_content_length_are_accepted` | `crates/gd-scan/tests/lnd_rest.rs` | The exact certificate and a complete length-framed body work without a hostname match or TLS close alert. |
+| `a_different_certificate_receives_no_request` | `crates/gd-scan/tests/lnd_rest.rs` | The client sends no HTTP bytes after refusing a different self-signed certificate. |
+| `a_scan_sends_only_the_three_fixed_requests` | `crates/gd-scan/tests/lnd_rest.rs` | The state request carries no credential, and only the fixed version and chain requests send the narrow macaroon. |
+| `status_error_omits_the_body` | `crates/gd-scan/tests/lnd_rest.rs` | A 500 response surfaces only its status code. |
+| `chunks_allow_an_extension_and_a_trailer` | `crates/gd-scan/tests/lnd_rest.rs` | Chunk extensions and trailers do not become part of the decoded body. |
+| `response_cannot_use_both_lengths` | `crates/gd-scan/tests/lnd_rest.rs` | A reply with both framing headers is refused. |
+| `oversized_body_is_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A 64 KiB plus one byte body is refused. |
+| `oversized_head_is_refused` | `crates/gd-scan/tests/lnd_rest.rs` | An 8 KiB plus one byte head is refused. |
+| `stalled_body_times_out` | `crates/gd-scan/tests/lnd_rest.rs` | A peer that stalls after the head cannot hold the request for 11 seconds. |
+| `non_loopback_is_refused_first` | `crates/gd-scan/tests/lnd_rest.rs` | A non-loopback address fails before credential checks. |
+| `wider_macaroon_is_refused_before_the_certificate` | `crates/gd-scan/tests/lnd_rest.rs` | A macaroon with extra read permissions is refused before the certificate check. |
+| `hex_and_binary_macaroons_are_accepted` | `crates/gd-scan/tests/lnd_rest.rs` | The same narrow credential works in both formats, and mapped IPv4 loopback is accepted. |
+| `two_certificates_are_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A PEM file containing two certificates is refused. |
+| `close_delimited_body_requires_tls_close_notify` | `crates/gd-scan/tests/lnd_rest.rs` | Closing TCP alone cannot terminate a close-delimited TLS body. |
+| `corpus_matches_the_hand_computed_sets` | `crates/gd-scan/tests/lnd_check.rs` | The six installed versions give the exact expected advisory sets and counts. |
+| `identity_mismatch_stops_before_version` | `crates/gd-scan/tests/lnd_check.rs` | An unexpected state prevents the version request. |
+| `unreadable_version_leaves_every_lnd_record_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An unknown version yields the evaluator's question for each LND advisory. |
+| `two_chains_are_unknown` | `crates/gd-scan/tests/lnd_check.rs` | A reply containing signet and mainnet yields an unknown chain. |
+| `catalog_methods_and_rest_paths_stay_pinned` | `crates/gd-scan/tests/lnd_check.rs` | The two hard-coded REST paths correspond to the embedded catalog's gRPC methods. |
+| `embedded_corpus_matches_the_directory` | `crates/gd-scan/tests/lnd_check.rs` | The compiled-in list has the same names and bytes as the corpus directory. |
+| `reports_never_promise_safety` | `crates/gd-scan/tests/lnd_check.rs` | Every tested report avoids the forbidden terms outside the two fixed exceptions. |
+| `signet_findings_become_two_alerts` | `crates/gd-scan/tests/notify_alerts.rs` | Both findings become affected signet alerts with three bounded blind spots. |
+| `mainnet_is_refused_before_the_key_store` | `crates/gd-scan/tests/notify_alerts.rs` | A mainnet refusal leaves the missing state directory untouched. |
+| `signet_reaches_the_unsupported_platform_error` | `crates/gd-scan/tests/notify_alerts.rs` | A signet send reports the key-store restriction on non-Linux systems. |
+| `affected_scan_exits_one` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints both expected findings and the scan limits, then exits 1. |
+| `scan_without_findings_exits_zero` | `crates/guard-dog/tests/scan_cli.rs` | The real binary reports no named advisory for the fixture version and exits 0. |
+| `missing_macaroon_prints_the_bake_command` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints the exact bake command and exits 2. |
+| `clap_refuses_a_hostname` | `crates/guard-dog/tests/scan_cli.rs` | The address parser refuses a DNS name and exits 2. |

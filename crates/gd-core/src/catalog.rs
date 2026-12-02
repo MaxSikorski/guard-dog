@@ -770,6 +770,22 @@ fn reply_field<'a>(mut current: &'a JsonValue, field: &str) -> Option<&'a str> {
     current.as_str()
 }
 
+/// Reads a string field from a whole reply for scanners, with the same bounds
+/// as [`Entry::identify_and_read_reply`]. One- and two-digit path parts index
+/// arrays. Other parts name object members.
+pub fn reply_document_field(document: &Untrusted<String>, path: &str) -> Option<Untrusted<String>> {
+    let parsed = parse_reply(document.expose_untrusted())?;
+    let mut current = &parsed;
+    for part in path.split('.') {
+        current = if (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) {
+            current.as_array()?.get(part.parse::<usize>().ok()?)?
+        } else {
+            current.as_object()?.get(part)?
+        };
+    }
+    Some(Untrusted::new(current.as_str()?.to_owned()))
+}
+
 /// Field extraction for the recorded-reply judge.
 #[doc(hidden)]
 pub fn __test_only_reply_field(document: &str, field: &str) -> Option<String> {
@@ -4359,6 +4375,62 @@ mod tests {
     use proptest::prelude::*;
     use proptest::sample::select;
     use proptest::test_runner::{RngSeed, TestRunner};
+
+    #[test]
+    fn document_field_reads_nested_objects() {
+        let doc = Untrusted::new(r#"{"result":{"version":"test"}}"#.to_owned());
+        assert!(
+            reply_document_field(&doc, "result.version")
+                .unwrap()
+                .expose_untrusted()
+                == "test"
+        );
+    }
+
+    #[test]
+    fn document_field_reads_array_indexes() {
+        let doc = Untrusted::new(r#"{"chains":[{"network":"signet"}]}"#.to_owned());
+        assert!(
+            reply_document_field(&doc, "chains.0.network")
+                .unwrap()
+                .expose_untrusted()
+                == "signet"
+        );
+    }
+
+    #[test]
+    fn document_field_rejects_out_of_range_indexes() {
+        let doc = Untrusted::new(r#"{"chains":[{"network":"signet"}]}"#.to_owned());
+        assert!(reply_document_field(&doc, "chains.1.network").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_duplicate_members() {
+        let doc = Untrusted::new(r#"{"version":"first","version":"second"}"#.to_owned());
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_oversized_documents() {
+        let doc = Untrusted::new(format!(r#"{{"version":"{}"}}"#, "x".repeat(65 * 1024)));
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_depth_33() {
+        let doc = Untrusted::new(format!(
+            r#"{{"version":"test","deep":{}0{}}}"#,
+            "[".repeat(32),
+            "]".repeat(32)
+        ));
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
+
+    #[test]
+    fn document_field_rejects_non_string_values() {
+        let doc = Untrusted::new(r#"{"version":1}"#.to_owned());
+        assert!(reply_document_field(&doc, "version").is_none());
+    }
 
     const DEFAULT_PROPTEST_SEED: u64 = 0x6764_5f70_726f_7074;
     const WORDS: [&str; 12] = [

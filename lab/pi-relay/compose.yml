@@ -1,0 +1,42 @@
+name: gd-pi-relay
+
+services:
+  strfry:
+    image: ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3
+    user: "1000:1000"
+    command:
+      - --config=/app/strfry.conf
+      - --set
+      - db=/data/
+      - --set
+      - relay.bind=0.0.0.0
+      - --set
+      - relay.nofiles=0
+      - --set
+      - dbParams.mapsize=1073741824
+      - relay
+    volumes:
+      - data:/data
+    ports: ["${GD_RELAY_BIND:?set GD_RELAY_BIND to the Pi's LAN address}:7777:7777"]
+    networks:
+      lab:
+        ipv4_address: 172.29.208.13
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: "no"
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+
+volumes:
+  data:
+
+networks:
+  lab:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.208.0/24
