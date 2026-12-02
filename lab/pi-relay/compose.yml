@@ -25,7 +25,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     init: true
-    restart: "no"
+    restart: unless-stopped
     mem_limit: 256m
     memswap_limit: 256m
     cpus: 0.5

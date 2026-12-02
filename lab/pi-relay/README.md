@@ -16,7 +16,8 @@ On the phone's demo account, put both `ws://strfry:7777` and
 Publish that list to `ws://<pi-lan-ip>:7777`. The phone connects to the LAN
 address, and Guard Dog checks the signed list for `ws://strfry:7777`.
 
-With `GD_RELAY_BIND` still set, run `docker compose down` to stop the relay.
+The relay starts again after the Pi reboots. To stop it for good, run
+`docker compose down` from this directory with `GD_RELAY_BIND` still set.
 The named volume keeps the inbox list and other events across restarts. It
 mounts at `/app/strfry-db`, the database folder owned by the upstream image's
 relay user.

@@ -48,7 +48,7 @@ pub fn render(report: &LndReport) -> String {
                     out,
                     "  Why: LND {version} is inside the version range this advisory lists."
                 );
-                if let Some(guidance) = details.release_line_guidance() {
+                if let Some(guidance) = details.release_line_guidance(report.version()) {
                     let _ = write!(out, " {guidance}");
                 } else if let Some(fixed) = details.fixed().first() {
                     let _ = write!(out, " Fixed in {fixed}.");

@@ -610,7 +610,7 @@ Five tests:
 | `document_field_rejects_non_string_values` | `crates/gd-core/src/catalog.rs` | A non-string leaf supplies no value. |
 | `document_array_len_reads_only_arrays` | `crates/gd-core/src/catalog.rs` | Counts arrays at valid paths and refuses other values, absent paths and duplicate members. |
 | `document_paths_reject_indexes_with_leading_zeroes` | `crates/gd-core/src/catalog.rs` | Both reply helpers reject array indexes written with leading zeroes. |
-| `pi_relay_matches_the_lab_image_and_address` | `crates/gd-core/tests/lab_compose.rs` | Both Compose files pin the same strfry image digest and network address, and the Pi uses the image's database folder. |
+| `pi_relay_matches_the_lab_image_and_address` | `crates/gd-core/tests/lab_compose.rs` | Both Compose files pin the same strfry image digest and network address. The Pi pins the subnet, requires a bind address for its only published port, uses the image's database folder, and restarts unless stopped. |
 | `pinned_certificate_and_content_length_are_accepted` | `crates/gd-scan/tests/lnd_rest.rs` | The exact certificate and a complete length-framed body work without a hostname match or TLS close alert. |
 | `a_different_certificate_receives_no_request` | `crates/gd-scan/tests/lnd_rest.rs` | The client sends no HTTP bytes after refusing a different self-signed certificate. |
 | `pinned_certificate_works_with_tls12_only` | `crates/gd-scan/tests/lnd_rest.rs` | A pinned server limited to TLS 1.2 can serve a state reply. |
@@ -630,12 +630,15 @@ Five tests:
 | `two_certificates_are_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A PEM file containing two certificates is refused. |
 | `close_delimited_body_requires_tls_close_notify` | `crates/gd-scan/tests/lnd_rest.rs` | Closing TCP alone cannot terminate a close-delimited TLS body. |
 | `corpus_matches_the_hand_computed_sets` | `crates/gd-scan/tests/lnd_check.rs` | The six installed versions give the exact expected advisory sets and counts. |
-| `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | Both DNS release lines get their own fix in the report and DM. The DM keeps the whole playbook and avoids "or later". |
+| `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | The report and DM describe the DNS fix as on the current or a newer release line as appropriate. The DM keeps the whole playbook and avoids "or later". |
 | `gossip_dm_keeps_single_fix_guidance` | `crates/gd-scan/tests/lnd_check.rs` | The gossip-stall DM still says to update to 0.20.1-beta or later. |
 | `fix_follows_the_deciding_event_in_a_range` | `crates/gd-scan/tests/lnd_check.rs` | In a range with two release lines, the deciding event selects the second fix and keeps the first as another fix. |
+| `deciding_fix_follows_version_order` | `crates/gd-scan/tests/lnd_check.rs` | Unsorted events yield the same deciding fix as version order. |
+| `a_reopening_suppresses_or_later_in_the_dm` | `crates/gd-scan/tests/lnd_check.rs` | A later reopening in the same range, another range, or another LND entry prevents "or later" guidance. |
+| `last_affected_interval_has_no_deciding_fix` | `crates/gd-scan/tests/lnd_check.rs` | An inclusive last-affected boundary supplies no fix from a later interval. |
 | `a_different_lnd_package_key_is_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An LND Git package with a different key is counted and reported as undecided. |
 | `unrelated_package_keys_are_ignored` | `crates/gd-scan/tests/lnd_check.rs` | Another product is ignored with either a Git key or an unreadable key. |
-| `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report says so. |
+| `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report and DM say so. |
 | `root_check_reads_the_os_and_refuses_uid_zero` | `crates/gd-scan/tests/lnd_check.rs` | The real Unix user passes when unprivileged, and injected uid zero gets the privilege fix text. |
 | `identity_mismatch_stops_before_version` | `crates/gd-scan/tests/lnd_check.rs` | An unexpected state prevents the version request. |
 | `unreadable_version_leaves_every_lnd_record_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An unknown version yields the evaluator's question for each LND advisory. |
@@ -647,6 +650,7 @@ Five tests:
 | `signet_findings_become_two_alerts` | `crates/gd-scan/tests/notify_alerts.rs` | Both findings become affected signet alerts with three bounded blind spots. |
 | `mainnet_is_refused_before_the_key_store` | `crates/gd-scan/tests/notify_alerts.rs` | A mainnet refusal leaves the missing state directory untouched. |
 | `signet_reaches_the_unsupported_platform_error` | `crates/gd-scan/tests/notify_alerts.rs` | A signet send reports the key-store restriction on non-Linux systems. |
+| `state_leaf_is_only_created_under_a_trusted_parent` | `crates/gd-scan/src/notify.rs` | On Linux, a symlink or group-writable parent skips pre-creation, while a private parent permits it. |
 | `affected_scan_exits_one` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints both expected findings and the scan limits, then exits 1. |
 | `scan_without_findings_exits_zero` | `crates/guard-dog/tests/scan_cli.rs` | The real binary reports no named advisory for the fixture version and exits 0. |
 | `missing_macaroon_prints_the_bake_command` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints the exact bake command and exits 2. |

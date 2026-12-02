@@ -130,7 +130,6 @@ fn main() -> ExitCode {
                 ErrorKind::UnknownArgument => {
                     "guard-dog: an argument was not recognised. Run guard-dog --help."
                 }
-                ErrorKind::MissingRequiredArgument => MISSING_MACAROON,
                 _ => "guard-dog: that command line was not understood. Run guard-dog --help.",
             };
             let _ = writeln!(io::stderr().lock(), "{message}");

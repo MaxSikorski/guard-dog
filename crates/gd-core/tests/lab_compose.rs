@@ -2297,6 +2297,7 @@ fn pi_relay_matches_the_lab_image_and_address() {
     let lab = YamlLoader::load_from_str(&read("lab/compose.yml")).unwrap();
     let pi = YamlLoader::load_from_str(&read("lab/pi-relay/compose.yml")).unwrap();
     let lab = &lab[0]["services"]["strfry"];
+    let pi_network = &pi[0]["networks"]["lab"];
     let pi = &pi[0]["services"]["strfry"];
     assert!(lab["image"].as_str().is_some_and(is_pinned));
     assert_eq!(pi["image"], lab["image"]);
@@ -2308,6 +2309,15 @@ fn pi_relay_matches_the_lab_image_and_address() {
         pi["volumes"].as_vec().unwrap().as_slice(),
         &[Yaml::String("data:/app/strfry-db".to_owned())]
     );
+    assert!(matches!(
+        pi["ports"].as_vec().map(Vec::as_slice),
+        Some([Yaml::String(port)]) if port.starts_with("${GD_RELAY_BIND:?") && port.ends_with("}:7777:7777")
+    ));
+    assert!(matches!(
+        pi_network["ipam"]["config"].as_vec().map(Vec::as_slice),
+        Some([config]) if config["subnet"].as_str() == Some("172.29.208.0/24")
+    ));
+    assert_eq!(pi["restart"].as_str(), Some("unless-stopped"));
     assert!(pi["command"].as_vec().unwrap().windows(2).any(|args| {
         matches!(args, [flag, setting] if flag.as_str() == Some("--set")
             && setting.as_str() == Some("db=/app/strfry-db/"))

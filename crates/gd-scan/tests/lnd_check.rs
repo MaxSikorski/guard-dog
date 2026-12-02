@@ -89,9 +89,25 @@ fn corpus_matches_the_hand_computed_sets() {
 
 #[test]
 fn dns_fix_comes_from_the_deciding_range() {
-    for (version, fixed, other) in [
-        ("0.21.0-beta", "0.21.1-beta", "0.20.2-beta"),
-        ("0.20.0-beta", "0.20.2-beta", "0.21.1-beta"),
+    for (version, fixed, other, first_sentence) in [
+        (
+            "0.19.3-beta",
+            "0.20.2-beta",
+            "0.21.1-beta",
+            "The nearest fixed release is 0.20.2-beta, on a newer release line.",
+        ),
+        (
+            "0.20.0-beta",
+            "0.20.2-beta",
+            "0.21.1-beta",
+            "Fixed in 0.20.2-beta on your current release line.",
+        ),
+        (
+            "0.21.0-beta",
+            "0.21.1-beta",
+            "0.20.2-beta",
+            "Fixed in 0.21.1-beta on your current release line.",
+        ),
     ] {
         let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
         let dns = report
@@ -101,13 +117,13 @@ fn dns_fix_comes_from_the_deciding_range() {
             .unwrap();
         assert!(dns.details().fixed() == [fixed]);
         let guidance = format!(
-            "Fixed in {fixed} on your current release line. Other release lines have their own fix ({other}), so read the advisory before moving to another line."
+            "{first_sentence} Other release lines have their own fix ({other}), so read the advisory before moving to another line."
         );
-        assert!(
-            render(&report)
-                .lines()
-                .any(|line| line.starts_with("  Why: ") && line.ends_with(&guidance))
-        );
+        let output = render(&report);
+        let why = output
+            .lines()
+            .find(|line| line.starts_with("  Why: ") && line.ends_with(&guidance))
+            .unwrap();
         let built = alerts(&report, 0).unwrap();
         let dm = built
             .iter()
@@ -117,6 +133,10 @@ fn dns_fix_comes_from_the_deciding_range() {
             })
             .unwrap();
         assert!(dm.contains(&format!("What to do:\n  > {guidance} ")));
+        if version == "0.19.3-beta" {
+            assert!(!why.contains("current release line"));
+            assert!(!dm.contains("current release line"));
+        }
         assert!(!dm.contains("or later"));
         assert!(dm.contains(concat!(
             "Check the LND version and whether nobootstrap=true is set in lnd.conf. ",
@@ -160,6 +180,93 @@ fn fix_follows_the_deciding_event_in_a_range() {
     assert!(
         matches!(report.findings(), [Finding::AffectedVersion(details)]
         if details.fixed() == ["0.21.1-beta"] && details.other_fixes() == ["0.20.2-beta"])
+    );
+}
+
+#[test]
+fn deciding_fix_follows_version_order() {
+    for events in [
+        r#"{"introduced": "0.21.0-beta"}, {"fixed": "0.21.1-beta"}, {"introduced": "0"}, {"fixed": "0.20.2-beta"}"#,
+        r#"{"introduced": "0"}, {"introduced": "0.21.0-beta"}, {"fixed": "0.21.1-beta"}, {"fixed": "0.20.2-beta"}"#,
+    ] {
+        let record = format!(
+            r#"{{
+                "id": "x_test-1",
+                "modified": "2026-11-17T00:00:00Z",
+                "affected": [{{
+                    "package": {{"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"}},
+                    "ranges": [{{"type": "SEMVER", "events": [{events}]}}]
+                }}]
+            }}"#
+        );
+        let report = scan_lnd_with_corpus(
+            &Fake::new("0.20.0-beta"),
+            Some(1000),
+            &[("test", record.as_bytes())],
+        )
+        .unwrap();
+        assert!(
+            matches!(report.findings(), [Finding::AffectedVersion(details)]
+            if details.fixed() == ["0.20.2-beta"])
+        );
+    }
+}
+
+#[test]
+fn a_reopening_suppresses_or_later_in_the_dm() {
+    let opening = r#"{"introduced": "0"}, {"fixed": "0.20.2-beta"}"#;
+    let reopening = r#"{"introduced": "0.20.5-beta"}"#;
+    let package = r#"{"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"}"#;
+    let range = |events: &str| format!(r#"{{"type": "SEMVER", "events": [{events}]}}"#);
+    let entry = |ranges: &str| format!(r#"{{"package": {package}, "ranges": [{ranges}]}}"#);
+    for affected in [
+        entry(&range(&format!("{opening}, {reopening}"))),
+        entry(&format!("{}, {}", range(opening), range(reopening))),
+        format!("{}, {}", entry(&range(opening)), entry(&range(reopening))),
+    ] {
+        let record = format!(
+            r#"{{"id": "x_test-1", "modified": "2026-11-17T00:00:00Z", "affected": [{affected}]}}"#
+        );
+        let report = scan_lnd_with_corpus(
+            &Fake::new("0.20.0-beta"),
+            Some(1000),
+            &[("test", record.as_bytes())],
+        )
+        .unwrap();
+        let output = render(&report);
+        let [alert] = &alerts(&report, 0).unwrap()[..] else {
+            panic!("expected one alert");
+        };
+        let guidance = "Fixed in 0.20.2-beta on your current release line.";
+        assert!(output.contains(guidance));
+        let dm = alert.render();
+        assert!(dm.contains(guidance));
+        assert!(!dm.contains("or later"));
+        assert!(!dm.contains("Other release lines have their own fix"));
+    }
+}
+
+#[test]
+fn last_affected_interval_has_no_deciding_fix() {
+    let record = br#"{
+        "id": "x_test-1",
+        "modified": "2026-11-17T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"},
+            "ranges": [
+                {"type": "SEMVER", "events": [
+                    {"last_affected": "0.20.0-beta"}, {"introduced": "0"}
+                ]},
+                {"type": "SEMVER", "events": [
+                    {"introduced": "0.21.0-beta"}, {"fixed": "0.21.1-beta"}
+                ]}
+            ]
+        }]
+    }"#;
+    let report =
+        scan_lnd_with_corpus(&Fake::new("0.20.0-beta"), Some(1000), &[("test", record)]).unwrap();
+    assert!(
+        matches!(report.findings(), [Finding::AffectedVersion(details)] if details.fixed().is_empty())
     );
 }
 
@@ -222,6 +329,12 @@ fn a_listed_version_without_a_fix_has_its_own_guidance() {
         render(&report)
             .contains("What to do: read the advisory; it names no fixed release for this version.")
     );
+    let [alert] = &alerts(&report, 0).unwrap()[..] else {
+        panic!("expected one alert");
+    };
+    assert!(alert.render().contains(
+        "What to do:\n  > Read the advisory; it names no fixed release for this version."
+    ));
 }
 
 #[cfg(unix)]
