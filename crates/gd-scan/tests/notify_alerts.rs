@@ -8,7 +8,7 @@ use gd_scan::{
     lnd_rest::LndCall,
     notify::{Chain, alerts, send},
 };
-use std::{net::SocketAddr, path::Path};
+use std::net::SocketAddr;
 
 struct Fake(&'static str);
 
@@ -70,7 +70,7 @@ fn signet_reaches_the_unsupported_platform_error() {
     let recipient = gd_notify::encoding::npub_encode(&public);
     let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
     assert!(matches!(
-        send(&report, &recipient, Path::new("unused")),
+        send(&report, &recipient, std::path::Path::new("unused")),
         Err(ScanError::Notify(
             gd_notify::NotifyError::UnsupportedPlatform
         ))
