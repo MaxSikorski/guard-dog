@@ -30,6 +30,18 @@ fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<A
         .version()
         .filter(|version| version_token(version))
         .unwrap_or("unknown");
+    let playbook = match details.release_line_guidance() {
+        Some(guidance) => Untrusted::new(format!(
+            "{guidance} {}",
+            details.playbook().expose_untrusted()
+        )),
+        None => details.playbook().clone(),
+    };
+    let fixed_in = if details.other_fixes().is_empty() {
+        details.fixed().first().cloned()
+    } else {
+        None
+    };
     Alert::new(AlertParts {
         product: "LND",
         version: version.to_owned(),
@@ -37,9 +49,9 @@ fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<A
         advisory_id: details.id().to_owned(),
         result,
         severity: details.severity(),
-        fixed_in: details.fixed().first().cloned(),
+        fixed_in,
         summary: details.summary().clone(),
-        playbook: details.playbook().clone(),
+        playbook,
         question,
         checked_at,
         blind_spots: crate::lnd::BLIND_SPOTS.to_vec(),

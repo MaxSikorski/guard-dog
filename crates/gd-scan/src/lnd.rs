@@ -3,11 +3,11 @@
 
 use crate::{
     ScanError, check_euid, corpus_files, effective_uid,
-    lnd_rest::{CATALOG_REST_PATHS, LndCall},
+    lnd_rest::{CATALOG_REST_PATHS, LndCall, LndRest},
 };
 use gd_advisories::{
-    Advisory, ChannelScheme, Event, Location, PackageKey, Place, SeverityKind, VersionEvidence,
-    canonical_package, evaluate_channel_entry, parse_advisory,
+    Advisory, AffectedEntry, ChannelScheme, Event, Location, PackageKey, Place, SeverityKind,
+    Source, VersionEvidence, canonical_package, evaluate_channel_entry, parse_advisory_from,
 };
 use gd_core::{
     Untrusted,
@@ -20,6 +20,7 @@ use gd_notify::alert::{Chain, Severity};
 use std::net::SocketAddr;
 
 /// The scan's source of replies and the address those replies belong to.
+#[cfg(feature = "test-support")]
 pub trait LndSource {
     /// Reads one fixed REST call.
     fn get(&self, call: LndCall) -> Result<Untrusted<String>, ScanError>;
@@ -66,7 +67,8 @@ pub struct FindingDetails {
     id: String,
     summary: Untrusted<String>,
     playbook: Untrusted<String>,
-    fixed: Vec<String>,
+    fixed: Option<String>,
+    other_fixes: Vec<String>,
     severity: Severity,
 }
 
@@ -86,9 +88,25 @@ impl FindingDetails {
         &self.playbook
     }
 
-    /// Gives the fixed versions from the range that decided the finding.
+    /// Gives the deciding fixed version, as a slice with at most one item.
     pub fn fixed(&self) -> &[String] {
-        &self.fixed
+        self.fixed.as_slice()
+    }
+
+    /// Gives the other distinct fixed versions in the same affected entry.
+    pub fn other_fixes(&self) -> &[String] {
+        &self.other_fixes
+    }
+
+    pub(crate) fn release_line_guidance(&self) -> Option<String> {
+        let fixed = self.fixed.as_deref()?;
+        if self.other_fixes.is_empty() {
+            return None;
+        }
+        let others = self.other_fixes.join(", ");
+        Some(format!(
+            "Fixed in {fixed} on your current release line. Other release lines have their own fix ({others}), so read the advisory before moving to another line."
+        ))
     }
 
     /// Gives the severity derived from the advisory's score.
@@ -178,14 +196,25 @@ pub fn embedded_corpus() -> &'static [(&'static str, &'static [u8])] {
 
 /// Identifies a local LND endpoint, reads its version and chain, and checks
 /// its version against the built-in snapshot.
-pub fn scan_lnd(rest: &dyn LndSource) -> Result<LndReport, ScanError> {
-    scan(rest, effective_uid(), embedded_corpus())
+pub fn scan_lnd(rest: &LndRest) -> Result<LndReport, ScanError> {
+    scan(
+        rest.addr(),
+        |call| rest.get(call),
+        effective_uid(),
+        embedded_corpus(),
+    )
+}
+
+/// Runs the built-in scan with a supplied source of LND replies. For tests only.
+#[cfg(feature = "test-support")]
+pub fn scan_lnd_from(rest: &dyn LndSource) -> Result<LndReport, ScanError> {
+    scan_lnd_with_euid(rest, effective_uid())
 }
 
 /// Runs the built-in scan with a supplied effective user id. For tests only.
 #[cfg(feature = "test-support")]
 pub fn scan_lnd_with_euid(rest: &dyn LndSource, euid: Option<u32>) -> Result<LndReport, ScanError> {
-    scan(rest, euid, embedded_corpus())
+    scan_lnd_with_corpus(rest, euid, embedded_corpus())
 }
 
 /// Runs the scan with a supplied effective user id and advisory records. For tests only.
@@ -195,11 +224,12 @@ pub fn scan_lnd_with_corpus(
     euid: Option<u32>,
     corpus: &[(&str, &[u8])],
 ) -> Result<LndReport, ScanError> {
-    scan(rest, euid, corpus)
+    scan(rest.addr(), |call| rest.get(call), euid, corpus)
 }
 
 fn scan(
-    rest: &dyn LndSource,
+    addr: SocketAddr,
+    get: impl Fn(LndCall) -> Result<Untrusted<String>, ScanError>,
     euid: Option<u32>,
     corpus: &[(&str, &[u8])],
 ) -> Result<LndReport, ScanError> {
@@ -229,9 +259,8 @@ fn scan(
     let (ecosystem, name) = package.split_once(' ').ok_or(ScanError::CatalogChanged)?;
     let package = canonical_package(ecosystem, name).map_err(|_| ScanError::CatalogChanged)?;
 
-    let addr = rest.addr();
     let key = EndpointKey::new(addr, &addr.to_string());
-    let state = rest.get(LndCall::State)?;
+    let state = get(LndCall::State)?;
     let state = reply_document_field(&state, probe.field())
         .ok_or(ScanError::IdentityUnreadable(Unreadable::MissingEvidence))?;
     let identified = match entry.identify_endpoint(&key, &[state]) {
@@ -239,14 +268,14 @@ fn scan(
         ReplyMatch::NoMatch => return Err(ScanError::NotLnd(addr)),
         ReplyMatch::Unreadable(reason) => return Err(ScanError::IdentityUnreadable(reason)),
     };
-    let reply = rest.get(LndCall::Version)?;
+    let reply = get(LndCall::Version)?;
     let version = reply_document_field(&reply, version_call.field()).and_then(|value| {
         match identified.read_version(&key, &value) {
             VersionMatch::Read(version) => Some(version),
             VersionMatch::Unreadable(_) => None,
         }
     });
-    let chain = read_chain(&rest.get(LndCall::GetInfo)?);
+    let chain = read_chain(&get(LndCall::GetInfo)?);
 
     let mut report = LndReport {
         addr,
@@ -260,7 +289,8 @@ fn scan(
         blind_spots,
     };
     for &(_, bytes) in corpus {
-        let advisory = parse_advisory(bytes).map_err(|_| ScanError::Corpus)?;
+        let advisory =
+            parse_advisory_from(bytes, Source::GuardDogCorpus).map_err(|_| ScanError::Corpus)?;
         if advisory.is_withdrawn() {
             report.withdrawn += 1;
         } else {
@@ -301,13 +331,12 @@ fn record_result(advisory: &Advisory, package: &PackageKey, report: &mut LndRepo
     let scheme = ChannelScheme::beta();
     for (index, entry) in advisory.affected.iter().enumerate() {
         if entry.package.key.as_ref() != Ok(package) {
-            unmatched |= entry.package.key.is_err()
-                || entry
-                    .package
-                    .name
-                    .expose_untrusted()
-                    .to_ascii_lowercase()
-                    .contains("lightningnetwork/lnd");
+            unmatched |= entry
+                .package
+                .name
+                .expose_untrusted()
+                .to_ascii_lowercase()
+                .contains("lightningnetwork/lnd");
             continue;
         }
         named = true;
@@ -355,40 +384,30 @@ pub(crate) fn version_token(text: &str) -> bool {
 }
 
 fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
-    let deciding_range = match location {
-        Some(Location {
-            entry,
-            place: Place::Range { range, .. },
-        }) => advisory
-            .affected
-            .get(entry)
-            .and_then(|entry| Some((entry, entry.ranges.get(range)?))),
-        _ => None,
-    };
-    let fixed: Vec<_> = deciding_range
-        .into_iter()
-        .flat_map(|(_, range)| fixed_versions(&range.events))
-        .map(str::to_owned)
-        .collect();
-    let other_fixes: Vec<_> = deciding_range
+    let deciding_entry = location
+        .and_then(|location| Some((advisory.affected.get(location.entry)?, location.place)));
+    let fixed = deciding_entry
+        .and_then(|(entry, place)| deciding_fix(entry, place))
+        .filter(|value| version_token(value));
+    let mut other_fixes = Vec::new();
+    for value in deciding_entry
         .into_iter()
         .flat_map(|(entry, _)| &entry.ranges)
-        .flat_map(|range| fixed_versions(&range.events))
-        .filter(|version| !fixed.iter().any(|selected| selected == version))
-        .collect();
+        .flat_map(|range| &range.events)
+        .filter_map(fixed_value)
+    {
+        if Some(value) != fixed
+            && version_token(value)
+            && !other_fixes.iter().any(|seen| seen == value)
+        {
+            other_fixes.push(value.to_owned());
+        }
+    }
     let playbook = advisory
         .curation
         .playbook
         .iter()
         .map(|line| line.expose_untrusted().as_str())
-        .filter(|line| {
-            // The alert already names the chosen fix. Omit quoted instructions
-            // that give upgrade targets from another range for this package.
-            other_fixes.is_empty()
-                || !line
-                    .split(|c: char| !c.is_ascii_alphanumeric() && !".+~-".contains(c))
-                    .any(|word| other_fixes.contains(&word.trim_end_matches('.')))
-        })
         .collect::<Vec<_>>()
         .join(" ");
     let playbook = if playbook.is_empty() {
@@ -403,18 +422,32 @@ fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
             .clone()
             .unwrap_or_else(|| Untrusted::new("No summary supplied.".to_owned())),
         playbook: Untrusted::new(playbook),
-        fixed,
+        fixed: fixed.map(str::to_owned),
+        other_fixes,
         severity: severity(advisory),
     }
 }
 
-fn fixed_versions(events: &[Event]) -> impl Iterator<Item = &str> {
-    events.iter().filter_map(|event| match event {
-        Event::Fixed(value) if version_token(value.expose_untrusted()) => {
-            Some(value.expose_untrusted().as_str())
-        }
+fn deciding_fix(entry: &AffectedEntry, place: Place) -> Option<&str> {
+    let Place::Range { range, event } = place else {
+        return None;
+    };
+    let events = &entry.ranges.get(range)?.events;
+    let start = match event {
+        Some(index) => match events.get(index)? {
+            Event::Fixed(_) | Event::LastAffected(_) => return None,
+            _ => index + 1,
+        },
+        None => 0,
+    };
+    events.iter().skip(start).find_map(fixed_value)
+}
+
+fn fixed_value(event: &Event) -> Option<&str> {
+    match event {
+        Event::Fixed(value) => Some(value.expose_untrusted().as_str()),
         _ => None,
-    })
+    }
 }
 
 fn severity(advisory: &Advisory) -> Severity {

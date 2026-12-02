@@ -48,8 +48,9 @@ pub fn render(report: &LndReport) -> String {
                     out,
                     "  Why: LND {version} is inside the version range this advisory lists."
                 );
-                if !details.fixed().is_empty() {
-                    let fixed = quote(&Untrusted::new(details.fixed().join(" or ")));
+                if let Some(guidance) = details.release_line_guidance() {
+                    let _ = write!(out, " {guidance}");
+                } else if let Some(fixed) = details.fixed().first() {
                     let _ = write!(out, " Fixed in {fixed}.");
                 }
                 out.push_str("\n  Not checked: the advisory's other conditions (settings, exposure, add-ons). Read the advisory before acting.\n");

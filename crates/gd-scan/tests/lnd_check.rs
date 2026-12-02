@@ -89,9 +89,9 @@ fn corpus_matches_the_hand_computed_sets() {
 
 #[test]
 fn dns_fix_comes_from_the_deciding_range() {
-    for (version, fixed) in [
-        ("0.21.0-beta", "0.21.1-beta"),
-        ("0.20.0-beta", "0.20.2-beta"),
+    for (version, fixed, other) in [
+        ("0.21.0-beta", "0.21.1-beta", "0.20.2-beta"),
+        ("0.20.0-beta", "0.20.2-beta", "0.21.1-beta"),
     ] {
         let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
         let dns = report
@@ -100,17 +100,67 @@ fn dns_fix_comes_from_the_deciding_range() {
             .find(|finding| finding.details().id() == DNS)
             .unwrap();
         assert!(dns.details().fixed() == [fixed]);
-        if version == "0.21.0-beta" {
-            assert!(render(&report).contains("Fixed in 0.21.1-beta."));
-            let built = alerts(&report, 0).unwrap();
-            let [alert] = built.as_slice() else {
-                panic!("expected one alert");
-            };
-            let dm = alert.render();
-            assert!(dm.contains("0.21.1-beta"));
-            assert!(!dm.contains("0.20.2-beta"));
-        }
+        let guidance = format!(
+            "Fixed in {fixed} on your current release line. Other release lines have their own fix ({other}), so read the advisory before moving to another line."
+        );
+        assert!(
+            render(&report)
+                .lines()
+                .any(|line| line.starts_with("  Why: ") && line.ends_with(&guidance))
+        );
+        let built = alerts(&report, 0).unwrap();
+        let dm = built
+            .iter()
+            .map(|alert| alert.render())
+            .find(|text| {
+                text.starts_with(&format!("LND {version} on this node is affected by {DNS}."))
+            })
+            .unwrap();
+        assert!(dm.contains(&format!("What to do:\n  > {guidance} ")));
+        assert!(!dm.contains("or later"));
+        assert!(dm.contains(concat!(
+            "Check the LND version and whether nobootstrap=true is set in lnd.conf. ",
+            "Update to 0.20.2-beta (0.20 line) or 0.21.1-beta (0.21 line) or newer. ",
+            "If you cannot update yet, set nobootstrap=true and restart, then remove it after updating if you rely on DNS seeds."
+        )));
     }
+}
+
+#[test]
+fn gossip_dm_keeps_single_fix_guidance() {
+    let report = scan_lnd_with_euid(&Fake::new("0.20.0-beta"), Some(1000)).unwrap();
+    let dm = alerts(&report, 0)
+        .unwrap()
+        .iter()
+        .map(|alert| alert.render())
+        .find(|text| {
+            text.starts_with(&format!(
+                "LND 0.20.0-beta on this node is affected by {GOSSIP}."
+            ))
+        })
+        .unwrap();
+    assert!(dm.contains("Update to 0.20.1-beta or later."));
+}
+
+#[test]
+fn fix_follows_the_deciding_event_in_a_range() {
+    let record = br#"{
+        "id": "x_test-1",
+        "modified": "2026-11-17T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"},
+            "ranges": [{"type": "SEMVER", "events": [
+                {"introduced": "0"}, {"fixed": "0.20.2-beta"},
+                {"introduced": "0.21.0-beta"}, {"fixed": "0.21.1-beta"}
+            ]}]
+        }]
+    }"#;
+    let report =
+        scan_lnd_with_corpus(&Fake::new("0.21.0-beta"), Some(1000), &[("test", record)]).unwrap();
+    assert!(
+        matches!(report.findings(), [Finding::AffectedVersion(details)]
+        if details.fixed() == ["0.21.1-beta"] && details.other_fixes() == ["0.20.2-beta"])
+    );
 }
 
 #[test]
@@ -128,6 +178,28 @@ fn a_different_lnd_package_key_is_undecided() {
         [Finding::Undecided(finding)]
         if finding.question() == "This advisory names LND in a way Guard Dog cannot match to its catalog entry. Is your LND version affected according to the advisory's own source?"
     ));
+}
+
+#[test]
+fn unrelated_package_keys_are_ignored() {
+    for ecosystem in ["GIT", "unknown"] {
+        let record = format!(
+            r#"{{
+            "id": "x_test-1",
+            "modified": "2026-11-17T00:00:00Z",
+            "affected": [{{"package": {{"ecosystem": "{ecosystem}", "name": "https://github.com/example/other"}}}}]
+        }}"#
+        );
+        let report = scan_lnd_with_corpus(
+            &Fake::new("0.21.0-beta"),
+            Some(1000),
+            &[("test", record.as_bytes())],
+        )
+        .unwrap();
+        assert!(report.findings().is_empty());
+        assert_eq!(report.records_checked(), 0);
+        assert_eq!(report.not_named(), 0);
+    }
 }
 
 #[test]

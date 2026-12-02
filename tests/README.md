@@ -623,14 +623,18 @@ Five tests:
 | `oversized_body_is_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A 64 KiB plus one byte body is refused. |
 | `oversized_head_is_refused` | `crates/gd-scan/tests/lnd_rest.rs` | An 8 KiB plus one byte head is refused. |
 | `stalled_body_times_out` | `crates/gd-scan/tests/lnd_rest.rs` | A peer that stalls after the head cannot hold the request for 11 seconds. |
+| `partial_body_does_not_reset_the_deadline` | `crates/gd-scan/tests/lnd_rest.rs` | A peer sends half the body after six seconds and stalls. The whole request still times out within 11 seconds. |
 | `non_loopback_is_refused_first` | `crates/gd-scan/tests/lnd_rest.rs` | A non-loopback address fails before credential checks. |
 | `wider_macaroon_is_refused_before_the_certificate` | `crates/gd-scan/tests/lnd_rest.rs` | A macaroon with extra read permissions is refused before the certificate check. |
 | `hex_and_binary_macaroons_are_accepted` | `crates/gd-scan/tests/lnd_rest.rs` | The same narrow credential works in both formats, and mapped IPv4 loopback is accepted. |
 | `two_certificates_are_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A PEM file containing two certificates is refused. |
 | `close_delimited_body_requires_tls_close_notify` | `crates/gd-scan/tests/lnd_rest.rs` | Closing TCP alone cannot terminate a close-delimited TLS body. |
 | `corpus_matches_the_hand_computed_sets` | `crates/gd-scan/tests/lnd_check.rs` | The six installed versions give the exact expected advisory sets and counts. |
-| `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | The DNS finding, report and alert use the fixed release for the affected range. |
+| `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | Both DNS release lines get their own fix in the report and DM. The DM keeps the whole playbook and avoids "or later". |
+| `gossip_dm_keeps_single_fix_guidance` | `crates/gd-scan/tests/lnd_check.rs` | The gossip-stall DM still says to update to 0.20.1-beta or later. |
+| `fix_follows_the_deciding_event_in_a_range` | `crates/gd-scan/tests/lnd_check.rs` | In a range with two release lines, the deciding event selects the second fix and keeps the first as another fix. |
 | `a_different_lnd_package_key_is_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An LND Git package with a different key is counted and reported as undecided. |
+| `unrelated_package_keys_are_ignored` | `crates/gd-scan/tests/lnd_check.rs` | Another product is ignored with either a Git key or an unreadable key. |
 | `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report says so. |
 | `root_check_reads_the_os_and_refuses_uid_zero` | `crates/gd-scan/tests/lnd_check.rs` | The real Unix user passes when unprivileged, and injected uid zero gets the privilege fix text. |
 | `identity_mismatch_stops_before_version` | `crates/gd-scan/tests/lnd_check.rs` | An unexpected state prevents the version request. |

@@ -1,4 +1,4 @@
-use crate::{ScanError, lnd::LndSource, refuse_root};
+use crate::{ScanError, refuse_root};
 use gd_core::{Untrusted, privilege::macaroon};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -144,7 +144,14 @@ impl LndRest {
         })
     }
 
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
     /// Makes one fixed read request and returns the bounded reply as outside text.
+    /// The request string holding the macaroon is wiped after writing. Copies
+    /// in rustls's buffers are not wiped. Reading them requires access to Guard
+    /// Dog's memory.
     pub fn get(&self, call: LndCall) -> Result<Untrusted<String>, ScanError> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let tcp = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT)
@@ -185,9 +192,10 @@ impl LndRest {
     }
 }
 
-impl LndSource for LndRest {
+#[cfg(feature = "test-support")]
+impl crate::lnd::LndSource for LndRest {
     fn addr(&self) -> SocketAddr {
-        self.addr
+        self.addr()
     }
 
     fn get(&self, call: LndCall) -> Result<Untrusted<String>, ScanError> {

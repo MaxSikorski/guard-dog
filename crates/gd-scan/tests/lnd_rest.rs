@@ -314,6 +314,41 @@ fn stalled_body_times_out() {
 }
 
 #[test]
+fn partial_body_does_not_reset_the_deadline() {
+    let key = cert();
+    let listener = listener();
+    let rest = LndRest::new(
+        listener.local_addr().unwrap(),
+        key.cert.pem().as_bytes(),
+        &narrow(),
+    )
+    .unwrap();
+    let cfg = config(&key);
+    let (release, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        assert!(request(&mut tls).is_ok());
+        assert!(
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                .is_ok()
+        );
+        assert!(tls.flush().is_ok());
+        thread::sleep(Duration::from_secs(6));
+        assert!(tls.write_all(b"{").is_ok());
+        assert!(tls.flush().is_ok());
+        let _ = wait.recv_timeout(Duration::from_secs(12));
+    });
+    let start = Instant::now();
+    let result = rest.get(LndCall::State);
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    server.join().unwrap();
+    assert!(matches!(result, Err(ScanError::Timeout)));
+    assert!(elapsed < Duration::from_secs(11));
+}
+
+#[test]
 fn non_loopback_is_refused_first() {
     assert!(matches!(
         LndRest::new("192.0.2.1:8080".parse().unwrap(), b"", b""),
