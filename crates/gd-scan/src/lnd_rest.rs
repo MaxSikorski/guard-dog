@@ -1,4 +1,4 @@
-use crate::{ScanError, lnd::LndSource};
+use crate::{ScanError, lnd::LndSource, refuse_root};
 use gd_core::{Untrusted, privilege::macaroon};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -76,12 +76,13 @@ impl fmt::Debug for LndRest {
 }
 
 impl LndRest {
-    /// Checks the address, macaroon and certificate in order without connecting.
+    /// Checks privileges, address, macaroon and certificate without connecting.
     pub fn new(
         addr: SocketAddr,
         tls_cert_pem: &[u8],
         macaroon_file: &[u8],
     ) -> Result<Self, ScanError> {
+        refuse_root()?;
         if !loopback(addr) {
             return Err(ScanError::NotLoopback);
         }
@@ -89,8 +90,9 @@ impl LndRest {
         Self::from_checked_macaroon(addr, tls_cert_pem, macaroon)
     }
 
-    /// Reads and validates the two local credential files under their size caps.
+    /// Checks privileges and reads the two local credential files under their size caps.
     pub fn from_files(addr: SocketAddr, cert: &Path, macaroon: &Path) -> Result<Self, ScanError> {
+        refuse_root()?;
         if !loopback(addr) {
             return Err(ScanError::NotLoopback);
         }
@@ -134,6 +136,7 @@ impl LndRest {
             .with_no_client_auth();
         tls.resumption = rustls::client::Resumption::disabled();
         tls.enable_sni = false;
+        tls.require_ems = true;
         Ok(Self {
             addr,
             tls: Arc::new(tls),

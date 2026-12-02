@@ -3,12 +3,15 @@
 
 use gd_scan::{
     ScanError,
-    lnd::{LndSource, scan_lnd},
+    lnd::scan_lnd,
     lnd_rest::{LndCall, LndRest},
 };
-use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use rustls_pki_types::PrivatePkcs8KeyDer;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, CertifiedKey, IsCa, KeyPair,
+    generate_simple_self_signed,
+};
+use rustls::{ServerConfig, ServerConnection, StreamOwned, SupportedProtocolVersion};
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -43,13 +46,27 @@ fn cert() -> CertifiedKey<rcgen::KeyPair> {
 }
 
 fn config(key: &CertifiedKey<rcgen::KeyPair>) -> Arc<ServerConfig> {
+    config_with(
+        key,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+        None,
+    )
+}
+
+fn config_with(
+    key: &CertifiedKey<rcgen::KeyPair>,
+    versions: &[&'static SupportedProtocolVersion],
+    intermediate: Option<CertificateDer<'static>>,
+) -> Arc<ServerConfig> {
+    let mut chain = vec![key.cert.der().clone()];
+    chain.extend(intermediate);
     Arc::new(
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![key.cert.der().clone()],
+                chain,
                 PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
             )
             .unwrap(),
@@ -125,6 +142,10 @@ fn pinned_certificate_and_content_length_are_accepted() {
 fn a_different_certificate_receives_no_request() {
     let key = cert();
     let pin = cert();
+    refuses_pin(config(&key), &pin);
+}
+
+fn refuses_pin(cfg: Arc<ServerConfig>, pin: &CertifiedKey<rcgen::KeyPair>) {
     let listener = listener();
     let rest = LndRest::new(
         listener.local_addr().unwrap(),
@@ -132,7 +153,6 @@ fn a_different_certificate_receives_no_request() {
         &narrow(),
     )
     .unwrap();
-    let cfg = config(&key);
     let server = thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -142,6 +162,57 @@ fn a_different_certificate_receives_no_request() {
     });
     assert!(matches!(rest.get(LndCall::Version), Err(ScanError::Tls)));
     server.join().unwrap();
+}
+
+#[test]
+fn pinned_certificate_works_with_tls12_only() {
+    let key = cert();
+    let cfg = config_with(&key, &[&rustls::version::TLS12], None);
+    let listener = listener();
+    let rest = LndRest::new(
+        listener.local_addr().unwrap(),
+        key.cert.pem().as_bytes(),
+        &narrow(),
+    )
+    .unwrap();
+    let body = r#"{"state":"SERVER_ACTIVE"}"#;
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        assert!(request(&mut tls).is_ok());
+        assert!(tls.write_all(&content_length(body)).is_ok());
+    });
+    assert!(rest.get(LndCall::State).unwrap().expose_untrusted() == body);
+    server.join().unwrap();
+}
+
+#[test]
+fn wrong_certificate_is_refused_with_tls12_only() {
+    let cfg = config_with(&cert(), &[&rustls::version::TLS12], None);
+    refuses_pin(cfg, &cert());
+}
+
+#[test]
+fn pinned_leaf_with_an_intermediate_is_refused() {
+    let mut root = CertificateParams::new(vec!["root.invalid".to_owned()]).unwrap();
+    root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = CertifiedIssuer::self_signed(root, KeyPair::generate().unwrap()).unwrap();
+    let mut intermediate = CertificateParams::new(vec!["issuer.invalid".to_owned()]).unwrap();
+    intermediate.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    let intermediate =
+        CertifiedIssuer::signed_by(intermediate, KeyPair::generate().unwrap(), &root).unwrap();
+    let signing_key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["leaf.invalid".to_owned()])
+        .unwrap()
+        .signed_by(&signing_key, &intermediate)
+        .unwrap();
+    let key = CertifiedKey { cert, signing_key };
+    let cfg = config_with(
+        &key,
+        &[&rustls::version::TLS13],
+        Some(intermediate.der().clone()),
+    );
+    refuses_pin(cfg, &key);
 }
 
 #[test]
@@ -180,8 +251,8 @@ fn a_scan_sends_only_the_three_fixed_requests() {
         listener.set_nonblocking(true).unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     });
-    let report = scan_lnd(&rest as &dyn LndSource, Some(1000)).unwrap();
-    assert_eq!(report.records_checked, 5);
+    let report = scan_lnd(&rest).unwrap();
+    assert_eq!(report.records_checked(), 5);
     server.join().unwrap();
 }
 

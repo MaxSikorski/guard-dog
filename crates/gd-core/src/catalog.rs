@@ -772,18 +772,32 @@ fn reply_field<'a>(mut current: &'a JsonValue, field: &str) -> Option<&'a str> {
 
 /// Reads a string field from a whole reply for scanners, with the same bounds
 /// as [`Entry::identify_and_read_reply`]. One- and two-digit path parts index
-/// arrays. Other parts name object members.
+/// arrays without leading zeroes. Other parts name object members.
 pub fn reply_document_field(document: &Untrusted<String>, path: &str) -> Option<Untrusted<String>> {
     let parsed = parse_reply(document.expose_untrusted())?;
-    let mut current = &parsed;
+    let value = reply_document_value(&parsed, path)?;
+    Some(Untrusted::new(value.as_str()?.to_owned()))
+}
+
+/// Counts the entries in an array at a path in a bounded whole reply.
+/// Uses the same path rules as [`reply_document_field`].
+pub fn reply_document_array_len(document: &Untrusted<String>, path: &str) -> Option<usize> {
+    let parsed = parse_reply(document.expose_untrusted())?;
+    Some(reply_document_value(&parsed, path)?.as_array()?.len())
+}
+
+fn reply_document_value<'a>(mut current: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
     for part in path.split('.') {
         current = if (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) {
+            if part.len() > 1 && part.starts_with('0') {
+                return None;
+            }
             current.as_array()?.get(part.parse::<usize>().ok()?)?
         } else {
             current.as_object()?.get(part)?
         };
     }
-    Some(Untrusted::new(current.as_str()?.to_owned()))
+    Some(current)
 }
 
 /// Field extraction for the recorded-reply judge.
@@ -4402,6 +4416,34 @@ mod tests {
     fn document_field_rejects_out_of_range_indexes() {
         let doc = Untrusted::new(r#"{"chains":[{"network":"signet"}]}"#.to_owned());
         assert!(reply_document_field(&doc, "chains.1.network").is_none());
+    }
+
+    #[test]
+    fn document_array_len_reads_only_arrays() {
+        let doc = Untrusted::new(r#"{"chains":[{"networks":["signet",null]},[]]}"#.to_owned());
+        assert_eq!(reply_document_array_len(&doc, "chains"), Some(2));
+        assert_eq!(reply_document_array_len(&doc, "chains.0.networks"), Some(2));
+        assert_eq!(reply_document_array_len(&doc, "chains.1"), Some(0));
+        for path in ["chains.0", "chains.0.networks.0", "chains.2", "missing"] {
+            assert_eq!(reply_document_array_len(&doc, path), None);
+        }
+        let duplicate = Untrusted::new(r#"{"chains":[],"chains":[null]}"#.to_owned());
+        assert_eq!(reply_document_array_len(&duplicate, "chains"), None);
+    }
+
+    #[test]
+    fn document_paths_reject_indexes_with_leading_zeroes() {
+        let doc = Untrusted::new(
+            r#"{"chains":[{"network":"signet","items":[]},{"network":"regtest","items":[]}]}"#
+                .to_owned(),
+        );
+        for index in ["00", "01"] {
+            assert!(reply_document_field(&doc, &format!("chains.{index}.network")).is_none());
+            assert_eq!(
+                reply_document_array_len(&doc, &format!("chains.{index}.items")),
+                None
+            );
+        }
     }
 
     #[test]

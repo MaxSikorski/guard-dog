@@ -56,8 +56,9 @@ fn scan(version: &'static str) -> Output {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let scratch = Scratch(root().join(&relative));
-    fs::create_dir(&scratch.0).unwrap();
+    let path = root().join(&relative);
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
     fs::write(scratch.0.join("tls.cert"), generated.cert.pem()).unwrap();
     let id = b"\x03\x0a\x10FAKE-NONCE-01234\x12\x04fake\x1a\x0c\x0a\x04info\x12\x04read";
     let mut macaroon = vec![2, 2, id.len() as u8];
@@ -145,6 +146,42 @@ fn clap_refuses_a_hostname() {
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("invalid socket address")
+            .contains("one of the values given is not valid")
     );
+}
+
+#[test]
+fn parse_errors_do_not_echo_arguments() {
+    for (extra, canary, expected) in [
+        (
+            Some("--lnd-rest"),
+            "scan-review-canary-1",
+            "guard-dog: one of the values given is not valid (an address must be like 127.0.0.1:8080). Run guard-dog scan --help.",
+        ),
+        (
+            None,
+            "scan-review-canary-2",
+            "guard-dog: an argument was not recognised. Run guard-dog --help.",
+        ),
+    ] {
+        let out = binary()
+            .args(["scan", "--lnd"])
+            .args(extra)
+            .arg(canary)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(canary));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(canary));
+        assert!(String::from_utf8_lossy(&out.stderr).trim_end() == expected);
+    }
+}
+
+#[test]
+fn help_and_version_exit_zero() {
+    for (flag, text) in [("--help", "Usage: guard-dog"), ("--version", "guard-dog ")] {
+        let out = binary().arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(text));
+    }
 }

@@ -608,9 +608,14 @@ Five tests:
 | `document_field_rejects_oversized_documents` | `crates/gd-core/src/catalog.rs` | A 65 KiB reply is refused. |
 | `document_field_rejects_depth_33` | `crates/gd-core/src/catalog.rs` | Excessive nesting invalidates the reply even outside the requested path. |
 | `document_field_rejects_non_string_values` | `crates/gd-core/src/catalog.rs` | A non-string leaf supplies no value. |
-| `pi_relay_matches_the_lab_image_and_address` | `crates/gd-core/tests/lab_compose.rs` | Both Compose files pin the same strfry image digest and network address. |
+| `document_array_len_reads_only_arrays` | `crates/gd-core/src/catalog.rs` | Counts arrays at valid paths and refuses other values, absent paths and duplicate members. |
+| `document_paths_reject_indexes_with_leading_zeroes` | `crates/gd-core/src/catalog.rs` | Both reply helpers reject array indexes written with leading zeroes. |
+| `pi_relay_matches_the_lab_image_and_address` | `crates/gd-core/tests/lab_compose.rs` | Both Compose files pin the same strfry image digest and network address, and the Pi uses the image's database folder. |
 | `pinned_certificate_and_content_length_are_accepted` | `crates/gd-scan/tests/lnd_rest.rs` | The exact certificate and a complete length-framed body work without a hostname match or TLS close alert. |
 | `a_different_certificate_receives_no_request` | `crates/gd-scan/tests/lnd_rest.rs` | The client sends no HTTP bytes after refusing a different self-signed certificate. |
+| `pinned_certificate_works_with_tls12_only` | `crates/gd-scan/tests/lnd_rest.rs` | A pinned server limited to TLS 1.2 can serve a state reply. |
+| `wrong_certificate_is_refused_with_tls12_only` | `crates/gd-scan/tests/lnd_rest.rs` | A different TLS 1.2 certificate is refused before the authenticated request. |
+| `pinned_leaf_with_an_intermediate_is_refused` | `crates/gd-scan/tests/lnd_rest.rs` | The pinned leaf is refused when the server sends an extra certificate. |
 | `a_scan_sends_only_the_three_fixed_requests` | `crates/gd-scan/tests/lnd_rest.rs` | The state request carries no credential, and only the fixed version and chain requests send the narrow macaroon. |
 | `status_error_omits_the_body` | `crates/gd-scan/tests/lnd_rest.rs` | A 500 response surfaces only its status code. |
 | `chunks_allow_an_extension_and_a_trailer` | `crates/gd-scan/tests/lnd_rest.rs` | Chunk extensions and trailers do not become part of the decoded body. |
@@ -624,12 +629,17 @@ Five tests:
 | `two_certificates_are_refused` | `crates/gd-scan/tests/lnd_rest.rs` | A PEM file containing two certificates is refused. |
 | `close_delimited_body_requires_tls_close_notify` | `crates/gd-scan/tests/lnd_rest.rs` | Closing TCP alone cannot terminate a close-delimited TLS body. |
 | `corpus_matches_the_hand_computed_sets` | `crates/gd-scan/tests/lnd_check.rs` | The six installed versions give the exact expected advisory sets and counts. |
+| `dns_fix_comes_from_the_deciding_range` | `crates/gd-scan/tests/lnd_check.rs` | The DNS finding, report and alert use the fixed release for the affected range. |
+| `a_different_lnd_package_key_is_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An LND Git package with a different key is counted and reported as undecided. |
+| `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report says so. |
+| `root_check_reads_the_os_and_refuses_uid_zero` | `crates/gd-scan/tests/lnd_check.rs` | The real Unix user passes when unprivileged, and injected uid zero gets the privilege fix text. |
 | `identity_mismatch_stops_before_version` | `crates/gd-scan/tests/lnd_check.rs` | An unexpected state prevents the version request. |
 | `unreadable_version_leaves_every_lnd_record_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An unknown version yields the evaluator's question for each LND advisory. |
-| `two_chains_are_unknown` | `crates/gd-scan/tests/lnd_check.rs` | A reply containing signet and mainnet yields an unknown chain. |
+| `two_chains_are_unknown` | `crates/gd-scan/tests/lnd_check.rs` | A reply containing signet and an empty second entry yields an unknown chain. |
+| `no_chains_are_unknown` | `crates/gd-scan/tests/lnd_check.rs` | An empty chain array yields an unknown chain. |
 | `catalog_methods_and_rest_paths_stay_pinned` | `crates/gd-scan/tests/lnd_check.rs` | The two hard-coded REST paths correspond to the embedded catalog's gRPC methods. |
 | `embedded_corpus_matches_the_directory` | `crates/gd-scan/tests/lnd_check.rs` | The compiled-in list has the same names and bytes as the corpus directory. |
-| `reports_never_promise_safety` | `crates/gd-scan/tests/lnd_check.rs` | Every tested report avoids the forbidden terms outside the two fixed exceptions. |
+| `reports_never_promise_safety` | `crates/gd-scan/tests/lnd_check.rs` | Every tested report avoids the forbidden terms outside quoted summaries and the two fixed exceptions. |
 | `signet_findings_become_two_alerts` | `crates/gd-scan/tests/notify_alerts.rs` | Both findings become affected signet alerts with three bounded blind spots. |
 | `mainnet_is_refused_before_the_key_store` | `crates/gd-scan/tests/notify_alerts.rs` | A mainnet refusal leaves the missing state directory untouched. |
 | `signet_reaches_the_unsupported_platform_error` | `crates/gd-scan/tests/notify_alerts.rs` | A signet send reports the key-store restriction on non-Linux systems. |
@@ -637,3 +647,5 @@ Five tests:
 | `scan_without_findings_exits_zero` | `crates/guard-dog/tests/scan_cli.rs` | The real binary reports no named advisory for the fixture version and exits 0. |
 | `missing_macaroon_prints_the_bake_command` | `crates/guard-dog/tests/scan_cli.rs` | The real binary prints the exact bake command and exits 2. |
 | `clap_refuses_a_hostname` | `crates/guard-dog/tests/scan_cli.rs` | The address parser refuses a DNS name and exits 2. |
+| `parse_errors_do_not_echo_arguments` | `crates/guard-dog/tests/scan_cli.rs` | An invalid address and unexpected positional argument exit 2 without echoing their values. |
+| `help_and_version_exit_zero` | `crates/guard-dog/tests/scan_cli.rs` | Help and version keep their output and exit 0. |

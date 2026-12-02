@@ -84,8 +84,7 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-/// Gets the effective user id from the operating system, when supported.
-pub fn effective_uid() -> Option<u32> {
+fn effective_uid() -> Option<u32> {
     #[cfg(unix)]
     {
         Some(rustix::process::geteuid().as_raw())
@@ -94,4 +93,25 @@ pub fn effective_uid() -> Option<u32> {
     {
         None
     }
+}
+
+/// Refuses to run as root on systems where Guard Dog can read the effective user id.
+pub fn refuse_root() -> Result<(), ScanError> {
+    check_euid(effective_uid())
+}
+
+/// Tests the root check with a supplied effective user id. For tests only.
+#[cfg(feature = "test-support")]
+pub fn refuse_root_with_euid(euid: Option<u32>) -> Result<(), ScanError> {
+    check_euid(euid)
+}
+
+fn check_euid(euid: Option<u32>) -> Result<(), ScanError> {
+    if let Some(uid) = euid
+        && let Err(refusals) = privilege::check(&privilege::ProcessFacts::new(uid))
+        && let Some(refusal) = refusals.into_iter().next()
+    {
+        return Err(ScanError::Privilege(refusal));
+    }
+    Ok(())
 }

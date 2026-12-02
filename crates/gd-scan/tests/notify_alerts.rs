@@ -4,7 +4,7 @@
 use gd_core::Untrusted;
 use gd_scan::{
     ScanError,
-    lnd::{LndSource, scan_lnd},
+    lnd::{LndSource, scan_lnd_with_euid},
     lnd_rest::LndCall,
     notify::{Chain, alerts, send},
 };
@@ -31,8 +31,8 @@ impl LndSource for Fake {
 
 #[test]
 fn signet_findings_become_two_alerts() {
-    let report = scan_lnd(&Fake("signet"), None).unwrap();
-    let alerts = alerts(&report, 0);
+    let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
+    let alerts = alerts(&report, 0).unwrap();
     assert_eq!(alerts.len(), 2);
     for alert in alerts {
         assert_eq!(alert.chain(), Chain::Signet);
@@ -52,7 +52,7 @@ fn mainnet_is_refused_before_the_key_store() {
     let dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("absent-state-{}", std::process::id()));
     assert!(!dir.exists());
-    let report = scan_lnd(&Fake("mainnet"), None).unwrap();
+    let report = scan_lnd_with_euid(&Fake("mainnet"), None).unwrap();
     assert!(matches!(
         send(&report, "unused", &dir),
         Err(ScanError::NotifyRefused)
@@ -69,7 +69,7 @@ fn signet_reaches_the_unsupported_platform_error() {
     )
     .unwrap();
     let recipient = gd_notify::encoding::npub_encode(&public);
-    let report = scan_lnd(&Fake("signet"), None).unwrap();
+    let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
     assert!(matches!(
         send(&report, &recipient, Path::new("unused")),
         Err(ScanError::Notify(

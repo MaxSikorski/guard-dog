@@ -7,9 +7,9 @@ use gd_core::{
 };
 use gd_scan::{
     ScanError,
-    lnd::{Finding, LndSource, scan_lnd},
+    lnd::{Finding, LndSource, scan_lnd_with_corpus, scan_lnd_with_euid},
     lnd_rest::{CATALOG_REST_PATHS, LndCall},
-    notify::Chain,
+    notify::{Chain, alerts},
     report::render,
 };
 use std::{cell::RefCell, fs, net::SocketAddr, path::Path};
@@ -66,14 +66,14 @@ const CASES: &[(&str, &[&str])] = &[
 fn corpus_matches_the_hand_computed_sets() {
     for &(version, expected) in CASES {
         let fake = Fake::new(version);
-        let report = scan_lnd(&fake, Some(1000)).unwrap();
-        assert!(report.version.as_deref() == Some(version));
-        assert_eq!(report.chain, Chain::Signet);
-        assert_eq!(report.records_checked, 5);
-        assert_eq!(report.corpus_size, 23);
-        assert_eq!(report.not_named, 5 - expected.len());
-        assert_eq!(report.findings.len(), expected.len());
-        assert!(report.findings.iter().zip(expected).all(|(f, expected)|
+        let report = scan_lnd_with_euid(&fake, Some(1000)).unwrap();
+        assert!(report.version() == Some(version));
+        assert_eq!(report.chain(), Chain::Signet);
+        assert_eq!(report.records_checked(), 5);
+        assert_eq!(report.corpus_size(), 23);
+        assert_eq!(report.not_named(), 5 - expected.len());
+        assert_eq!(report.findings().len(), expected.len());
+        assert!(report.findings().iter().zip(expected).all(|(f, expected)|
             matches!(f, Finding::AffectedVersion(details) if details.id() == *expected)));
         assert_eq!(
             *fake.calls.borrow(),
@@ -88,25 +88,105 @@ fn corpus_matches_the_hand_computed_sets() {
 }
 
 #[test]
+fn dns_fix_comes_from_the_deciding_range() {
+    for (version, fixed) in [
+        ("0.21.0-beta", "0.21.1-beta"),
+        ("0.20.0-beta", "0.20.2-beta"),
+    ] {
+        let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
+        let dns = report
+            .findings()
+            .iter()
+            .find(|finding| finding.details().id() == DNS)
+            .unwrap();
+        assert!(dns.details().fixed() == [fixed]);
+        if version == "0.21.0-beta" {
+            assert!(render(&report).contains("Fixed in 0.21.1-beta."));
+            let built = alerts(&report, 0).unwrap();
+            let [alert] = built.as_slice() else {
+                panic!("expected one alert");
+            };
+            let dm = alert.render();
+            assert!(dm.contains("0.21.1-beta"));
+            assert!(!dm.contains("0.20.2-beta"));
+        }
+    }
+}
+
+#[test]
+fn a_different_lnd_package_key_is_undecided() {
+    let record = br#"{
+        "id": "x_test-1",
+        "modified": "2026-11-17T00:00:00Z",
+        "affected": [{"package": {"ecosystem": "GIT", "name": "https://github.com/lightningnetwork/lnd"}}]
+    }"#;
+    let report =
+        scan_lnd_with_corpus(&Fake::new("0.21.0-beta"), Some(1000), &[("test", record)]).unwrap();
+    assert_eq!(report.records_checked(), 1);
+    assert!(matches!(
+        report.findings(),
+        [Finding::Undecided(finding)]
+        if finding.question() == "This advisory names LND in a way Guard Dog cannot match to its catalog entry. Is your LND version affected according to the advisory's own source?"
+    ));
+}
+
+#[test]
+fn a_listed_version_without_a_fix_has_its_own_guidance() {
+    let record = br#"{
+        "id": "x_test-1",
+        "modified": "2026-11-17T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "Go", "name": "github.com/lightningnetwork/lnd"},
+            "versions": ["0.21.0-beta"],
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.20.2-beta"}]}]
+        }]
+    }"#;
+    let report =
+        scan_lnd_with_corpus(&Fake::new("0.21.0-beta"), Some(1000), &[("test", record)]).unwrap();
+    assert!(
+        matches!(report.findings(), [Finding::AffectedVersion(details)] if details.fixed().is_empty())
+    );
+    assert!(
+        render(&report)
+            .contains("What to do: read the advisory; it names no fixed release for this version.")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn root_check_reads_the_os_and_refuses_uid_zero() {
+    use gd_scan::{refuse_root, refuse_root_with_euid};
+
+    assert!(refuse_root().is_ok());
+    let refusal = refuse_root_with_euid(Some(0)).unwrap_err();
+    let expected = gd_core::privilege::Refusal::RunningAsRoot;
+    assert!(matches!(&refusal, ScanError::Privilege(reason) if *reason == expected));
+    assert!(refusal.to_string() == expected.to_string());
+}
+
+#[test]
 fn identity_mismatch_stops_before_version() {
     let fake = Fake {
         state: "BANANA",
         ..Fake::new("0.20.0-beta")
     };
-    assert!(matches!(scan_lnd(&fake, None), Err(ScanError::NotLnd(_))));
+    assert!(matches!(
+        scan_lnd_with_euid(&fake, None),
+        Err(ScanError::NotLnd(_))
+    ));
     assert_eq!(*fake.calls.borrow(), [LndCall::State]);
 }
 
 #[test]
 fn unreadable_version_leaves_every_lnd_record_undecided() {
-    let report = scan_lnd(&Fake::new("0.20.0-beta commit=x"), None).unwrap();
-    assert!(report.version.is_none());
+    let report = scan_lnd_with_euid(&Fake::new("0.20.0-beta commit=x"), None).unwrap();
+    assert!(report.version().is_none());
     assert!(!report.has_affected_version());
-    assert_eq!(report.findings.len(), 5);
-    assert_eq!(report.not_named, 0);
-    assert!(report.findings.iter().all(|f| matches!(
-        f, Finding::Undecided(_, q)
-        if q == "Which version is installed? Guard Dog could not read it from the system."
+    assert_eq!(report.findings().len(), 5);
+    assert_eq!(report.not_named(), 0);
+    assert!(report.findings().iter().all(|f| matches!(
+        f, Finding::Undecided(finding)
+        if finding.question() == "Which version is installed? Guard Dog could not read it from the system."
     )));
     assert!(
         render(&report).contains("Could not tell whether Guard Dog runs as root on this system.")
@@ -115,14 +195,29 @@ fn unreadable_version_leaves_every_lnd_record_undecided() {
 
 fn two_chains() -> Fake {
     Fake {
-        info: r#"{"chains":[{"chain":"bitcoin","network":"signet"},{"chain":"bitcoin","network":"mainnet"}]}"#,
+        info: r#"{"chains":[{"chain":"bitcoin","network":"signet"},{}]}"#,
         ..Fake::new("0.20.0-beta")
     }
 }
 
 #[test]
 fn two_chains_are_unknown() {
-    assert_eq!(scan_lnd(&two_chains(), None).unwrap().chain, Chain::Unknown);
+    assert_eq!(
+        scan_lnd_with_euid(&two_chains(), None).unwrap().chain(),
+        Chain::Unknown
+    );
+}
+
+#[test]
+fn no_chains_are_unknown() {
+    let fake = Fake {
+        info: r#"{"chains":[]}"#,
+        ..Fake::new("0.20.0-beta")
+    };
+    assert_eq!(
+        scan_lnd_with_euid(&fake, None).unwrap().chain(),
+        Chain::Unknown
+    );
 }
 
 #[test]
@@ -173,19 +268,25 @@ fn reports_never_promise_safety() {
         .collect();
     fakes.extend([Fake::new("0.20.0-beta commit=x"), two_chains()]);
     for fake in fakes {
-        let output = render(&scan_lnd(&fake, None).unwrap());
+        let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
         let mut text = String::new();
-        for line in output.lines() {
+        let mut lines = output.lines();
+        while let Some(line) = lines.next() {
             if line == "No known issues is not the same as secure." {
                 continue;
             }
             if let Some((prefix, rest)) = line.split_once(". That is not a promise that this version is safe: the list is small and only knows what is in it.")
-                && rest.is_empty() && prefix.contains(" other LND advisories in the list do not name ") {
+                && rest.is_empty() && (prefix.contains(" other LND advisories in the list do not name ")
+                    || prefix.contains(" other LND advisory in the list does not name ")) {
                 text.push_str(prefix);
             } else {
                 text.push_str(line);
             }
             text.push('\n');
+            if line.starts_with("AFFECTED VERSION: ") || line.starts_with("COULD NOT DECIDE: ") {
+                // The next line is the quoted advisory summary.
+                assert!(lines.next().is_some());
+            }
         }
         let text = text.to_ascii_lowercase();
         for phrase in ["not affected", "no vulnerabilities", "all clear"] {

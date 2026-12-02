@@ -10,12 +10,9 @@ fn quote(text: &Untrusted<impl AsRef<str>>) -> String {
 /// Renders what the scan found and what it could not check.
 pub fn render(report: &LndReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Guard Dog scan: LND at {}", report.addr);
+    let _ = writeln!(out, "Guard Dog scan: LND at {}", report.addr());
     out.push_str("  Proved it is LND with the catalog's identity check (its state call).\n");
-    let version = report
-        .version
-        .as_ref()
-        .map(|value| quote(&Untrusted::new(value)));
+    let version = report.version().map(|value| quote(&Untrusted::new(value)));
     if let Some(version) = &version {
         let _ = writeln!(
             out,
@@ -24,7 +21,7 @@ pub fn render(report: &LndReport) -> String {
     } else {
         out.push_str("  Version: Guard Dog could not read it from LND's own version call.\n");
     }
-    let chain = match report.chain {
+    let chain = match report.chain() {
         Chain::Mainnet => "mainnet",
         Chain::Testnet => "testnet",
         Chain::Signet => "signet",
@@ -35,13 +32,14 @@ pub fn render(report: &LndReport) -> String {
     let _ = writeln!(
         out,
         "  Checked against {} LND advisories in Guard Dog's built-in list ({} records, a fixed snapshot).",
-        report.records_checked, report.corpus_size
+        report.records_checked(),
+        report.corpus_size()
     );
 
-    for finding in &report.findings {
+    for finding in report.findings() {
         let details = finding.details();
         let id = quote(&Untrusted::new(details.id()));
-        let summary = quote(&details.summary);
+        let summary = quote(details.summary());
         match finding {
             Finding::AffectedVersion(_) => {
                 let _ = writeln!(out, "\nAFFECTED VERSION: {id}\n  {summary}");
@@ -50,14 +48,19 @@ pub fn render(report: &LndReport) -> String {
                     out,
                     "  Why: LND {version} is inside the version range this advisory lists."
                 );
-                if !details.fixed.is_empty() {
-                    let fixed = quote(&Untrusted::new(details.fixed.join(" or ")));
+                if !details.fixed().is_empty() {
+                    let fixed = quote(&Untrusted::new(details.fixed().join(" or ")));
                     let _ = write!(out, " Fixed in {fixed}.");
                 }
-                out.push_str("\n  Not checked: the advisory's other conditions (settings, exposure, add-ons). Read the advisory before acting.\n  What to do: update LND to a fixed release.\n");
+                out.push_str("\n  Not checked: the advisory's other conditions (settings, exposure, add-ons). Read the advisory before acting.\n");
+                if details.fixed().is_empty() {
+                    out.push_str("  What to do: read the advisory; it names no fixed release for this version.\n");
+                } else {
+                    out.push_str("  What to do: update LND to a fixed release.\n");
+                }
             }
-            Finding::Undecided(_, question) => {
-                let question = quote(&Untrusted::new(question));
+            Finding::Undecided(finding) => {
+                let question = quote(&Untrusted::new(finding.question()));
                 let _ = writeln!(
                     out,
                     "\nCOULD NOT DECIDE: {id}\n  {summary}\n  Question: {question}"
@@ -66,13 +69,13 @@ pub fn render(report: &LndReport) -> String {
         }
     }
     if let Some(version) = version {
-        if report.findings.is_empty() {
+        if report.findings().is_empty() {
             let _ = writeln!(
                 out,
                 "\nNo advisory in Guard Dog's list names LND {version}."
             );
-        } else if report.not_named > 0 {
-            let (noun, verb) = if report.not_named == 1 {
+        } else if report.not_named() > 0 {
+            let (noun, verb) = if report.not_named() == 1 {
                 ("advisory", "does")
             } else {
                 ("advisories", "do")
@@ -80,7 +83,7 @@ pub fn render(report: &LndReport) -> String {
             let _ = writeln!(
                 out,
                 "\n{} other LND {noun} in the list {verb} not name {version}. That is not a promise that this version is safe: the list is small and only knows what is in it.",
-                report.not_named
+                report.not_named()
             );
         }
     }
@@ -91,9 +94,9 @@ pub fn render(report: &LndReport) -> String {
     let _ = writeln!(
         out,
         "  - Guard Dog's advisory list is a fixed snapshot of {} records; anything newer is not in it.",
-        report.corpus_size
+        report.corpus_size()
     );
-    for spot in report.blind_spots.iter().skip(BLIND_SPOTS.len()) {
+    for spot in report.blind_spots().iter().skip(BLIND_SPOTS.len()) {
         let _ = writeln!(out, "  - {spot}");
     }
     out.push_str("\nNo known issues is not the same as secure.\n");

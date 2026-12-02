@@ -2,20 +2,19 @@
 //! replace the corpus evaluation here.
 
 use crate::{
-    ScanError, corpus_files,
+    ScanError, check_euid, corpus_files, effective_uid,
     lnd_rest::{CATALOG_REST_PATHS, LndCall},
 };
 use gd_advisories::{
-    Advisory, AffectedEntry, ChannelScheme, Event, PackageKey, SeverityKind, VersionEvidence,
+    Advisory, ChannelScheme, Event, Location, PackageKey, Place, SeverityKind, VersionEvidence,
     canonical_package, evaluate_channel_entry, parse_advisory,
 };
 use gd_core::{
     Untrusted,
     catalog::{
         self, Call, CallKind, EndpointKey, ReplyMatch, Scheme, Unreadable, VersionMatch,
-        reply_document_field,
+        reply_document_array_len, reply_document_field,
     },
-    privilege::{self, ProcessFacts},
 };
 use gd_notify::alert::{Chain, Severity};
 use std::net::SocketAddr;
@@ -34,14 +33,30 @@ pub enum Finding {
     /// The evaluator found the installed version in range.
     AffectedVersion(FindingDetails),
     /// The evaluator could not decide and gave a question for the user.
-    Undecided(FindingDetails, String),
+    Undecided(UndecidedFinding),
 }
 
 impl Finding {
-    pub(crate) fn details(&self) -> &FindingDetails {
+    /// Gives the advisory information behind this finding.
+    pub fn details(&self) -> &FindingDetails {
         match self {
-            Self::AffectedVersion(details) | Self::Undecided(details, _) => details,
+            Self::AffectedVersion(details) => details,
+            Self::Undecided(finding) => &finding.details,
         }
+    }
+}
+
+/// An advisory whose applicability could not be decided.
+#[derive(Debug)]
+pub struct UndecidedFinding {
+    details: FindingDetails,
+    question: String,
+}
+
+impl UndecidedFinding {
+    /// Gives the question that explains what still needs to be checked.
+    pub fn question(&self) -> &str {
+        &self.question
     }
 }
 
@@ -49,10 +64,10 @@ impl Finding {
 #[derive(Debug)]
 pub struct FindingDetails {
     id: String,
-    pub(crate) summary: Untrusted<String>,
-    pub(crate) playbook: Untrusted<String>,
-    pub(crate) fixed: Vec<String>,
-    pub(crate) severity: Severity,
+    summary: Untrusted<String>,
+    playbook: Untrusted<String>,
+    fixed: Vec<String>,
+    severity: Severity,
 }
 
 impl FindingDetails {
@@ -60,32 +75,88 @@ impl FindingDetails {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// Gives the advisory summary as outside text.
+    pub fn summary(&self) -> &Untrusted<String> {
+        &self.summary
+    }
+
+    /// Gives the advisory's suggested action as outside text.
+    pub fn playbook(&self) -> &Untrusted<String> {
+        &self.playbook
+    }
+
+    /// Gives the fixed versions from the range that decided the finding.
+    pub fn fixed(&self) -> &[String] {
+        &self.fixed
+    }
+
+    /// Gives the severity derived from the advisory's score.
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
 }
 
 /// The results and limits of one narrow version check.
 #[derive(Debug)]
 pub struct LndReport {
-    /// The address the replies came from.
-    pub addr: SocketAddr,
-    /// The installed version, if the catalog could read it.
-    pub version: Option<String>,
-    /// The network LND reported.
-    pub chain: Chain,
-    /// Advisories with a positive or undecided result.
-    pub findings: Vec<Finding>,
-    /// The applicable records with no affected entries and no unknowns.
-    pub not_named: usize,
-    /// The withdrawn records skipped in the built-in list.
-    pub withdrawn: usize,
-    /// The number of current LND advisories evaluated.
-    pub records_checked: usize,
-    /// The number of records in the built-in snapshot.
-    pub corpus_size: usize,
-    /// Fixed sentences describing the limits of this scan.
-    pub blind_spots: Vec<&'static str>,
+    addr: SocketAddr,
+    version: Option<String>,
+    chain: Chain,
+    findings: Vec<Finding>,
+    not_named: usize,
+    withdrawn: usize,
+    records_checked: usize,
+    corpus_size: usize,
+    blind_spots: Vec<&'static str>,
 }
 
 impl LndReport {
+    /// The address the replies came from.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The installed version, if the catalog could read it.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// The network LND reported.
+    pub fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// Advisories with a positive or undecided result.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// The applicable records with no affected entries and no unknowns.
+    pub fn not_named(&self) -> usize {
+        self.not_named
+    }
+
+    /// The withdrawn records skipped in the built-in list.
+    pub fn withdrawn(&self) -> usize {
+        self.withdrawn
+    }
+
+    /// The number of current LND advisories evaluated.
+    pub fn records_checked(&self) -> usize {
+        self.records_checked
+    }
+
+    /// The number of records in the built-in snapshot.
+    pub fn corpus_size(&self) -> usize {
+        self.corpus_size
+    }
+
+    /// Fixed sentences describing the limits of this scan.
+    pub fn blind_spots(&self) -> &[&'static str] {
+        &self.blind_spots
+    }
+
     /// Whether at least one advisory names the installed version.
     pub fn has_affected_version(&self) -> bool {
         self.findings
@@ -107,15 +178,34 @@ pub fn embedded_corpus() -> &'static [(&'static str, &'static [u8])] {
 
 /// Identifies a local LND endpoint, reads its version and chain, and checks
 /// its version against the built-in snapshot.
-pub fn scan_lnd(rest: &dyn LndSource, euid: Option<u32>) -> Result<LndReport, ScanError> {
+pub fn scan_lnd(rest: &dyn LndSource) -> Result<LndReport, ScanError> {
+    scan(rest, effective_uid(), embedded_corpus())
+}
+
+/// Runs the built-in scan with a supplied effective user id. For tests only.
+#[cfg(feature = "test-support")]
+pub fn scan_lnd_with_euid(rest: &dyn LndSource, euid: Option<u32>) -> Result<LndReport, ScanError> {
+    scan(rest, euid, embedded_corpus())
+}
+
+/// Runs the scan with a supplied effective user id and advisory records. For tests only.
+#[cfg(feature = "test-support")]
+pub fn scan_lnd_with_corpus(
+    rest: &dyn LndSource,
+    euid: Option<u32>,
+    corpus: &[(&str, &[u8])],
+) -> Result<LndReport, ScanError> {
+    scan(rest, euid, corpus)
+}
+
+fn scan(
+    rest: &dyn LndSource,
+    euid: Option<u32>,
+    corpus: &[(&str, &[u8])],
+) -> Result<LndReport, ScanError> {
+    check_euid(euid)?;
     let mut blind_spots = BLIND_SPOTS.to_vec();
-    if let Some(uid) = euid {
-        if let Err(refusals) = privilege::check(&ProcessFacts::new(uid))
-            && let Some(refusal) = refusals.into_iter().next()
-        {
-            return Err(ScanError::Privilege(refusal));
-        }
-    } else {
+    if euid.is_none() {
         blind_spots.push("Could not tell whether Guard Dog runs as root on this system.");
     }
 
@@ -166,10 +256,10 @@ pub fn scan_lnd(rest: &dyn LndSource, euid: Option<u32>) -> Result<LndReport, Sc
         not_named: 0,
         withdrawn: 0,
         records_checked: 0,
-        corpus_size: embedded_corpus().len(),
+        corpus_size: corpus.len(),
         blind_spots,
     };
-    for &(_, bytes) in embedded_corpus() {
+    for &(_, bytes) in corpus {
         let advisory = parse_advisory(bytes).map_err(|_| ScanError::Corpus)?;
         if advisory.is_withdrawn() {
             report.withdrawn += 1;
@@ -185,9 +275,9 @@ fn is_grpc_method(call: Option<&Call>, expected: &str) -> bool {
 }
 
 fn read_chain(reply: &Untrusted<String>) -> Chain {
-    if !reply_document_field(reply, "chains.0.chain")
-        .is_some_and(|v| v.expose_untrusted() == "bitcoin")
-        || reply_document_field(reply, "chains.1.chain").is_some()
+    if reply_document_array_len(reply, "chains") != Some(1)
+        || !reply_document_field(reply, "chains.0.chain")
+            .is_some_and(|v| v.expose_untrusted() == "bitcoin")
     {
         return Chain::Unknown;
     }
@@ -207,33 +297,53 @@ fn record_result(advisory: &Advisory, package: &PackageKey, report: &mut LndRepo
     let mut named = false;
     let mut affected = None;
     let mut undecided = None;
+    let mut unmatched = false;
     let scheme = ChannelScheme::beta();
     for (index, entry) in advisory.affected.iter().enumerate() {
         if entry.package.key.as_ref() != Ok(package) {
+            unmatched |= entry.package.key.is_err()
+                || entry
+                    .package
+                    .name
+                    .expose_untrusted()
+                    .to_ascii_lowercase()
+                    .contains("lightningnetwork/lnd");
             continue;
         }
         named = true;
         match evaluate_channel_entry(&scheme, advisory, index, report.version.as_deref()) {
-            VersionEvidence::InRange(_) if affected.is_none() => affected = Some(entry),
+            VersionEvidence::InRange(location) => {
+                affected = Some(location);
+                break;
+            }
             VersionEvidence::Unknown { question, .. } if undecided.is_none() => {
-                undecided = Some((entry, question));
+                undecided = Some(question);
             }
             _ => {}
         }
     }
-    if named {
-        report.records_checked += 1;
-        if let Some(entry) = affected {
-            report
-                .findings
-                .push(Finding::AffectedVersion(details(advisory, entry)));
-        } else if let Some((entry, question)) = undecided {
-            report
-                .findings
-                .push(Finding::Undecided(details(advisory, entry), question));
-        } else {
-            report.not_named += 1;
-        }
+    if !named && !unmatched {
+        return;
+    }
+    report.records_checked += 1;
+    if let Some(location) = affected {
+        report
+            .findings
+            .push(Finding::AffectedVersion(details(advisory, Some(location))));
+        return;
+    }
+    if unmatched {
+        undecided = Some(
+            "This advisory names LND in a way Guard Dog cannot match to its catalog entry. Is your LND version affected according to the advisory's own source?".to_owned(),
+        );
+    }
+    if let Some(question) = undecided {
+        report.findings.push(Finding::Undecided(UndecidedFinding {
+            details: details(advisory, None),
+            question,
+        }));
+    } else {
+        report.not_named += 1;
     }
 }
 
@@ -244,29 +354,47 @@ pub(crate) fn version_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".+~-".contains(&b))
 }
 
-fn details(advisory: &Advisory, entry: &AffectedEntry) -> FindingDetails {
-    let fixed = entry
-        .ranges
-        .iter()
-        .flat_map(|range| &range.events)
-        .filter_map(|event| {
-            if let Event::Fixed(value) = event {
-                let value = value.expose_untrusted();
-                return version_token(value).then(|| value.clone());
-            }
-            None
-        })
+fn details(advisory: &Advisory, location: Option<Location>) -> FindingDetails {
+    let deciding_range = match location {
+        Some(Location {
+            entry,
+            place: Place::Range { range, .. },
+        }) => advisory
+            .affected
+            .get(entry)
+            .and_then(|entry| Some((entry, entry.ranges.get(range)?))),
+        _ => None,
+    };
+    let fixed: Vec<_> = deciding_range
+        .into_iter()
+        .flat_map(|(_, range)| fixed_versions(&range.events))
+        .map(str::to_owned)
         .collect();
-    let playbook = if advisory.curation.playbook.is_empty() {
+    let other_fixes: Vec<_> = deciding_range
+        .into_iter()
+        .flat_map(|(entry, _)| &entry.ranges)
+        .flat_map(|range| fixed_versions(&range.events))
+        .filter(|version| !fixed.iter().any(|selected| selected == version))
+        .collect();
+    let playbook = advisory
+        .curation
+        .playbook
+        .iter()
+        .map(|line| line.expose_untrusted().as_str())
+        .filter(|line| {
+            // The alert already names the chosen fix. Omit quoted instructions
+            // that give upgrade targets from another range for this package.
+            other_fixes.is_empty()
+                || !line
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !".+~-".contains(c))
+                    .any(|word| other_fixes.contains(&word.trim_end_matches('.')))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let playbook = if playbook.is_empty() {
         "Update LND to a fixed release.".to_owned()
     } else {
-        advisory
-            .curation
-            .playbook
-            .iter()
-            .map(|line| line.expose_untrusted().as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+        playbook
     };
     FindingDetails {
         id: advisory.id.as_str().to_owned(),
@@ -278,6 +406,15 @@ fn details(advisory: &Advisory, entry: &AffectedEntry) -> FindingDetails {
         fixed,
         severity: severity(advisory),
     }
+}
+
+fn fixed_versions(events: &[Event]) -> impl Iterator<Item = &str> {
+    events.iter().filter_map(|event| match event {
+        Event::Fixed(value) if version_token(value.expose_untrusted()) => {
+            Some(value.expose_untrusted().as_str())
+        }
+        _ => None,
+    })
 }
 
 fn severity(advisory: &Advisory) -> Severity {

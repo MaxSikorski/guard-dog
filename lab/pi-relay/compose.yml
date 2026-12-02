@@ -7,7 +7,7 @@ services:
     command:
       - --config=/app/strfry.conf
       - --set
-      - db=/data/
+      - db=/app/strfry-db/
       - --set
       - relay.bind=0.0.0.0
       - --set
@@ -16,7 +16,7 @@ services:
       - dbParams.mapsize=1073741824
       - relay
     volumes:
-      - data:/data
+      - data:/app/strfry-db
     ports: ["${GD_RELAY_BIND:?set GD_RELAY_BIND to the Pi's LAN address}:7777:7777"]
     networks:
       lab:

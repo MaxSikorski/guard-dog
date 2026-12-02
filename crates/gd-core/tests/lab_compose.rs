@@ -2304,4 +2304,12 @@ fn pi_relay_matches_the_lab_image_and_address() {
         pi["networks"]["lab"]["ipv4_address"],
         lab["networks"]["lab"]["ipv4_address"]
     );
+    assert_eq!(
+        pi["volumes"].as_vec().unwrap().as_slice(),
+        &[Yaml::String("data:/app/strfry-db".to_owned())]
+    );
+    assert!(pi["command"].as_vec().unwrap().windows(2).any(|args| {
+        matches!(args, [flag, setting] if flag.as_str() == Some("--set")
+            && setting.as_str() == Some("db=/app/strfry-db/"))
+    }));
 }

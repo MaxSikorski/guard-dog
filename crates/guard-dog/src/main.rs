@@ -1,7 +1,7 @@
 //! The `guard-dog` command.
 
-use clap::{Args, Parser, Subcommand};
-use gd_scan::{effective_uid, lnd::scan_lnd, lnd_rest::LndRest, notify::send, report::render};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
+use gd_scan::{lnd::scan_lnd, lnd_rest::LndRest, notify::send, report::render};
 use std::{
     env,
     io::{self, Write},
@@ -17,6 +17,7 @@ const VERSION: &str = concat!(
     env!("GD_BUILD_SOURCE"),
     ")"
 );
+const MISSING_MACAROON: &str = "Give the path to an info:read macaroon with --lnd-macaroon. Bake it with: lncli bakemacaroon info:read --save_to <path>";
 
 /// Guard Dog watches your self-hosted Bitcoin and Nostr setup and tells you,
 /// privately, when something you run becomes dangerous.
@@ -61,9 +62,9 @@ impl ScanArgs {
         if !self.lnd {
             return Err("Say what to scan: guard-dog scan --lnd".to_owned());
         }
-        let macaroon = self.lnd_macaroon.ok_or_else(|| {
-            "Give the path to an info:read macaroon with --lnd-macaroon. Bake it with: lncli bakemacaroon info:read --save_to <path>".to_owned()
-        })?;
+        let macaroon = self
+            .lnd_macaroon
+            .ok_or_else(|| MISSING_MACAROON.to_owned())?;
         let cert = self
             .lnd_tlscert
             .or_else(|| home().map(|dir| dir.join(".lnd/tls.cert")))
@@ -72,7 +73,7 @@ impl ScanArgs {
             })?;
         let rest =
             LndRest::from_files(self.lnd_rest, &cert, &macaroon).map_err(|err| err.to_string())?;
-        let report = scan_lnd(&rest, effective_uid()).map_err(|err| err.to_string())?;
+        let report = scan_lnd(&rest).map_err(|err| err.to_string())?;
         let output_error = |_| "Guard Dog could not write its scan output.".to_owned();
         let mut out = io::stdout().lock();
         out.write_all(render(&report).as_bytes())
@@ -116,7 +117,27 @@ fn default_state_dir() -> Option<PathBuf> {
 }
 
 fn main() -> ExitCode {
-    let Command::Scan(scan) = Cli::parse().command;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let message = match error.kind() {
+                ErrorKind::DisplayHelp
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                | ErrorKind::DisplayVersion => error.exit(),
+                ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+                    "guard-dog: one of the values given is not valid (an address must be like 127.0.0.1:8080). Run guard-dog scan --help."
+                }
+                ErrorKind::UnknownArgument => {
+                    "guard-dog: an argument was not recognised. Run guard-dog --help."
+                }
+                ErrorKind::MissingRequiredArgument => MISSING_MACAROON,
+                _ => "guard-dog: that command line was not understood. Run guard-dog --help.",
+            };
+            let _ = writeln!(io::stderr().lock(), "{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let Command::Scan(scan) = cli.command;
     match scan.run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
