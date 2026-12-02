@@ -55,6 +55,13 @@ jobs:
       # The release must pass the same tests as merge-gate on its own runner.
       - name: cargo test
         run: cargo test --locked
+      # Build paths would otherwise end up in the binary (panic locations), so a
+      # rebuild in another folder could never match. tools/reproduce-release.sh
+      # uses the same two mappings.
+      - name: Map build paths to fixed names
+        run: |
+          set -euo pipefail
+          echo "RUSTFLAGS=-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/guard-dog --remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/cargo" >> "${GITHUB_ENV}"
       - name: cargo build --release
         run: cargo build --locked --release -p guard-dog
       - name: Package
@@ -68,10 +75,11 @@ jobs:
           name="guard-dog-${TAG}-linux-${ARCH}"
           mkdir -p "dist/${name}"
           cp target/release/guard-dog LICENSE NOTICE README.md "dist/${name}/"
-          # Fixed owner, mode order and time, so the archive depends only on its contents.
-          tar --sort=name --owner=0 --group=0 --numeric-owner \
+          # Fixed owner, modes, order and time, and gzip without a name or time,
+          # so the archive depends only on its contents (GNU tar; see the script).
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
             --mtime="@$(git log -1 --format=%ct)" \
-            -C dist -czf "dist/${name}.tar.gz" "${name}"
+            -C dist -cf - "${name}" | gzip -n -9 > "dist/${name}.tar.gz"
           ./target/release/guard-dog --version
           sha256sum "dist/${name}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,7 +94,7 @@ jobs:
     needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # The only write permission in this repository's workflows: create a draft release.
+    # This job's only write permission: creating the draft release.
     permissions:
       contents: write
     steps:
