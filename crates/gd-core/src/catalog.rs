@@ -305,7 +305,7 @@ str_enum! {
     Scheme {
         /// Semantic versioning.
         Semver = "semver",
-        /// `x.y.z-beta` and `-beta.rcN`.
+        /// `x.y.z-<channel>` and `-<channel>.rcN`; the channel is `[version].channel`.
         SemverBeta = "semver-beta",
         /// `0.x.y` before 22, `major.minor` from 22.
         BitcoinCore = "bitcoin-core",
@@ -315,6 +315,8 @@ str_enum! {
         GitDescribe = "git-describe",
         /// Calendar versions.
         Calver = "calver",
+        /// Python's PEP 440 versions (a PyPI package).
+        Pep440 = "pep440",
         /// No order is known.
         Opaque = "opaque",
     }
@@ -1163,6 +1165,7 @@ pub struct Version {
     credential: String,
     regex: String,
     scheme: Scheme,
+    channel: Option<String>,
     endpoint_port: Option<u16>,
     tls: Option<Tls>,
     call: VersionCall,
@@ -1420,6 +1423,12 @@ impl Entry {
     #[must_use]
     pub fn scheme(&self) -> Scheme {
         self.version.scheme
+    }
+
+    /// The release channel of a `semver-beta` product (`beta` or `alpha`).
+    #[must_use]
+    pub fn channel(&self) -> Option<&str> {
+        self.version.channel.as_deref()
     }
 
     /// The OSV packages (`"<ECOSYSTEM> <name>"`) whose advisories apply.
@@ -1767,7 +1776,7 @@ fn check_keys(t: &Table, ctx: &str, required: &[&str], optional: &[&str]) -> R<(
 
 /// Every key the catalog format knows. Only these are ever shown in an error or
 /// a path; any other key is outside text and shows as `<key>`.
-const KNOWN_KEYS: [&str; 71] = [
+const KNOWN_KEYS: [&str; 72] = [
     "accept",
     "advisories",
     "aliases",
@@ -1778,6 +1787,7 @@ const KNOWN_KEYS: [&str; 71] = [
     "bundles",
     "call",
     "cert_source",
+    "channel",
     "checked",
     "credential",
     "endpoint_port",
@@ -3829,7 +3839,7 @@ fn parse_version(
             "scheme",
             "examples",
         ],
-        &["endpoint_port", "tls"],
+        &["channel", "endpoint_port", "tls"],
     )?;
     let source = Source::from_key(v, "source", "version")?;
     let call_table = table(v, "call", "version")?;
@@ -3849,6 +3859,16 @@ fn parse_version(
     let credential = line(v, "credential", "version")?.to_string();
     no_endpoint_text("version.credential", &credential, true)?;
     let scheme = Scheme::from_key(v, "scheme", "version")?;
+    let channel = if scheme == Scheme::SemverBeta {
+        match string(v, "channel", "version")? {
+            channel @ ("beta" | "alpha") => Some(channel.to_owned()),
+            _ => return Err("version.channel must be beta or alpha".into()),
+        }
+    } else if v.contains_key("channel") {
+        return Err("version.channel is only for the semver-beta scheme".into());
+    } else {
+        None
+    };
     // A network source names its port, or the entry says in `todo` that ports are open.
     let network = matches!(
         source,
@@ -4032,6 +4052,7 @@ fn parse_version(
         credential,
         regex,
         scheme,
+        channel,
         endpoint_port,
         tls,
         call: VersionCall { field, call },

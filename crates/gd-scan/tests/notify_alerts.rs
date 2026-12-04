@@ -6,11 +6,21 @@ use gd_scan::{
     ScanError,
     lnd::{LndSource, scan_lnd_with_euid},
     lnd_rest::LndCall,
-    notify::{Chain, alerts, send},
+    notify::{Chain, SendError, alerts, send},
 };
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 
-struct Fake(&'static str);
+struct Fake {
+    network: &'static str,
+    version: &'static str,
+}
+
+fn affected(network: &'static str) -> Fake {
+    Fake {
+        network,
+        version: "0.20.0-beta",
+    }
+}
 
 impl LndSource for Fake {
     fn addr(&self) -> SocketAddr {
@@ -20,10 +30,10 @@ impl LndSource for Fake {
     fn get(&self, call: LndCall) -> Result<Untrusted<String>, ScanError> {
         Ok(Untrusted::new(match call {
             LndCall::State => r#"{"state":"SERVER_ACTIVE"}"#.to_owned(),
-            LndCall::Version => r#"{"version":"0.20.0-beta"}"#.to_owned(),
+            LndCall::Version => format!(r#"{{"version":"{}"}}"#, self.version),
             LndCall::GetInfo => format!(
                 r#"{{"chains":[{{"chain":"bitcoin","network":"{}"}}]}}"#,
-                self.0
+                self.network
             ),
         }))
     }
@@ -31,7 +41,7 @@ impl LndSource for Fake {
 
 #[test]
 fn signet_findings_become_two_alerts() {
-    let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
+    let report = scan_lnd_with_euid(&affected("signet"), None).unwrap();
     let alerts = alerts(&report, 0).unwrap();
     assert_eq!(alerts.len(), 2);
     for alert in alerts {
@@ -49,30 +59,76 @@ fn signet_findings_become_two_alerts() {
 
 #[test]
 fn mainnet_is_refused_before_the_key_store() {
-    let dir = std::env::temp_dir().join(format!("absent-state-{}", std::process::id()));
+    let dir = absent_state_dir();
     assert!(!dir.exists());
-    let report = scan_lnd_with_euid(&Fake("mainnet"), None).unwrap();
+    let report = scan_lnd_with_euid(&affected("mainnet"), None).unwrap();
     assert!(matches!(
         send(&report, "unused", &dir),
-        Err(ScanError::NotifyRefused)
+        Err(SendError::Scan(ScanError::NotifyRefused))
     ));
     assert!(!dir.exists());
 }
 
-#[cfg(not(target_os = "linux"))]
 #[test]
-fn signet_reaches_the_unsupported_platform_error() {
+fn no_findings_skip_the_key_store() {
+    let dir = absent_state_dir();
+    assert!(!dir.exists());
+    let source = Fake {
+        network: "signet",
+        version: "0.20.8-beta",
+    };
+    let report = scan_lnd_with_euid(&source, None).unwrap();
+    assert!(send(&report, "unused", &dir).unwrap().is_empty());
+    assert!(!dir.exists());
+}
+
+fn absent_state_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("absent-state-{}", std::process::id()))
+}
+
+fn recipient() -> String {
     // The public generator point, used here only as a syntactically valid recipient.
     let public = gd_notify::encoding::hex32(
         "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
     )
     .unwrap();
-    let recipient = gd_notify::encoding::npub_encode(&public);
-    let report = scan_lnd_with_euid(&Fake("signet"), None).unwrap();
+    gd_notify::encoding::npub_encode(&public)
+}
+
+#[test]
+fn signet_with_findings_requires_an_existing_state_dir() {
+    let dir = absent_state_dir().join("key's state");
+    assert!(!dir.exists());
+    let report = scan_lnd_with_euid(&affected("signet"), None).unwrap();
+    let error = send(&report, &recipient(), &dir).unwrap_err();
+    assert!(matches!(&error, SendError::MissingStateDir(path) if path == &dir));
+    let hint = error.to_string();
+    assert!(hint.contains("mkdir -p -m 700 -- '"));
+    assert!(hint.ends_with(r"/key'\''s state'"));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn unsafe_state_dir_has_no_copyable_hint() {
+    let error = SendError::MissingStateDir(PathBuf::from("./line\nbreak"));
+    let hint = error.to_string();
+    assert!(hint.contains("--state-dir"));
+    assert!(!hint.contains("mkdir"));
+    assert!(!hint.contains("line\nbreak"));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn signet_reaches_the_unsupported_platform_error() {
+    let report = scan_lnd_with_euid(&affected("signet"), None).unwrap();
     assert!(matches!(
-        send(&report, &recipient, std::path::Path::new("unused")),
-        Err(ScanError::Notify(
+        send(
+            &report,
+            &recipient(),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        ),
+        Err(SendError::Scan(ScanError::Notify(
             gd_notify::NotifyError::UnsupportedPlatform
-        ))
+        )))
     ));
 }

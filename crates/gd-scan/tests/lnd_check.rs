@@ -89,25 +89,24 @@ fn corpus_matches_the_hand_computed_sets() {
 
 #[test]
 fn dns_fix_comes_from_the_deciding_range() {
-    for (version, fixed, other, first_sentence) in [
+    for (version, fixed, other_fix) in [
         (
             "0.19.3-beta",
             "0.20.2-beta",
-            "0.21.1-beta",
-            "The nearest fixed release is 0.20.2-beta, on a newer release line.",
+            Some((
+                "0.21.1-beta",
+                "The nearest fixed release is 0.20.2-beta, on a newer release line.",
+            )),
         ),
         (
             "0.20.0-beta",
             "0.20.2-beta",
-            "0.21.1-beta",
-            "Fixed in 0.20.2-beta on your current release line.",
+            Some((
+                "0.21.1-beta",
+                "Fixed in 0.20.2-beta on your current release line.",
+            )),
         ),
-        (
-            "0.21.0-beta",
-            "0.21.1-beta",
-            "0.20.2-beta",
-            "Fixed in 0.21.1-beta on your current release line.",
-        ),
+        ("0.21.0-beta", "0.21.1-beta", None),
     ] {
         let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
         let dns = report
@@ -116,19 +115,7 @@ fn dns_fix_comes_from_the_deciding_range() {
             .find(|finding| finding.details().id() == DNS)
             .unwrap();
         assert!(dns.details().fixed() == [fixed]);
-        let guidance = format!(
-            "{first_sentence} Other release lines have their own fix ({other}), so read the advisory before moving to another line."
-        );
-        let guidance = if version == "0.21.0-beta" {
-            guidance
-        } else {
-            format!("{guidance} {LATER_RELEASE_WARNING}")
-        };
         let output = render(&report);
-        let why = output
-            .lines()
-            .find(|line| line.starts_with("  Why: ") && line.ends_with(&guidance))
-            .unwrap();
         let built = alerts(&report, 0).unwrap();
         let dm = built
             .iter()
@@ -137,12 +124,23 @@ fn dns_fix_comes_from_the_deciding_range() {
                 text.starts_with(&format!("LND {version} on this node is affected by {DNS}."))
             })
             .unwrap();
-        assert!(dm.contains(&format!("What to do:\n  > {guidance} ")));
-        if version == "0.19.3-beta" {
-            assert!(!why.contains("current release line"));
-            assert!(!dm.contains("current release line"));
+        if let Some((other, first_sentence)) = other_fix {
+            assert_eq!(dns.details().other_fixes(), [other]);
+            let guidance = format!(
+                "{first_sentence} Other release lines have their own fix ({other}), so read the advisory before moving to another line. {AFFECTED_AGAIN}"
+            );
+            assert!(
+                output
+                    .lines()
+                    .any(|line| line.starts_with("  Why: ") && line.ends_with(&guidance))
+            );
+            assert!(dm.contains(&format!("What to do:\n  > {guidance} ")));
+            assert!(!dm.contains("or later"));
+        } else {
+            assert!(dns.details().other_fixes().is_empty());
+            assert!(output.contains("Fixed in 0.21.1-beta."));
+            assert!(dm.contains("Update to 0.21.1-beta or later."));
         }
-        assert!(!dm.contains("or later"));
         assert!(dm.contains(concat!(
             "Check the LND version and whether nobootstrap=true is set in lnd.conf. ",
             "Update to 0.20.2-beta (0.20 line) or 0.21.1-beta (0.21 line) or newer. ",
@@ -205,7 +203,7 @@ fn fix_follows_the_deciding_event_in_a_range() {
         scan_lnd_with_corpus(&Fake::new("0.21.0-beta"), Some(1000), &[("test", record)]).unwrap();
     assert!(
         matches!(report.findings(), [Finding::AffectedVersion(details)]
-        if details.fixed() == ["0.21.1-beta"] && details.other_fixes() == ["0.20.2-beta"])
+        if details.fixed() == ["0.21.1-beta"] && details.other_fixes().is_empty())
     );
 }
 
@@ -243,6 +241,8 @@ const NO_CLEAR_FIX: &str =
     "This advisory names no release that is clear of it for your version; read the advisory.";
 const LATER_RELEASE_WARNING: &str =
     "A later release is named in this advisory too, so read it before choosing a version.";
+const AFFECTED_AGAIN: &str =
+    "A later release is affected again, so read the advisory before choosing a version.";
 
 fn range(events: &str) -> String {
     format!(r#"{{"type": "SEMVER", "events": [{events}]}}"#)
@@ -306,24 +306,94 @@ fn later_events_or_versions_suppress_or_later() {
     let reopening = r#"{"introduced": "0.20.5-beta"}"#;
     let listed =
         entry(&range(OPENING)).replace(r#""ranges":"#, r#""versions": ["0.20.5-beta"], "ranges":"#);
-    for affected in [
-        entry(&range(&format!("{OPENING}, {reopening}"))),
-        entry(&format!("{}, {}", range(OPENING), range(reopening))),
-        format!("{}, {}", entry(&range(OPENING)), entry(&range(reopening))),
-        entry(&range(&format!(r#"{OPENING}, {{"limit": "0.20.5-beta"}}"#))),
-        entry(&range(&format!(r#"{OPENING}, {{"limit": "*"}}"#))),
-        listed,
+    for (affected, warning) in [
+        (
+            entry(&range(&format!("{OPENING}, {reopening}"))),
+            AFFECTED_AGAIN,
+        ),
+        (
+            entry(&format!("{}, {}", range(OPENING), range(reopening))),
+            AFFECTED_AGAIN,
+        ),
+        (
+            format!("{}, {}", entry(&range(OPENING)), entry(&range(reopening))),
+            AFFECTED_AGAIN,
+        ),
+        (
+            entry(&range(&format!(r#"{OPENING}, {{"limit": "0.20.5-beta"}}"#))),
+            LATER_RELEASE_WARNING,
+        ),
+        (
+            entry(&range(&format!(r#"{OPENING}, {{"limit": "*"}}"#))),
+            LATER_RELEASE_WARNING,
+        ),
+        (listed, AFFECTED_AGAIN),
     ] {
         let report = scan_fixture(&affected);
         assert!(
             matches!(report.findings(), [Finding::AffectedVersion(details)]
             if details.fixed() == ["0.20.2-beta"] && details.other_fixes().is_empty())
         );
-        check_fix_wording(
-            &report,
-            &format!("Fixed in 0.20.2-beta. {LATER_RELEASE_WARNING}"),
+        check_fix_wording(&report, &format!("Fixed in 0.20.2-beta. {warning}"));
+    }
+}
+
+#[test]
+fn an_unparseable_introduction_keeps_the_fix_unconfirmed() {
+    let introduced = r#"{"introduced": "0.21.0-beta?"}"#;
+    let report = scan_fixture(&entry(&format!(
+        "{}, {}",
+        range(OPENING),
+        range(introduced)
+    )));
+    assert!(
+        matches!(report.findings(), [Finding::AffectedVersion(details)]
+        if details.fixed().is_empty() && details.other_fixes().is_empty())
+    );
+    check_fix_wording(&report, NO_CLEAR_FIX);
+}
+
+#[test]
+fn other_fixes_must_be_newer_and_clear_every_range() {
+    for ranges in [
+        format!(
+            "{}, {}",
+            range(r#"{"introduced": "0.19.0-beta"}, {"fixed": "0.19.5-beta"}"#),
+            range(r#"{"introduced": "0.19.5-beta"}, {"fixed": "0.20.2-beta"}"#)
+        ),
+        format!(
+            "{}, {}, {}",
+            range(OPENING),
+            range(r#"{"introduced": "0.21.0-beta"}, {"fixed": "0.21.1-beta"}"#),
+            range(r#"{"introduced": "0.21.1-beta"}"#)
+        ),
+    ] {
+        let report = scan_fixture(&entry(&ranges));
+        assert!(
+            matches!(report.findings(), [Finding::AffectedVersion(details)]
+            if details.fixed() == ["0.20.2-beta"] && details.other_fixes().is_empty()),
+            "unexpected fixes for {ranges}"
         );
     }
+}
+
+#[test]
+fn confirmed_fix_preserves_the_curated_playbook() {
+    let record = format!(
+        r#"{{"id": "x_test-1", "modified": "2026-11-17T00:00:00Z",
+        "affected": [{}], "database_specific": {{"guard_dog": {{"playbook": ["Read the release notes."]}}}}}}"#,
+        entry(&range(OPENING)),
+    );
+    let report = scan_lnd_with_corpus(
+        &Fake::new("0.20.0-beta"),
+        Some(1000),
+        &[("test", record.as_bytes())],
+    )
+    .unwrap();
+    assert!(
+        matches!(report.findings(), [Finding::AffectedVersion(details)]
+        if details.fixed() == ["0.20.2-beta"] && details.playbook().expose_untrusted() == "Read the release notes.")
+    );
 }
 
 #[test]
@@ -341,7 +411,7 @@ fn other_fixes_include_other_lnd_entries() {
     check_fix_wording(
         &report,
         &format!(
-            "Fixed in 0.20.2-beta on your current release line. Other release lines have their own fix (0.21.1-beta), so read the advisory before moving to another line. {LATER_RELEASE_WARNING}"
+            "Fixed in 0.20.2-beta on your current release line. Other release lines have their own fix (0.21.1-beta), so read the advisory before moving to another line. {AFFECTED_AGAIN}"
         ),
     );
 }

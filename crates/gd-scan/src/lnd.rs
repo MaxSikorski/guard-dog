@@ -25,6 +25,8 @@ pub(crate) const NO_CLEAR_FIX: &str =
     "This advisory names no release that is clear of it for your version; read the advisory.";
 const LATER_RELEASE_WARNING: &str =
     "A later release is named in this advisory too, so read it before choosing a version.";
+const AFFECTED_AGAIN: &str =
+    "A later release is affected again, so read the advisory before choosing a version.";
 
 /// The scan's source of replies and the address those replies belong to.
 #[cfg(feature = "test-support")]
@@ -76,7 +78,7 @@ pub struct FindingDetails {
     playbook: Untrusted<String>,
     fixed: Option<String>,
     other_fixes: Vec<String>,
-    later_release: bool,
+    later_release_warning: Option<&'static str>,
     severity: Severity,
 }
 
@@ -101,7 +103,7 @@ impl FindingDetails {
         self.fixed.as_slice()
     }
 
-    /// Gives the other distinct fixed versions named in the advisory's LND entries.
+    /// Gives the other verified fixes newer than the installed version.
     pub fn other_fixes(&self) -> &[String] {
         &self.other_fixes
     }
@@ -111,8 +113,8 @@ impl FindingDetails {
         let fixed = self.fixed.as_deref()?;
         if self.other_fixes.is_empty() {
             return self
-                .later_release
-                .then(|| format!("Fixed in {fixed}. {LATER_RELEASE_WARNING}"));
+                .later_release_warning
+                .map(|warning| format!("Fixed in {fixed}. {warning}"));
         }
         let same_line = installed
             .and_then(release_line)
@@ -127,9 +129,9 @@ impl FindingDetails {
         guidance.push_str(&format!(
             " Other release lines have their own fix ({others}), so read the advisory before moving to another line."
         ));
-        if self.later_release {
+        if let Some(warning) = self.later_release_warning {
             guidance.push(' ');
-            guidance.push_str(LATER_RELEASE_WARNING);
+            guidance.push_str(warning);
         }
         Some(guidance)
     }
@@ -138,7 +140,7 @@ impl FindingDetails {
     pub(crate) fn single_fix(&self) -> Option<String> {
         self.fixed
             .as_deref()
-            .filter(|_| !self.later_release && self.other_fixes.is_empty())
+            .filter(|_| self.later_release_warning.is_none() && self.other_fixes.is_empty())
             .map(str::to_owned)
     }
 
@@ -437,20 +439,19 @@ fn details(
             .enumerate()
             .filter(|(_, entry)| entry.package.key.as_ref() == Ok(package) || names_lnd(entry))
     };
+    let clears_advisory = |version: &str| {
+        lnd_entries().all(|(index, _)| {
+            evaluate_channel_entry(&scheme, advisory, index, Some(version))
+                == VersionEvidence::OutOfRange
+        })
+    };
+    let installed = installed.and_then(|value| scheme.parse(value).ok());
     let deciding_entry = location
         .and_then(|location| Some((advisory.affected.get(location.entry)?, location.place)));
     let fixed = deciding_entry
-        .and_then(|(entry, place)| {
-            let installed = scheme.parse(installed?).ok()?;
-            deciding_fix(&scheme, entry, place, &installed)
-        })
+        .and_then(|(entry, place)| deciding_fix(&scheme, entry, place, installed.as_ref()?))
         .filter(|value| version_token(value))
-        .filter(|fixed| {
-            lnd_entries().all(|(index, _)| {
-                evaluate_channel_entry(&scheme, advisory, index, Some(fixed))
-                    == VersionEvidence::OutOfRange
-            })
-        });
+        .filter(|fixed| clears_advisory(fixed));
     let mut other_fixes = Vec::new();
     for value in fixed
         .into_iter()
@@ -458,20 +459,28 @@ fn details(
         .flat_map(|(_, entry)| &entry.ranges)
         .flat_map(|range| &range.events)
         .filter_map(fixed_value)
+        .map(str::trim_ascii)
     {
         if Some(value) != fixed
             && version_token(value)
             && !other_fixes.iter().any(|seen| seen == value)
+            && scheme
+                .parse(value)
+                .ok()
+                .zip(installed.as_ref())
+                .is_some_and(|(candidate, installed)| &candidate > installed)
+            && clears_advisory(value)
         {
             other_fixes.push(value.to_owned());
         }
     }
-    let later_release = fixed
-        .and_then(|fixed| scheme.parse(fixed).ok())
-        .is_some_and(|fixed| {
-            lnd_entries()
-                .flat_map(|(_, entry)| {
-                    entry
+    let later_release_warning =
+        fixed
+            .and_then(|fixed| scheme.parse(fixed).ok())
+            .and_then(|fixed| {
+                let mut warning = None;
+                for (index, entry) in lnd_entries() {
+                    let versions = entry
                         .ranges
                         .iter()
                         .flat_map(|range| &range.events)
@@ -481,11 +490,22 @@ fn details(
                                 .versions
                                 .iter()
                                 .map(|value| value.expose_untrusted().as_str()),
-                        )
-                })
-                .map(str::trim_ascii)
-                .any(|value| value != "0" && !scheme.parse(value).is_ok_and(|v| v <= fixed))
-        });
+                        );
+                    for value in versions.map(str::trim_ascii) {
+                        if value == "0" || scheme.parse(value).is_ok_and(|v| v <= fixed) {
+                            continue;
+                        }
+                        if matches!(
+                            evaluate_channel_entry(&scheme, advisory, index, Some(value)),
+                            VersionEvidence::InRange(_)
+                        ) {
+                            return Some(AFFECTED_AGAIN);
+                        }
+                        warning = Some(LATER_RELEASE_WARNING);
+                    }
+                }
+                warning
+            });
     let playbook = advisory
         .curation
         .playbook
@@ -494,13 +514,13 @@ fn details(
         .collect::<Vec<_>>()
         .join(" ");
     let playbook = match (location.is_some(), fixed.is_some(), playbook.is_empty()) {
-        (false, _, true) => {
+        (false, false, true) | (false, true, true) => {
             "Read the advisory to check whether your LND version is affected.".to_owned()
         }
         (true, false, true) => NO_CLEAR_FIX.to_owned(),
         (true, false, false) => format!("{NO_CLEAR_FIX} {playbook}"),
         (true, true, true) => "Update LND to a fixed release.".to_owned(),
-        _ => playbook,
+        (false, false, false) | (false, true, false) | (true, true, false) => playbook,
     };
     FindingDetails {
         id: advisory.id.as_str().to_owned(),
@@ -511,7 +531,7 @@ fn details(
         playbook: Untrusted::new(playbook),
         fixed: fixed.map(str::to_owned),
         other_fixes,
-        later_release,
+        later_release_warning,
         severity: severity(advisory),
     }
 }

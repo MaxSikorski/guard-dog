@@ -3318,6 +3318,49 @@ fn version_call_exposes_what_the_scanner_needs() {
     );
 }
 
+#[test]
+fn scheme_names_for_channel_and_pypi_products() {
+    let lnd = text_of("lnd");
+    let lit = text_of("lightning-terminal");
+    let nutshell = text_of("nutshell");
+
+    let lnd_entry = catalog::load("lnd", &lnd).unwrap();
+    assert_eq!(lnd_entry.scheme(), catalog::Scheme::SemverBeta);
+    assert_eq!(lnd_entry.channel(), Some("beta"));
+
+    let lit_entry = catalog::load("lightning-terminal", &lit).unwrap();
+    assert_eq!(lit_entry.scheme(), catalog::Scheme::SemverBeta);
+    assert_eq!(lit_entry.channel(), Some("alpha"));
+
+    let nutshell_entry = catalog::load("nutshell", &nutshell).unwrap();
+    assert_eq!(nutshell_entry.scheme(), catalog::Scheme::Pep440);
+
+    refused(
+        "nutshell",
+        &replaced(&nutshell, "scheme = \"pep440\"", "scheme = \"pep-440\""),
+        "version.scheme",
+    );
+    refused(
+        "lnd",
+        &replaced(&lnd, "channel = \"beta\"\n", ""),
+        "version.channel",
+    );
+    refused(
+        "lnd",
+        &replaced(&lnd, "channel = \"beta\"", "channel = \"gamma\""),
+        "version.channel",
+    );
+    refused(
+        "nutshell",
+        &replaced(
+            &nutshell,
+            "scheme = \"pep440\"",
+            "scheme = \"pep440\"\nchannel = \"beta\"",
+        ),
+        "version.channel",
+    );
+}
+
 /// A minimal valid entry that lists the Lightning peer port, for the per-port cap.
 fn synthetic(id: &str) -> String {
     format!(
