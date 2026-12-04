@@ -6,8 +6,10 @@ Real security advisories, written as OSV JSON, used as raw material for Judge B 
 
 | Path | What |
 |---|---|
-| `corpus/<id>.json` | One advisory per file, named after its `id`. Real advisories only, each written from its primary source. |
+| `corpus/<id>.json` | One reviewed OSV advisory per file, named after its `id`. |
 | `schema/osv-schema-1.9.2.json` | The OSV JSON schema every file is checked against (vendored, below). |
+| [`feed/index.json`](feed/index.json) | Reviewed advisory IDs, the reason each belongs in the starter feed, and the corpus source-check date. |
+| [`feed/starter.json`](feed/starter.json) | Operator questions, severity, ordered playbooks, and sources for those IDs. See the [feed schema](SCHEMA.md). |
 
 `crates/gd-core/tests/advisory_corpus.rs` checks every file in sorted order with no network:
 
@@ -18,6 +20,21 @@ Real security advisories, written as OSV JSON, used as raw material for Judge B 
 - well-formed ranges, and the word "unknown" in the note on every `introduced: "0"`.
 
 Mutation checks show the validator and these rules reject broken records, so a pass means something.
+
+## Starter feed
+
+The starter feed covers all 23 reviewed corpus records. The in-repo spike d notes in the catalog identify publication channels and blind spots, with no additional reviewed advisory records to include. Each feed entry links by ID to its index entry and its OSV record. The historical corpus has its own validation and grading.
+
+Alby Hub is the sole secondary-source exception because the vendor announcement could not be retrieved, so its feed entry sets `primary_source` to `null`, sets `source_quality` to `secondary`, and names The Hacker News report in `secondary_source_reason`.
+
+### Starter-feed curation checklist
+
+- [ ] Read the primary source and put primary references first. Record any gap in the available evidence.
+- [ ] Check the affected range and fixed versions against the project's own release notes. Record uncertainty where the available sources leave the range open.
+- [ ] Write the conditions that affect applicability or risk in the OSV record. Add a plain-English question for each condition so an operator can resolve unknowns locally.
+- [ ] Explain the severity, name the curator, and write the reason for inclusion in the index. Keep the source-check date tied to the reviewed record.
+- [ ] Write the steps in the order an operator should take them. Where possible, verify the playbook in the regtest or signet lab and record what was exercised.
+- [ ] Have a second person review the sources, ranges, questions and playbook before merging. Run `cargo test --locked -p gd-core --test starter_feed` for the offline schema and cross-file checks.
 
 ## The vendored schema
 

@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "CVE-2024-3094",
+      "inclusion_reason": "XZ Utils is a system dependency whose compromise can reach services linked against liblzma.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2024-35202",
+      "inclusion_reason": "Bitcoin Core operators need the crash fix even when their node only connects to outbound peers.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2024-38359",
+      "inclusion_reason": "LND operators need an update path for remote payment traffic that can take their node offline.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2024-49379",
+      "inclusion_reason": "Operators of umbrelOS need to update the management platform that hosts their node services.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2024-52911",
+      "inclusion_reason": "Bitcoin Core upgrades address a block-validation crash that can affect nodes outside mining setups.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2024-52922",
+      "inclusion_reason": "Bitcoin Core operators can avoid block download delays by moving off affected releases.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2025-46598",
+      "inclusion_reason": "The CPU slowdown can affect operators relying on a Bitcoin Core node to propagate blocks promptly.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2025-62859",
+      "inclusion_reason": "Bitcoin Core operators running with peers, particularly in blocks-only mode, need the compact-block stall fix.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2025-62861",
+      "inclusion_reason": "Mining and pool operators that use Bitcoin Core for block templates can lose that function after a reorganization.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2026-117346",
+      "inclusion_reason": "Bitcoin Core operators with 32-bit hosts or FAT32 block storage need a platform change alongside the upgrade guidance.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2026-117349",
+      "inclusion_reason": "Bitcoin Core operators need a fix for gradual memory growth even on nodes that connect only outbound.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "CVE-2026-119757",
+      "inclusion_reason": "BTCPay deployments that use LND need immediate containment and a check for unauthorized activity.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "GHSA-wj92-jhwh-85j5",
+      "inclusion_reason": "Ride The Lightning operators using Eclair can incur unauthorized routing fees and changes to channel balances.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "PYSEC-2025-89",
+      "inclusion_reason": "Cashu Nutshell mint operators need the database protection fix and an upgrade that preserves mint data.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_alby-hub-2026-09-internet-exposed-takeover",
+      "inclusion_reason": "Self-hosted Alby Hub operators need to close internet access before upgrading an exposed management interface.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_btcpay-2026-v2.4.7-85-security-findings",
+      "inclusion_reason": "BTCPay Server operators, especially those hosting multiple merchants, should apply the fixes from the security review.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_cln-2026-v26.06.8-unspecified-vulnerabilities",
+      "inclusion_reason": "Core Lightning operators need the release-note fix even though the vendor gave no CVE or individual affected ranges.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_coinkite-2026-07-coldcard-weak-seed-entropy",
+      "inclusion_reason": "Coldcard owners who use the device to secure node-related funds may need to replace a seed created on affected firmware.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_fedimint-2026-v0.11.2-security-fixes",
+      "inclusion_reason": "Fedimint guardians and gateways need a coordinated upgrade because the protection depends on guardian rules.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+      "inclusion_reason": "LND operators can stop recurring transport-related outages by applying the memory allocation fix.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic",
+      "inclusion_reason": "LND operators who use DNS peer bootstrapping need the fix or a temporary configuration change.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+      "inclusion_reason": "An LND gossip stall can degrade routing while the node still appears to be running.",
+      "source_checked": "2026-11-16"
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
+      "inclusion_reason": "Operators using LND invoice interceptors need to verify payment before releasing goods or credit.",
+      "source_checked": "2026-11-16"
+    }
+  ]
+}
