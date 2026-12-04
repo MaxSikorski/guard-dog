@@ -97,6 +97,12 @@ fn malformed_or_incomplete_reference_fails() {
         ("bad port record", REFERENCE.replace("8080/open/tcp//", "8080/open/tcp/")),
         ("trailing content", format!("{REFERENCE}unexpected\n")),
         ("another scan's command", REFERENCE.replacen(" -p- ", " -p 80 ", 1)),
+        ("a made-up completion time", {
+            let (body, trailer) = REFERENCE.trim_end().rsplit_once('\n').unwrap();
+            let rest = trailer.split_once(" -- ").unwrap().1;
+            format!("{body}\n# Nmap done at ? -- {rest}\n")
+        }),
+        ("a made-up start time", REFERENCE.replacen("Fri Dec  4 12:00:00 2026 as:", "? as:", 1)),
         ("a sixth target", REFERENCE.replacen(" 172.29.208.14\n", " 172.29.208.14 172.29.208.15\n", 1)),
     ] {
         assert!(parse_reference(&output).is_err(), "{reason}");
@@ -213,6 +219,16 @@ docker() {
 export -f docker
 exec bash "$1"
 "#;
+    // Run a copy of judge.sh and lib.sh in a private lab/ tree, so these offline cases never
+    // touch the checkout's real lab/.lock (a running lab/up.sh or the live test would race them).
+    let lab = std::env::temp_dir().join(format!("gd-exposure-judge-{}", std::process::id()));
+    std::fs::create_dir_all(lab.join("exposure")).unwrap();
+    std::fs::copy(judge_script(), lab.join("exposure/judge.sh")).unwrap();
+    std::fs::copy(
+        judge_script().with_file_name("../lib.sh"),
+        lab.join("lib.sh"),
+    )
+    .unwrap();
     for (case, status, message) in [
         (
             "absent",
@@ -232,7 +248,7 @@ exec bash "$1"
     ] {
         let result = Command::new("bash")
             .args(["-c", fake_docker, "judge-test"])
-            .arg(judge_script())
+            .arg(lab.join("exposure/judge.sh"))
             .env("CASE", case)
             .output()
             .unwrap();
@@ -240,6 +256,7 @@ exec bash "$1"
         assert!(result.stdout.is_empty(), "{case}");
         assert_eq!(result.stderr, message.as_bytes(), "{case}");
     }
+    std::fs::remove_dir_all(&lab).unwrap();
 }
 
 #[test]
@@ -346,6 +363,36 @@ fn compare(
     Ok(())
 }
 
+// nmap's own clock format, as in "Fri Dec  4 12:00:00 2026": weekday, month, a space-padded
+// day, hh:mm:ss and a four-digit year. Anything else is not nmap's output.
+fn nmap_time(time: &str) -> bool {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let b = time.as_bytes();
+    if b.len() != 24
+        || !time.is_ascii()
+        || b[3] != b' '
+        || b[7] != b' '
+        || b[10] != b' '
+        || b[19] != b' '
+    {
+        return false;
+    }
+    let day = time[8..10].trim_start();
+    let clock: Vec<&str> = time[11..19].split(':').collect();
+    DAYS.contains(&&time[0..3])
+        && MONTHS.contains(&&time[4..7])
+        && (1..=2).contains(&day.len())
+        && day.bytes().all(|c| c.is_ascii_digit())
+        && (1..=31).contains(&day.parse::<u8>().unwrap_or(0))
+        && clock.len() == 3
+        && clock.iter().all(|part| digits(part, 2))
+        && digits(&time[20..24], 4)
+}
+
 // Accept only the grepable records emitted by the fixed numeric TCP connect scan.
 // Status and Ports are separate host records in this format.
 fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
@@ -356,7 +403,7 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
         .and_then(|line| line.split_once(" scan initiated "))
         .filter(|(version, _)| !version.is_empty())
         .and_then(|(_, line)| line.split_once(" as: "))
-        .filter(|(time, command)| !time.is_empty() && *command == SCAN_COMMAND);
+        .filter(|(time, command)| nmap_time(time) && *command == SCAN_COMMAND);
     if header.is_none() || !input.ends_with('\n') {
         return Err("invalid or incomplete nmap output");
     }
@@ -365,7 +412,7 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
     let duration = trailer
         .strip_prefix("# Nmap done at ")
         .and_then(|line| line.split_once(" -- 5 IP addresses (5 hosts up) scanned in "))
-        .filter(|(time, _)| !time.is_empty())
+        .filter(|(time, _)| nmap_time(time))
         .and_then(|(_, duration)| duration.strip_suffix(" seconds"))
         .and_then(|duration| duration.split_once('.'));
     if !duration.is_some_and(|(whole, fraction)| {

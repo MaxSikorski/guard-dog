@@ -17,9 +17,12 @@ command -v docker >/dev/null 2>&1 || skip
 # Hold the lab's own lock (lab/lib.sh) from the network checks until nmap exits, so
 # lab/down.sh can't remove the services while the judge is attached.
 LAB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lab/lib.sh
 . "$LAB_DIR/lib.sh"
 lab_lock || fail 'Another lab operation holds lab/.lock.'
 trap lab_unlock EXIT
+# An interrupt becomes a normal exit, so the EXIT trap above releases the lock (as in up.sh and down.sh).
+trap 'exit 130' INT TERM HUP
 network="$(docker network ls --filter 'name=^gd-lab_lab$' --format '{{.Name}}')" ||
     fail 'Could not list Docker networks.'
 [[ -n "$network" ]] || skip
