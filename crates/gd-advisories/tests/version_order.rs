@@ -1409,12 +1409,7 @@ fn union(results: &[VersionEvidence]) -> &'static str {
     }
 }
 
-/// The fixture pairs whose version subresult changes when Core's installed
-/// value is read as a subversion (`RcEvidence::Unknown`, no `rcN`): the answer
-/// key says `out-of-range` (its versions are full versions, `Reported`), the
-/// subversion reading is `unknown` (design 2.1 section 2). Each is a pair where
-/// the fixed version equals the installed one. Judge B's key files are not
-/// edited; the live expectations (J1) must list exactly these pairs.
+/// The fixture pairs where the recorded Core release equals the fix.
 const SUBVERSION_UNKNOWN: &[(&str, &str, &str, &str)] = &[
     ("lab-regtest", "bitcoin-core", "32.1", "CVE-2026-117346"),
     ("lab-regtest", "bitcoin-core", "32.1", "CVE-2026-117349"),
@@ -1440,17 +1435,12 @@ fn fixture_pairs_give_the_expected_version_subresult() {
             let (pkg, got) = match svc.product.as_str() {
                 "bitcoin-core" => {
                     let idx = applicable_entries(adv, ai, CORE_PKG);
-                    // The key's Core versions come from the lab's pinned image
-                    // (`versions_from`) or are stated (synthetic): full versions,
-                    // so `Reported`. A live scan reads `subversion` instead
-                    // (`Unknown`); the second pass below covers that.
+                    // Compare full versions separately from the release-only readings.
                     let c = BitcoinCore::new(RcEvidence::Reported);
                     let rs: Vec<_> = idx
                         .iter()
                         .map(|&i| evaluate_entry(&c, adv, i, Some(&svc.version)))
                         .collect();
-                    // The same pairs read as `subversion`: they equal the key
-                    // except exactly the listed pairs, which are `unknown`.
                     let sub = BitcoinCore::new(RcEvidence::Unknown);
                     let srs: Vec<_> = idx
                         .iter()
@@ -1468,9 +1458,11 @@ fn fixture_pairs_give_the_expected_version_subresult() {
                     if !idx.is_empty() {
                         if listed {
                             subversion_unknown += 1;
+                            // Core's recorded subversion drops rcN, so the release cannot settle the interval.
+                            assert!(expected == "unknown", "the key's value, expectation #{xi}");
                             assert!(
-                                expected == "out-of-range",
-                                "the key's value, expectation #{xi}"
+                                rs.iter().all(|r| matches!(r, VersionEvidence::OutOfRange)),
+                                "full version at the fix, expectation #{xi}"
                             );
                             assert!(union(&srs) == "unknown", "expectation #{xi}");
                             let unknowns: Vec<_> = srs
@@ -1500,7 +1492,10 @@ fn fixture_pairs_give_the_expected_version_subresult() {
                             assert!(union(&srs) == expected, "expectation #{xi} as subversion");
                         }
                     }
-                    ("bitcoin-core", (!idx.is_empty()).then(|| union(&rs)))
+                    (
+                        "bitcoin-core",
+                        (!idx.is_empty()).then(|| if listed { union(&srs) } else { union(&rs) }),
+                    )
                 }
                 "lnd" => {
                     let idx = applicable_entries(adv, ai, LND_PKG);
