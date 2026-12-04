@@ -1,0 +1,128 @@
+# Release builds. Pushing a tag `v*` builds `guard-dog` for 64-bit ARM Linux
+# (Raspberry Pi 4 and 5, most home-node boxes) and 64-bit Intel/AMD Linux,
+# writes SHA256SUMS, and opens a DRAFT GitHub release with those files.
+#
+# Nothing here publishes or signs. A person reviews the draft, checks that the
+# hashes match a build they made themselves, signs SHA256SUMS with their own
+# key on their own machine (SHA256SUMS.asc), uploads the signature and only
+# then publishes. Signing keys never come near CI.
+#
+# The tag must point at a commit that is already on main and passed merge-gate.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Read-only by default; only the final job may write, and only the draft release.
+permissions:
+  contents: read
+
+# One release run per tag; a second push of the same tag waits, never races.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings"
+  # --version names the exact commit, like every CI build.
+  GD_GIT_COMMIT: ${{ github.sha }}
+
+jobs:
+  build:
+    name: build-${{ matrix.arch }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        timeout-minutes: 10
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+      # The release must pass the same tests as merge-gate on its own runner.
+      - name: cargo test
+        run: cargo test --locked
+      # Build paths would otherwise end up in the binary (panic locations), so a
+      # rebuild in another folder could never match. tools/reproduce-release.sh
+      # uses the same two mappings.
+      - name: Map build paths to fixed names
+        run: |
+          set -euo pipefail
+          echo "RUSTFLAGS=-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/guard-dog --remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/cargo" >> "${GITHUB_ENV}"
+      - name: cargo build --release
+        run: cargo build --locked --release -p guard-dog
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          # Tag names come from people with push rights, but keep them boring anyway.
+          [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "unexpected tag form"; exit 1; }
+          name="guard-dog-${TAG}-linux-${ARCH}"
+          mkdir -p "dist/${name}"
+          cp target/release/guard-dog LICENSE NOTICE README.md "dist/${name}/"
+          # Fixed owner, modes, order and time, and gzip without a name or time,
+          # so the archive depends only on its contents (GNU tar; see the script).
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
+            --mtime="@$(git log -1 --format=%ct)" \
+            -C dist -cf - "${name}" | gzip -n -9 > "dist/${name}.tar.gz"
+          ./target/release/guard-dog --version
+          sha256sum "dist/${name}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guard-dog-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  draft-release:
+    name: draft-release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # This job's only write permission: creating the draft release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: guard-dog-*
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum guard-dog-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Open a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          Draft. Not published until it is reviewed and SHA256SUMS is signed.
+
+          Check a download before running it:
+
+              sha256sum -c SHA256SUMS --ignore-missing
+          NOTES
+          gh release create "${TAG}" --repo "${REPO}" --draft --verify-tag \
+            --title "Guard Dog ${TAG}" --notes-file notes.md \
+            dist/guard-dog-*.tar.gz dist/SHA256SUMS
