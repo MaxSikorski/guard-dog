@@ -36,7 +36,7 @@ source = "http"
 endpoint_port = 3338
 credential = "none"
 regex = '^Nutshell/(?P<version>\d+\.\d+\.\d+)$'
-scheme = "semver"
+scheme = "pep440"
 
 [version.call]
 method = "GET"
