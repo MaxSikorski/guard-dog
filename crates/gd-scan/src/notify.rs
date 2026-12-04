@@ -10,12 +10,60 @@ use gd_notify::{
     relay::{PublishOutcome, RelayUrl},
 };
 use std::{
-    path::Path,
+    fmt, io,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The networks a node can report, shared with the notifier.
 pub use gd_notify::alert::Chain;
+
+/// Why scan findings could not be sent.
+#[derive(Debug)]
+pub enum SendError {
+    /// The folder for the sending key does not exist.
+    MissingStateDir(PathBuf),
+    /// The scan or notification policy refused to send, or sending failed.
+    Scan(ScanError),
+}
+
+impl From<ScanError> for SendError {
+    fn from(error: ScanError) -> Self {
+        Self::Scan(error)
+    }
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingStateDir(path) => {
+                // A copyable shell hint must preserve the path byte for byte.
+                let Some(path) = path.to_str().filter(|path| {
+                    Untrusted::new(*path).escape_for_terminal() == path.replace('\\', r"\\")
+                }) else {
+                    return f.write_str(
+                        "The sending key folder is missing and its path cannot be safely shown. Give a folder for the sending key with --state-dir.",
+                    );
+                };
+                let quoted = path.replace('\'', r"'\''");
+                write!(
+                    f,
+                    "Guard Dog keeps its sending key in {path}. Create that folder first: mkdir -p -m 700 -- '{quoted}'"
+                )
+            }
+            Self::Scan(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::MissingStateDir(_) => None,
+            Self::Scan(error) => Some(error),
+        }
+    }
+}
 
 fn alert_for(report: &LndReport, finding: &Finding, checked_at: u64) -> Result<Alert, NotifyError> {
     let details = finding.details();
@@ -68,13 +116,13 @@ pub fn send(
     report: &LndReport,
     recipient_npub: &str,
     state_dir: &Path,
-) -> Result<Vec<PublishOutcome>, ScanError> {
+) -> Result<Vec<PublishOutcome>, SendError> {
     if report.findings().is_empty() {
         return Ok(Vec::new());
     }
     let chains = [report.chain()];
     if !notify_allowed(&chains) {
-        return Err(ScanError::NotifyRefused);
+        return Err(ScanError::NotifyRefused.into());
     }
     let recipient = Recipient::from_npub(recipient_npub).map_err(ScanError::Notify)?;
     let checked_at = SystemTime::now()
@@ -82,7 +130,14 @@ pub fn send(
         .map_err(|_| ScanError::Notify(NotifyError::Invalid("the system clock is before 1970")))?
         .as_secs();
     let alerts = alerts(report, checked_at)?;
+    if state_dir
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(SendError::MissingStateDir(state_dir.to_owned()));
+    }
     let key = load_or_create(state_dir).map_err(ScanError::Notify)?;
     let relay = RelayUrl::parse("ws://strfry:7777").map_err(ScanError::Notify)?;
-    gd_notify::send_alerts(&relay, &key, &recipient, &alerts, &chains).map_err(ScanError::Notify)
+    gd_notify::send_alerts(&relay, &key, &recipient, &alerts, &chains)
+        .map_err(|error| ScanError::Notify(error).into())
 }
