@@ -1,0 +1,12 @@
+# Nmap 7.95 scan initiated Fri Dec  4 12:00:00 2026 as: nmap --unprivileged -sT -Pn -n -p- --max-rate 1000 --host-timeout 15m -oG - 172.29.208.10 172.29.208.11 172.29.208.12 172.29.208.13 172.29.208.14
+Host: 172.29.208.10 ()	Status: Up
+Host: 172.29.208.10 ()	Ports: 18443/open/tcp/////, 28332/open/tcp/////, 28333/open/tcp/////	Ignored State: closed (65532)
+Host: 172.29.208.11 ()	Status: Up
+Host: 172.29.208.11 ()	Ports: 8080/open/tcp//http-proxy///, 9735/open/tcp/////	Ignored State: closed (65533)
+Host: 172.29.208.12 ()	Status: Up
+Host: 172.29.208.12 ()	Ports: 3010/open/tcp/////, 9735/open/tcp/////	Ignored State: closed (65533)
+Host: 172.29.208.13 ()	Status: Up
+Host: 172.29.208.13 ()	Ports: 7777/open/tcp/////	Ignored State: closed (65534)
+Host: 172.29.208.14 ()	Status: Up
+Host: 172.29.208.14 ()	Ports: 3338/open/tcp/////	Ignored State: closed (65534)
+# Nmap done at Fri Dec  4 12:06:00 2026 -- 5 IP addresses (5 hosts up) scanned in 360.00 seconds

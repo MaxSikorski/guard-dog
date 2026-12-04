@@ -409,6 +409,16 @@ The judges measure outcomes from outside the code. They arrive next, each with a
 - **Judge C, egress capture:** does anything leave the box that shouldn't, including planted canary secrets?
 - **Judge D, injection corpus:** can hostile text in any channel make Guard Dog do or show anything? Running since Phase 0.7 (see below).
 
+**Independent exposure judge** (`crates/gd-core/tests/exposure_oracle.rs`) checks TCP reach on the regtest lab bridge. P33 supplies the outside-in vantage. The synthetic grepable fixture exercises the comparator offline against a hand-maintained listener list. Once the judge image digest is resolved and the regtest lab is running, use `GD_LAB=1 cargo test --locked -p gd-core --test exposure_oracle` to run the live nmap reference.
+
+| Test | What it proves |
+|---|---|
+| `a_missing_reference_listener_fails` | Dropping a listener from the candidate fails even when the reference reports it, and dropping it from both still fails against the expected inventory. |
+| `extra_exposure_requires_independent_evidence` | A candidate's extra listener passes only when nmap independently reports the same host and port, and the candidate must cover every open reference listener. |
+| `malformed_or_incomplete_reference_fails` | Rejects a missing or invalid trailer, unknown fields, incomplete host and port records, timeouts, foreign hosts, duplicates and trailing content. |
+| `judge_target_cannot_escape_the_lab` | Checks that Compose uses only the five fixed targets on the existing isolated lab bridge and that the wrapper refuses arguments, an unsuitable bridge or a mismatched container address. |
+| `live_reference_covers_the_seeded_listeners` | With `GD_LAB=1`, requires complete live nmap output containing every seeded listener. Skips when disabled, the Docker CLI is missing, or the lab bridge is absent. |
+
 **Judge D** (`crates/gd-core/tests/judge_d_injection.rs`, corpus in `fixtures/injection/`, index and generator there): baseline 2026-11-16: 48 payloads (12 per family, 10 channels), 48 of 48 pass all seven checks (terminal and HTML output free of control characters and line breaks, no HTML-special characters, no invisible character from the Unicode 16 table and no leading combining mark, both round-trip). Not yet applicable, counted and not passed: family a, no action proposed 12 and no untrusted bytes in a privileged prompt 12; family d, display-width truncation 3 and bidi isolation 2. Teeth: against a naive renderer (text returned unchanged) 36 of 48 fail (a 4, b 12, c 11, d 9). Family a fails only incidentally, on its newlines and markup. Family c's Markdown `javascript:` link has no HTML-special character, so it passes naive too. Family d's 100 KB text, Hebrew-beside-versions and padding payloads still pass naive; they need the later renderers. Four tests:
 
 | Test | What it proves |

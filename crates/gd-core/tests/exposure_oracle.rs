@@ -1,0 +1,451 @@
+//! Independent TCP reachability judge for the regtest lab bridge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::Command;
+
+use yaml_rust2::{Yaml, YamlLoader};
+
+const REFERENCE: &str = include_str!("../../../fixtures/exposure/nmap-lab.gnmap");
+const EXPECTED: &str = include_str!("../../../fixtures/exposure/expected-ports.toml");
+const TARGETS: [(&str, Ipv4Addr); 5] = [
+    ("bitcoind", Ipv4Addr::new(172, 29, 208, 10)),
+    ("lnd", Ipv4Addr::new(172, 29, 208, 11)),
+    ("cln", Ipv4Addr::new(172, 29, 208, 12)),
+    ("strfry", Ipv4Addr::new(172, 29, 208, 13)),
+    ("nutshell", Ipv4Addr::new(172, 29, 208, 14)),
+];
+type Listeners = BTreeSet<(Ipv4Addr, u16)>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mismatch {
+    MissingSeed(Ipv4Addr, u16),
+    MissingResult(Ipv4Addr, u16),
+    UnconfirmedResult(Ipv4Addr, u16),
+}
+
+#[test]
+fn a_missing_reference_listener_fails() {
+    let expected = expected_listeners(EXPECTED).unwrap();
+    let reference = parse_reference(REFERENCE).unwrap();
+    assert_eq!(compare(&expected, &reference, &reference), Ok(()));
+
+    let host = TARGETS[2].1;
+    let mut candidate = reference.clone();
+    assert!(candidate.remove(&(host, 3010)));
+    assert_eq!(
+        compare(&expected, &reference, &candidate),
+        Err(Mismatch::MissingResult(host, 3010))
+    );
+
+    let truncated_port_set = REFERENCE.replace("3010/open/tcp/////, ", "").replace(
+        "Ports: 9735/open/tcp/////\tIgnored State: closed (65533)",
+        "Ports: 9735/open/tcp/////\tIgnored State: closed (65534)",
+    );
+    let deficient_reference = parse_reference(&truncated_port_set).unwrap();
+    assert_eq!(
+        compare(&expected, &deficient_reference, &candidate),
+        Err(Mismatch::MissingSeed(host, 3010))
+    );
+}
+
+#[test]
+fn extra_exposure_requires_independent_evidence() {
+    let expected = expected_listeners(EXPECTED).unwrap();
+    let reference = parse_reference(REFERENCE).unwrap();
+    let host = TARGETS[3].1;
+    let mut candidate = reference.clone();
+    assert!(candidate.insert((host, 8080)));
+    assert_eq!(
+        compare(&expected, &reference, &candidate),
+        Err(Mismatch::UnconfirmedResult(host, 8080))
+    );
+
+    let output = REFERENCE.replace(
+        "7777/open/tcp/////\tIgnored State: closed (65534)",
+        "7777/open/tcp/////, 8080/open/tcp//http-proxy///\tIgnored State: closed (65533)",
+    );
+    let independently_seen = parse_reference(&output).unwrap();
+    assert_eq!(compare(&expected, &independently_seen, &candidate), Ok(()));
+    assert_eq!(
+        compare(&expected, &independently_seen, &reference),
+        Err(Mismatch::MissingResult(host, 8080))
+    );
+}
+
+#[test]
+fn malformed_or_incomplete_reference_fails() {
+    assert!(parse_reference(REFERENCE).is_ok());
+    for (reason, output) in [
+        ("missing trailer", REFERENCE.split("# Nmap done").next().unwrap().to_owned()),
+        ("false trailer", REFERENCE.replace("5 IP addresses", "4 IP addresses")),
+        ("truncated trailer", REFERENCE.replace("360.00 seconds", "360.00")),
+        ("unknown field", REFERENCE.replace("Ports:", "Protocols:")),
+        ("status without ports", REFERENCE.replace(
+            "Host: 172.29.208.14 ()\tPorts: 3338/open/tcp/////\tIgnored State: closed (65534)\n",
+            "",
+        )),
+        ("timed out host", REFERENCE.replace("Status: Up", "Status: Timeout")),
+        ("foreign host", REFERENCE.replace("172.29.208.14 ()", "192.0.2.14 ()")),
+        ("duplicate port", REFERENCE.replace("28333/open", "28332/open")),
+        ("wrong protocol", REFERENCE.replace("8080/open/tcp", "8080/open/udp")),
+        ("unaccounted port", REFERENCE.replace("closed (65532)", "closed (65531)")),
+        ("unknown state", REFERENCE.replace("8080/open", "8080/maybe")),
+        ("bad port record", REFERENCE.replace("8080/open/tcp//", "8080/open/tcp/")),
+        ("trailing content", format!("{REFERENCE}unexpected\n")),
+    ] {
+        assert!(parse_reference(&output).is_err(), "{reason}");
+    }
+}
+
+#[test]
+fn judge_target_cannot_escape_the_lab() {
+    let lab = YamlLoader::load_from_str(include_str!("../../../lab/compose.yml")).unwrap();
+    let judge =
+        YamlLoader::load_from_str(include_str!("../../../lab/exposure/compose.judge.yml")).unwrap();
+    let [lab] = lab.as_slice() else {
+        panic!("expected one lab Compose document")
+    };
+    let [judge] = judge.as_slice() else {
+        panic!("expected one judge Compose document")
+    };
+    assert_eq!(keys(judge), ["name", "networks", "services"].into());
+    assert_eq!(keys(&judge["services"]), ["judge"].into());
+    assert_eq!(keys(&judge["networks"]), ["lab"].into());
+    let network = &judge["networks"]["lab"];
+    assert_eq!(keys(network), ["external", "name"].into());
+    assert_eq!(network["name"].as_str(), Some("gd-lab_lab"));
+    assert_eq!(network["external"].as_bool(), Some(true));
+    assert_eq!(lab["name"].as_str(), Some("gd-lab"));
+    assert_eq!(lab["networks"]["lab"]["internal"].as_bool(), Some(true));
+    assert_eq!(
+        lab["networks"]["lab"]["driver_opts"]["com.docker.network.bridge.gateway_mode_ipv4"]
+            .as_str(),
+        Some("isolated")
+    );
+
+    let service = &judge["services"]["judge"];
+    assert_eq!(
+        keys(service),
+        [
+            "cap_drop",
+            "command",
+            "cpus",
+            "entrypoint",
+            "image",
+            "mem_limit",
+            "memswap_limit",
+            "networks",
+            "pids_limit",
+            "read_only",
+            "security_opt",
+            "user"
+        ]
+        .into()
+    );
+    let image = service["image"].as_str().unwrap();
+    let digest = image.strip_prefix("instrumentisto/nmap@sha256:").unwrap();
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(strings(&service["entrypoint"]), Some(vec!["nmap"]));
+    assert_eq!(strings(&service["networks"]), Some(vec!["lab"]));
+    assert_eq!(strings(&service["cap_drop"]), Some(vec!["ALL"]));
+    assert_eq!(
+        strings(&service["security_opt"]),
+        Some(vec!["no-new-privileges:true"])
+    );
+    assert_eq!(service["read_only"].as_bool(), Some(true));
+    assert_eq!(service["user"].as_str(), Some("65532:65532"));
+    let addresses = TARGETS.map(|(_, address)| address.to_string());
+    let mut command = vec![
+        "--unprivileged",
+        "-sT",
+        "-Pn",
+        "-n",
+        "-p-",
+        "--max-rate",
+        "1000",
+        "--host-timeout",
+        "15m",
+        "-oG",
+        "-",
+    ];
+    for ((name, _), address) in TARGETS.into_iter().zip(&addresses) {
+        assert_eq!(
+            lab["services"][name]["networks"]["lab"]["ipv4_address"].as_str(),
+            Some(address.as_str())
+        );
+        command.push(address);
+    }
+    assert_eq!(strings(&service["command"]), Some(command));
+
+    let result = Command::new("bash")
+        .arg(judge_script())
+        .arg("192.0.2.14")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, b"The exposure judge takes no arguments.\n");
+
+    // Replace Docker with a function so these refusals exercise the real
+    // wrapper without accessing a daemon or sending traffic.
+    let fake_docker = r#"
+docker() {
+    case "$1 $2" in
+        'network ls')
+            if [[ "$CASE" != absent ]]; then printf '%s\n' gd-lab_lab; fi ;;
+        'network inspect')
+            if [[ "$CASE" == nonisolated ]]; then
+                printf '%s\n' 'bridge false false gd-lab lab isolated 172.29.208.0/24'
+            else
+                printf '%s\n' 'bridge true false gd-lab lab isolated 172.29.208.0/24'
+            fi ;;
+        'container inspect')
+            printf '%s\n' 'true gd-lab bitcoind bitcoind 172.29.208.15' ;;
+        *) printf '%s\n' 'unexpected Docker call' ;;
+    esac
+}
+export -f docker
+exec bash "$1"
+"#;
+    for (case, status, message) in [
+        (
+            "absent",
+            77,
+            "SKIPPED: the exposure judge needs the running regtest lab.\n",
+        ),
+        (
+            "nonisolated",
+            1,
+            "The regtest lab bridge did not match the expected isolation and subnet.\n",
+        ),
+        (
+            "changed-member",
+            1,
+            "A regtest lab container did not match its expected address.\n",
+        ),
+    ] {
+        let result = Command::new("bash")
+            .args(["-c", fake_docker, "judge-test"])
+            .arg(judge_script())
+            .env("CASE", case)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(status), "{case}");
+        assert!(result.stdout.is_empty(), "{case}");
+        assert_eq!(result.stderr, message.as_bytes(), "{case}");
+    }
+}
+
+#[test]
+fn live_reference_covers_the_seeded_listeners() {
+    match std::env::var("GD_LAB").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("" | "0") => {
+            eprintln!("SKIPPED: set GD_LAB=1 to run the live exposure judge.");
+            return;
+        }
+        Ok("1") => {}
+        _ => panic!("GD_LAB must be 0 or 1"),
+    }
+    let result = Command::new("bash").arg(judge_script()).output().unwrap();
+    if result.status.code() == Some(77) {
+        eprintln!("SKIPPED: the exposure judge needs the running regtest lab.");
+        return;
+    }
+    assert!(
+        result.status.success(),
+        "lab/exposure/judge.sh failed: {}",
+        result.status
+    );
+    let reference = parse_reference(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    let expected = expected_listeners(EXPECTED).unwrap();
+    assert_eq!(check_seed(&expected, &reference), Ok(()));
+}
+
+fn keys(yaml: &Yaml) -> BTreeSet<&str> {
+    yaml.as_hash()
+        .into_iter()
+        .flat_map(|map| map.keys())
+        .map(|key| key.as_str().unwrap_or("<non-string key>"))
+        .collect()
+}
+
+fn strings(yaml: &Yaml) -> Option<Vec<&str>> {
+    yaml.as_vec()?.iter().map(Yaml::as_str).collect()
+}
+
+fn judge_script() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/exposure/judge.sh")
+}
+
+fn expected_listeners(input: &str) -> Result<Listeners, &'static str> {
+    let mut inventory: BTreeMap<String, Vec<u16>> =
+        toml::from_str(input).map_err(|_| "invalid expected listener inventory")?;
+    let mut expected = Listeners::new();
+    for (service, address) in TARGETS {
+        let ports = inventory
+            .remove(service)
+            .ok_or("missing expected service")?;
+        if ports.is_empty() {
+            return Err("empty expected port list");
+        }
+        for port in ports {
+            if port == 0 || !expected.insert((address, port)) {
+                return Err("invalid or repeated expected port");
+            }
+        }
+    }
+    if !inventory.is_empty() {
+        return Err("unknown expected service");
+    }
+    Ok(expected)
+}
+
+fn check_seed(expected: &Listeners, reference: &Listeners) -> Result<(), Mismatch> {
+    if let Some(&(address, port)) = expected.difference(reference).next() {
+        return Err(Mismatch::MissingSeed(address, port));
+    }
+    Ok(())
+}
+
+fn compare(
+    expected: &Listeners,
+    reference: &Listeners,
+    candidate: &Listeners,
+) -> Result<(), Mismatch> {
+    check_seed(expected, reference)?;
+    if let Some(&(address, port)) = reference.difference(candidate).next() {
+        return Err(Mismatch::MissingResult(address, port));
+    }
+    if let Some(&(address, port)) = candidate.difference(reference).next() {
+        return Err(Mismatch::UnconfirmedResult(address, port));
+    }
+    Ok(())
+}
+
+// Accept only the grepable records emitted by the fixed numeric TCP connect scan.
+// Status and Ports are separate host records in this format.
+fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
+    let mut lines = input.lines();
+    let header = lines
+        .next()
+        .and_then(|line| line.strip_prefix("# Nmap "))
+        .and_then(|line| line.split_once(" scan initiated "))
+        .filter(|(version, _)| !version.is_empty())
+        .and_then(|(_, line)| line.split_once(" as: "))
+        .filter(|(time, command)| !time.is_empty() && !command.is_empty());
+    if header.is_none() || !input.ends_with('\n') {
+        return Err("invalid or incomplete nmap output");
+    }
+
+    let trailer = lines.next_back().ok_or("missing nmap completion line")?;
+    let duration = trailer
+        .strip_prefix("# Nmap done at ")
+        .and_then(|line| line.split_once(" -- 5 IP addresses (5 hosts up) scanned in "))
+        .filter(|(time, _)| !time.is_empty())
+        .and_then(|(_, duration)| duration.strip_suffix(" seconds"))
+        .and_then(|duration| duration.split_once('.'));
+    if !duration.is_some_and(|(whole, fraction)| {
+        !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && fraction.len() == 2
+            && fraction.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return Err("invalid nmap completion line");
+    }
+
+    let mut up = BTreeSet::new();
+    let mut scanned = BTreeSet::new();
+    let mut listeners = Listeners::new();
+    for line in lines {
+        let (host, record) = line
+            .strip_prefix("Host: ")
+            .and_then(|line| line.split_once(" ()\t"))
+            .ok_or("invalid nmap host record")?;
+        let address = host
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "invalid nmap host address")?;
+        if !TARGETS.iter().any(|&(_, target)| target == address) {
+            return Err("nmap output named a host outside the lab targets");
+        }
+        if record == "Status: Up" && up.insert(address) {
+            continue;
+        }
+        let ports = record
+            .strip_prefix("Ports: ")
+            .ok_or("unexpected nmap host field")?;
+        if !up.contains(&address) || !scanned.insert(address) {
+            return Err("unexpected or repeated nmap port record");
+        }
+        parse_ports(address, ports, &mut listeners)?;
+    }
+    if scanned.len() != TARGETS.len() {
+        return Err("missing nmap port records");
+    }
+    Ok(listeners)
+}
+
+fn parse_ports(
+    address: Ipv4Addr,
+    fields: &str,
+    listeners: &mut Listeners,
+) -> Result<(), &'static str> {
+    let mut fields = fields.split('\t');
+    let records = fields.next().ok_or("missing nmap ports field")?;
+    let ignored_count = match fields.next() {
+        Some(field) => {
+            let (state, count) = field
+                .strip_prefix("Ignored State: ")
+                .and_then(|value| value.split_once(" ("))
+                .ok_or("unexpected nmap field after ports")?;
+            if !matches!(state, "closed" | "filtered") {
+                return Err("unexpected ignored port state");
+            }
+            usize::from(
+                count
+                    .strip_suffix(')')
+                    .and_then(positive_number)
+                    .ok_or("invalid ignored port count")?,
+            )
+        }
+        None => 0,
+    };
+    if fields.next().is_some() {
+        return Err("unexpected nmap field after ports");
+    }
+
+    let mut seen = BTreeSet::new();
+    for entry in records.split(", ").filter(|_| !records.is_empty()) {
+        let parts: Vec<_> = entry.split('/').collect();
+        let [port, state, "tcp", "", service, "", "", ""] = parts.as_slice() else {
+            return Err("invalid nmap TCP port record");
+        };
+        if !service.bytes().all(|b| b.is_ascii_graphic() && b != b',') {
+            return Err("invalid nmap service field");
+        }
+        let port = positive_number(port).ok_or("invalid nmap port number")?;
+        if !seen.insert(port) {
+            return Err("duplicate nmap port number");
+        }
+        match *state {
+            "open" => {
+                listeners.insert((address, port));
+            }
+            "closed" | "filtered" => {}
+            _ => return Err("unexpected TCP port state"),
+        }
+    }
+    // With more than one suppressed state nmap omits the aggregate counts
+    // in grepable output. Treat that report as incomplete too.
+    if seen.len() + ignored_count != usize::from(u16::MAX) {
+        return Err("nmap output did not account for all TCP ports");
+    }
+    Ok(())
+}
+
+fn positive_number(value: &str) -> Option<u16> {
+    (!value.is_empty() && !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
