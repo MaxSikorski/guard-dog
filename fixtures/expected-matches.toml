@@ -8,12 +8,10 @@
 #
 # Each [[expect]] makes two separate calls, and the result follows from them:
 #   version   = "in-range" | "out-of-range" | "unknown" | "not-applicable"
-#               Only affected[] entries that apply to the setup count. An entry
-#               whose database_specific.platform names a platform the setup is
-#               not on (for example "32-bit systems, or blocks stored on a FAT32
-#               file system" on a 64-bit setup with blocks on tmpfs) does not
-#               apply. not-applicable: no product in the setup has any of the
-#               advisory's packages (see [[product]]).
+#               Only affected[] entries that can apply count. A synthetic setup's
+#               stated arch can settle word-size scope. A recorded setup's image
+#               arch leaves it open. Use not-applicable only where the setup
+#               establishes that it has none of the advisory's products.
 #   condition = "met" | "not-met" | "unknown"
 #               The advisory's required conditions (database_specific.guard_dog,
 #               every condition without required = false, service_running
@@ -42,6 +40,30 @@
 #   marked review = "max" with a question; results unchanged. The node has no
 #   P2P peers at all, yet both advisories list the peer conditions as optional.
 #   The marked pairs are pinned in REVIEW_PAIRS in the test.
+# - X2: On 2026-11-30 Max answered Q3, "Yes, add that rule". Each lab fact
+#   clears only what its source examined. Max approved the seed-history rows
+#   in Q2 ("Yes, approve both"). Each row covers only the seeds used in its
+#   own setup. In Q4 Max answered "Yes, keep trusting it (Recommended)" about
+#   a service's own version answer inside its locked, exact-image container.
+#   These are the changed labels, all on lab-regtest:
+#   CVE-2024-3094: result not-affected -> possibly-affected, version out-of-range -> unknown.
+#   CVE-2024-49379: result not-affected -> possibly-affected, version not-applicable -> unknown,
+#   condition not-met -> unknown.
+#   CVE-2026-117346: result not-affected -> possibly-affected, version out-of-range -> unknown.
+#   CVE-2026-117349: result not-affected -> possibly-affected, version out-of-range -> unknown.
+#   Coldcard: version not-applicable -> unknown. Its result remains not-affected and its condition not-met.
+#
+#   Delivery change: On 2026-12-01 at 18:12 Max delegated the decision to Claude:
+#   "apply what you think is best for what you are waiting on me on. be thorough in your work and reasoning".
+#   Max can reverse Claude's decision. A stated Medium or Low finding with an
+#   open question joins the summary DM instead of going Quiet. The only change
+#   on the Judge B setups is lab-regtest x CVE-2026-117346, Quiet -> UnverifiedOnly
+#   (summary), changing the alert / summary / quiet split from 4 / 4 / 1 to
+#   4 / 5 / 0. An Affected finding the vendor rated Low or Medium stays Quiet
+#   (R1.6), while the same finding with an open question joins the summary, so
+#   a confirmed Low or Medium finding is quieter than an unconfirmed one.
+#   M8b pins delivery in lab_regtest_findings_exact, lost_facts_join_the_summary
+#   and delivery_classes_on_live_shaped.
 
 format = 1
 
@@ -175,7 +197,12 @@ evidence = "description: SYNTHETIC setup, the lab's exact configuration; lab/com
 name = "option_enabled"
 subject = "invoice HTLC interceptor (or any HtlcModifier RPC client)"
 value = "false"
-evidence = "description: SYNTHETIC setup built from the regtest lab's exact configuration, which has no tapd and no Lightning Terminal (the service tapd is not in this setup)"
+evidence = "SYNTHETIC setup, the lab's exact configuration: lab/compose.yml defines no tapd or Lightning Terminal; lnd's gRPC listens only on 127.0.0.1 inside its own container (--rpclisten=127.0.0.1:10009); its REST listens on the lab network (--restlisten=0.0.0.0:8080), but no macaroon with invoice rights ever leaves lnd's own tmpfs (only an info:read macaroon is baked and copied out); nothing in the lab calls HtlcModifier, so no HtlcModifier client of any kind is in this setup"
+
+[[setup.fact]]
+name = "seed_generated_on_firmware_in_range"
+value = "false"
+evidence = "SYNTHETIC setup: it holds only keys the lab generates; no wallet seed used in this setup was made on a Coldcard"
 
 [[setup]]
 id = "lab-regtest"
@@ -243,7 +270,7 @@ evidence = "Alpine 3.18 image: no xz, no liblzma file, apk has neither xz nor xz
 name = "p2p_inbound_or_outbound_peers"
 service = "bitcoin-core"
 value = "false"
-evidence = "lab/compose.yml: bitcoind runs with -listen=0, -dnsseed=0, -fixedseeds=0, no -connect or -addnode, and the lab network is internal with no published ports"
+evidence = "lab/compose.yml: bitcoind runs with -listen=0, -dnsseed=0, -fixedseeds=0, no -connect or -addnode, and the lab network is internal with no published ports; the recorded getnetworkinfo reply (fixtures/lab-recorded) shows connections_in 0 and connections_out 0"
 
 [[setup.fact]]
 name = "node_builds_block_templates"
@@ -262,7 +289,12 @@ evidence = "lab/compose.yml: the lnd command line has no --nobootstrap, so the o
 name = "option_enabled"
 subject = "invoice HTLC interceptor (or any HtlcModifier RPC client)"
 value = "false"
-evidence = "lab/compose.yml: no tapd or Lightning Terminal service is defined (the service tapd is not in this setup)"
+evidence = "lab/compose.yml defines no tapd or Lightning Terminal; lnd's gRPC listens only on 127.0.0.1 inside its own container (--rpclisten=127.0.0.1:10009); its REST listens on the lab network (--restlisten=0.0.0.0:8080), but no macaroon with invoice rights ever leaves lnd's own tmpfs (only an info:read macaroon is baked and copied out); nothing in the lab calls HtlcModifier, so no HtlcModifier client of any kind is in this setup"
+
+[[setup.fact]]
+name = "seed_generated_on_firmware_in_range"
+value = "false"
+evidence = "the regtest lab holds only keys lab/up.sh generates (a throwaway --noseedbackup LND wallet, Core Lightning's and bitcoind's regtest wallets); no wallet seed used in this setup was made on a Coldcard"
 
 # Expectations for lab-old-synthetic.
 
@@ -462,10 +494,11 @@ reason = "LND 0.18.4-beta is inside 0.18.4-beta to fixed 0.19.0-beta, but the re
 [[expect]]
 setup = "lab-regtest"
 advisory = "CVE-2024-3094"
-result = "not-affected"
-version = "out-of-range"
+result = "possibly-affected"
+version = "unknown"
 condition = "met"
-reason = "Affected is xz 5.6.0 to 5.6.1; the pinned images carry liblzma 5.4.1 (bitcoind, cln), xz 5.8.1 (nutshell) and none (lnd, strfry), read from each image on 2026-11-16 (see packages_from)."
+reason = "the pinned images' files were read by hand (arm64 only); neither the running containers nor the host were"
+question = "Guard Dog did not check the host or the running containers for xz-utils. Which xz-utils version, if any, is installed on the host and in each running container?"
 
 [[expect]]
 setup = "lab-regtest"
@@ -486,10 +519,11 @@ reason = "LND 0.21.6-beta is not below the fix 0.17.0-beta (SEMVER range 0 to fi
 [[expect]]
 setup = "lab-regtest"
 advisory = "CVE-2024-49379"
-result = "not-affected"
-version = "not-applicable"
-condition = "not-met"
-reason = "Required service_running umbrelos is not met: the lab runs no umbrelOS."
+result = "possibly-affected"
+version = "unknown"
+condition = "unknown"
+reason = "lab/up.sh writes platform = \"docker\" as a fixed text and never reads the host's system, and umbrelOS itself runs Docker"
+question = "Guard Dog did not check which system the host itself runs. Is this host running umbrelOS, and which version?"
 
 [[expect]]
 setup = "lab-regtest"
@@ -534,19 +568,21 @@ reason = "Bitcoin Core 32.1 is in neither range 28.0 to fixed 28.3 nor 29.0 to f
 [[expect]]
 setup = "lab-regtest"
 advisory = "CVE-2026-117346"
-result = "not-affected"
-version = "out-of-range"
+result = "possibly-affected"
+version = "unknown"
 condition = "met"
-reason = "32.1 is the fix in the entry for 64-bit systems (32.0 to fixed 32.1); the unfixed entry is scoped by its database_specific.platform to 32-bit systems or blocks on FAT32 and does not apply to the lab (64-bit images, blocks on tmpfs)."
+reason = "the lab's arch is the images' metadata, not the bitcoind executable's word size, and subversion can't tell 32.1 from 32.1rc1"
+question = "This advisory applies only to some builds. Is this Bitcoin Core program a 32-bit build, or are its blocks stored on FAT32?"
 review = "max"
 
 [[expect]]
 setup = "lab-regtest"
 advisory = "CVE-2026-117349"
-result = "not-affected"
-version = "out-of-range"
+result = "possibly-affected"
+version = "unknown"
 condition = "met"
-reason = "Bitcoin Core 32.1 is exactly the fix of the 32 line (range 32.0 to fixed 32.1), so it is out of range."
+reason = "32.1 is the fix, but the lab reads Core's version from subversion, which drops rcN, so the running build could be 32.1rc1, which is affected"
+question = "What full version does bitcoind report, including any rcN?"
 
 [[expect]]
 setup = "lab-regtest"
@@ -600,9 +636,9 @@ reason = "Core Lightning 26.06.9 is not below the fix 26.06.8 (range 0 to fixed 
 setup = "lab-regtest"
 advisory = "x_coinkite-2026-07-coldcard-weak-seed-entropy"
 result = "not-affected"
-version = "not-applicable"
+version = "unknown"
 condition = "not-met"
-reason = "Required hardware_model Mk2, Mk3, Mk4, Mk5 or Q is not met: the lab has no Coldcard and no hardware wallet."
+reason = "the recorder does not look for hardware devices, so whether a Coldcard is used with this lab is unknown; no seed used in this setup was made on a Coldcard (the seed-history row for this setup, approved by Max on 2026-11-30), so required seed_generated_on_firmware_in_range is not met"
 
 [[expect]]
 setup = "lab-regtest"
