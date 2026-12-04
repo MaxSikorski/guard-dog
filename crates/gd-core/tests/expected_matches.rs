@@ -3,15 +3,14 @@
 //! exists, and the judge that scores a matcher against them.
 //!
 //! Deterministic: no network, no Docker, no clock. Advisory ids, packages,
-//! platform scopes and condition services come from `advisories/corpus/*.json`;
-//! the lab's service versions come from the pinned image labels in
-//! `lab/compose.yml` (the labels `lab/up.sh` checks the running services
-//! against). Everything is kept in sorted maps and sets.
+//! platform scopes, range boundaries and condition services come from
+//! `advisories/corpus/*.json`. `lab/up.sh` reads versions from the running
+//! services and checks them against the labels in `lab/compose.yml`.
 //!
 //! Platform scoping: an affected[] entry with `database_specific.platform`
 //! applies only to setups on that platform (`PLATFORM_SCOPES`). An entry that
-//! doesn't apply is ignored by the version call, the same rule the file's
-//! header states.
+//! cannot apply is ignored by the version call. Image architecture does not
+//! establish the executable's word size in a recorded setup.
 
 // Test-only crate: its helper functions (not just `#[test]` ones) read files and
 // check data, and a panic there is a failed check. The workspace panic lints
@@ -26,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
@@ -34,6 +34,10 @@ use yaml_rust2::YamlLoader;
 const FILE: &str = "fixtures/expected-matches.toml";
 /// The setups judged today, in file order. A new setup is added here and in the file.
 const SETUPS: [&str; 2] = ["lab-old-synthetic", "lab-regtest"];
+const SETUP_COUNTS: [(&str, [usize; 3]); 2] = [
+    ("lab-old-synthetic", [7, 14, 2]),
+    ("lab-regtest", [0, 19, 4]),
+];
 const RESULTS: [&str; 3] = ["affected", "not-affected", "possibly-affected"];
 const VERSION_STATES: [&str; 4] = ["in-range", "out-of-range", "unknown", "not-applicable"];
 const CONDITION_STATES: [&str; 3] = ["met", "not-met", "unknown"];
@@ -60,6 +64,10 @@ const SETUP_KEYS: [&str; 13] = [
 const SERVICE_KEYS: [&str; 2] = ["id", "version"];
 const FACT_KEYS: [&str; 5] = ["evidence", "name", "service", "subject", "value"];
 const FACT_VALUES: [&str; 3] = ["true", "false", "unknown"];
+const ANY_CLIENT_SUBJECTS: [&str; 1] =
+    ["invoice HTLC interceptor (or any HtlcModifier RPC client)"];
+const PLATFORM_PRODUCTS: [&str; 1] = ["umbrelos"];
+const DEVICE_PRODUCTS: [&str; 1] = ["coldcard"];
 /// Condition names that take an argument; a fact for one carries it as `subject`.
 const ARGUMENT_FACTS: [&str; 5] = [
     "backend_in_use",
@@ -120,6 +128,7 @@ struct MatchInput<'a> {
 struct Entry {
     package: String,
     platform: Option<String>,
+    version_boundaries: BTreeSet<String>,
 }
 
 /// One required condition of an advisory: its fact name and its argument, if any.
@@ -188,6 +197,14 @@ fn corpus() -> Corpus {
                 platform: a["database_specific"]["platform"]
                     .as_str()
                     .map(str::to_owned),
+                version_boundaries: a["ranges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|range| range["events"].as_array().into_iter().flatten())
+                    .flat_map(|event| ["fixed", "introduced"].map(|key| &event[key]))
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect(),
             })
             .collect();
         let id = v["id"].as_str().unwrap().to_owned();
@@ -362,15 +379,17 @@ fn implied(version: &str, condition: &str) -> &'static str {
     }
 }
 
-fn scope_applies(platform: &str, arch: &str, storage: &str) -> Option<bool> {
+fn scope_applies(platform: &str, source: &str, arch: &str, storage: &str) -> Option<bool> {
     PLATFORM_SCOPES
         .iter()
         .find(|(name, _)| *name == platform)
-        .map(|(_, applies)| applies(arch, storage))
+        // The recorder reads image metadata, so either executable word size is possible.
+        .map(|(_, applies)| source == "lab" || applies(arch, storage))
 }
 
 /// What a setup is, as far as matching goes.
 struct Setup {
+    source: String,
     arch: String,
     storage: String,
     /// The OSV packages of every product present in the setup.
@@ -379,8 +398,10 @@ struct Setup {
     chain: String,
     /// Does the setup record package versions (`[[setup.package]]`)?
     has_packages: bool,
-    /// Ids of the services the setup runs.
-    services: BTreeSet<String>,
+    /// Ids and versions of the services the setup runs.
+    services: BTreeMap<String, String>,
+    /// OSV packages examined only as files inside images, including rows saying "none".
+    container_packages: BTreeSet<String>,
     /// Products with a recorded package version other than "none".
     package_products: BTreeSet<String>,
     /// Each fact row.
@@ -408,7 +429,7 @@ const REVIEW_PAIRS: [(&str, &str); 4] = [
 
 /// Every pair's result, pinned: an offsetting change that keeps the alert
 /// totals still fails. Per setup: lab-old-synthetic 7 affected, 14
-/// not-affected, 2 possibly-affected; lab-regtest 0, 23, 0. Changing a result
+/// not-affected, 2 possibly-affected; lab-regtest 0, 19, 4. Changing a result
 /// means editing this list in the same pull request.
 const PINNED_RESULTS: [(&str, &str, &str); 46] = [
     ("lab-old-synthetic", "CVE-2024-3094", "possibly-affected"),
@@ -470,17 +491,17 @@ const PINNED_RESULTS: [(&str, &str, &str); 46] = [
         "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
         "not-affected",
     ),
-    ("lab-regtest", "CVE-2024-3094", "not-affected"),
+    ("lab-regtest", "CVE-2024-3094", "possibly-affected"),
     ("lab-regtest", "CVE-2024-35202", "not-affected"),
     ("lab-regtest", "CVE-2024-38359", "not-affected"),
-    ("lab-regtest", "CVE-2024-49379", "not-affected"),
+    ("lab-regtest", "CVE-2024-49379", "possibly-affected"),
     ("lab-regtest", "CVE-2024-52911", "not-affected"),
     ("lab-regtest", "CVE-2024-52922", "not-affected"),
     ("lab-regtest", "CVE-2025-46598", "not-affected"),
     ("lab-regtest", "CVE-2025-62859", "not-affected"),
     ("lab-regtest", "CVE-2025-62861", "not-affected"),
-    ("lab-regtest", "CVE-2026-117346", "not-affected"),
-    ("lab-regtest", "CVE-2026-117349", "not-affected"),
+    ("lab-regtest", "CVE-2026-117346", "possibly-affected"),
+    ("lab-regtest", "CVE-2026-117349", "possibly-affected"),
     ("lab-regtest", "CVE-2026-119757", "not-affected"),
     ("lab-regtest", "GHSA-wj92-jhwh-85j5", "not-affected"),
     ("lab-regtest", "PYSEC-2025-89", "not-affected"),
@@ -541,7 +562,7 @@ type PinnedFact = (
     Option<&'static str>,
     &'static str,
 );
-const PINNED_FACTS: [PinnedFact; 8] = [
+const PINNED_FACTS: [PinnedFact; 10] = [
     (
         "lab-old-synthetic",
         "p2p_inbound_or_outbound_peers",
@@ -571,6 +592,13 @@ const PINNED_FACTS: [PinnedFact; 8] = [
         "false",
     ),
     (
+        "lab-old-synthetic",
+        "seed_generated_on_firmware_in_range",
+        None,
+        None,
+        "false",
+    ),
+    (
         "lab-regtest",
         "p2p_inbound_or_outbound_peers",
         Some("bitcoin-core"),
@@ -596,6 +624,13 @@ const PINNED_FACTS: [PinnedFact; 8] = [
         "option_enabled",
         None,
         Some("invoice HTLC interceptor (or any HtlcModifier RPC client)"),
+        "false",
+    ),
+    (
+        "lab-regtest",
+        "seed_generated_on_firmware_in_range",
+        None,
+        None,
         "false",
     ),
 ];
@@ -605,6 +640,7 @@ const IGNORED_PACKAGES: [&str; 0] = [];
 
 /// The advisory whose fix is a chain condition that regtest does not meet.
 const DNS_ADVISORY: &str = "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic";
+const TAPD_ADVISORY: &str = "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled";
 
 /// Advisories whose conditions the vendor withheld (the corpus marks them with
 /// `details_withheld_by_vendor`; the test fails if this list and the marks
@@ -614,18 +650,25 @@ const DNS_ADVISORY: &str = "x_lightning-labs-2026-lnd-dns-bootstrap-type-asserti
 const UNDISCLOSED_CONDITIONS: [&str; 1] = ["x_cln-2026-v26.06.8-unspecified-vulnerabilities"];
 
 /// The fact row that answers one required condition, if there is one. A row
-/// answers a condition only for the same service: the service itself when the
-/// setup runs it, no service when it does not.
+/// answers a service-specific condition for the named service when it runs,
+/// and has no service when it does not. Any-client subjects are setup-wide.
 fn find_row<'a>(
     req: &Required,
     s: &'a Setup,
     alias_to_id: &BTreeMap<String, String>,
 ) -> Option<&'a FactRow> {
-    let want: Option<Option<String>> = req
-        .service
-        .as_ref()
-        .and_then(|c| alias_to_id.get(c))
-        .map(|id| s.services.contains(id).then(|| id.clone()));
+    let want = if req
+        .subject
+        .as_deref()
+        .is_some_and(|x| ANY_CLIENT_SUBJECTS.contains(&x))
+    {
+        Some(None)
+    } else {
+        req.service
+            .as_ref()
+            .and_then(|c| alias_to_id.get(c))
+            .map(|id| s.services.contains_key(id).then(|| id.clone()))
+    };
     s.fact_rows.iter().find(|r| {
         r.name == req.name
             && (req.subject.is_none() || r.subject == req.subject)
@@ -644,7 +687,7 @@ fn condition_value(
         "chain" => return req.any_of.as_ref().map(|any| any.contains(&s.chain)),
         "service_running" => {
             let id = alias_to_id.get(req.service.as_deref()?)?;
-            return Some(s.services.contains(id));
+            return Some(s.services.contains_key(id));
         }
         _ => {}
     }
@@ -691,11 +734,26 @@ fn has_local_path(s: &str) -> bool {
 }
 
 /// Check the whole file. Returns the expectations, or every problem found.
+struct CheckedFixture {
+    expects: Vec<Expect>,
+    setups: BTreeMap<String, Setup>,
+}
+
 fn check(
     text_in: &str,
     corpus: &Corpus,
     lab: &BTreeMap<String, String>,
 ) -> Result<Vec<Expect>, Vec<String>> {
+    let fixture = check_structure(text_in, corpus, lab)?;
+    check_pins(&fixture)?;
+    Ok(fixture.expects)
+}
+
+fn check_structure(
+    text_in: &str,
+    corpus: &Corpus,
+    lab: &BTreeMap<String, String>,
+) -> Result<CheckedFixture, Vec<String>> {
     let mut errors = Vec::new();
     let doc: Table = match text_in.parse() {
         Ok(t) => t,
@@ -733,6 +791,11 @@ fn check(
         }
         if products.insert(id.clone(), packages).is_some() {
             errors.push(format!("{what}: listed twice"));
+        }
+    }
+    for id in PLATFORM_PRODUCTS.into_iter().chain(DEVICE_PRODUCTS) {
+        if !products.contains_key(id) {
+            errors.push(format!("product {id}: missing [[product]] row"));
         }
     }
     for cond in corpus.conditions.iter().filter(|c| c.name == "chain") {
@@ -794,6 +857,7 @@ fn check(
                 errors.push(format!("{what}: service `{sid}` listed twice"));
             }
         }
+        let mut container_packages = BTreeSet::new();
         if s.contains_key("package") {
             if !s.contains_key("packages_from") {
                 errors.push(format!(
@@ -814,7 +878,9 @@ fn check(
                         "{what}: package is in `{inside}`, not a service here"
                     ));
                 }
-                if !products.contains_key(product) {
+                if let Some(packages) = products.get(product) {
+                    container_packages.extend(packages.iter().cloned());
+                } else {
                     errors.push(format!("{what}: package product `{product}` is unknown"));
                 }
                 if version != "none" {
@@ -905,10 +971,8 @@ fn check(
                         "{fwhat} {name}: the setup's services and chain already carry this; no row"
                     ));
                 }
-                // A row answers only the service its condition names: that
-                // service when the setup runs it; when it doesn't, no service
-                // and the value false (the service is absent, so its option
-                // can't be on).
+                // A service-specific row follows the named service. A row
+                // about every client belongs to the setup as a whole.
                 let named: Vec<String> = corpus
                     .conditions
                     .iter()
@@ -916,24 +980,32 @@ fn check(
                     .filter_map(|c| c.service.as_ref().and_then(|x| alias_to_id.get(x)))
                     .cloned()
                     .collect();
-                if !named.is_empty() {
-                    match service {
-                        Some(sv) if !named.iter().any(|n| n == sv) => errors.push(format!(
+                let any_client = subject
+                    .as_deref()
+                    .is_some_and(|x| ANY_CLIENT_SUBJECTS.contains(&x));
+                match service {
+                    Some(sv)
+                        if (any_client || !named.is_empty()) && !named.iter().any(|n| n == sv) =>
+                    {
+                        errors.push(format!(
                             "{fwhat} {name}: service `{sv}` is not a service any advisory condition names for this fact ({named:?})"
-                        )),
-                        Some(_) => {}
-                        None => {
-                            if named.iter().any(|n| services.contains_key(n)) {
-                                errors.push(format!(
-                                    "{fwhat} {name}: the setup runs the service this fact is about, so the row needs its `service`"
-                                ));
-                            } else if value != "false" {
-                                errors.push(format!(
-                                    "{fwhat} {name}: the setup doesn't run the service, so with no `service` the value must be false"
-                                ));
-                            }
+                        ));
+                    }
+                    Some(_) if any_client => errors.push(format!(
+                        "{fwhat} {name}: a fact about any client must have no `service`"
+                    )),
+                    None if !any_client && !named.is_empty() => {
+                        if named.iter().any(|n| services.contains_key(n)) {
+                            errors.push(format!(
+                                "{fwhat} {name}: the setup runs the service this fact is about, so the row needs its `service`"
+                            ));
+                        } else if value != "false" {
+                            errors.push(format!(
+                                "{fwhat} {name}: the setup doesn't run the service, so with no `service` the value must be false"
+                            ));
                         }
                     }
+                    _ => {}
                 }
                 let key = (name.clone(), subject.clone());
                 let row = (service.map(str::to_owned), value.to_owned());
@@ -972,12 +1044,14 @@ fn check(
         setups.insert(
             id,
             Setup {
+                source: source.to_owned(),
                 arch,
                 storage,
                 packages,
                 chain,
                 has_packages,
-                services: services.keys().cloned().collect(),
+                services,
+                container_packages,
                 package_products,
                 fact_rows,
             },
@@ -1033,17 +1107,61 @@ fn check(
             (None, _) => errors.push(format!("{what}: setup is not listed")),
             (_, None) => errors.push(format!("{what}: advisory is not in advisories/corpus/")),
             (Some(s), Some(entries)) => {
-                // Does any affected entry that applies to this setup name a
-                // package of a product the setup has?
+                let names_package = |product: &str, package: &String| {
+                    products
+                        .get(product)
+                        .is_some_and(|packages| packages.contains(package))
+                };
                 let mut mapped = false;
+                let mut container_only_package = false;
+                let mut core_boundary = false;
                 for entry in entries {
-                    let applies = match &entry.platform {
-                        None => true,
-                        Some(p) => scope_applies(p, &s.arch, &s.storage).unwrap_or(true),
-                    };
-                    mapped |= applies && s.packages.contains(&entry.package);
+                    if entry.platform.as_deref().is_some_and(|p| {
+                        scope_applies(p, &s.source, &s.arch, &s.storage) == Some(false)
+                    }) {
+                        continue;
+                    }
+                    mapped |= s.packages.contains(&entry.package);
+                    container_only_package |= s.container_packages.contains(&entry.package)
+                        && !s
+                            .services
+                            .keys()
+                            .any(|id| names_package(id, &entry.package));
+                    core_boundary |= names_package("bitcoin-core", &entry.package)
+                        && s.services
+                            .get("bitcoin-core")
+                            .is_some_and(|release| entry.version_boundaries.contains(release));
                 }
                 let ranged = version == "in-range" || version == "out-of-range";
+                if matches!(version, "out-of-range" | "not-applicable") && container_only_package {
+                    errors.push(format!(
+                        "{what}: container package rows alone cannot establish {version}"
+                    ));
+                }
+                if s.source == "lab" {
+                    if ranged && core_boundary {
+                        errors.push(format!(
+                            "{what}: recorded Core release equals a range boundary, so {version} is unproved"
+                        ));
+                    }
+                    if version == "not-applicable" {
+                        let names_product = |id| {
+                            entries
+                                .iter()
+                                .any(|entry| names_package(id, &entry.package))
+                        };
+                        if PLATFORM_PRODUCTS.into_iter().any(names_product) {
+                            errors.push(format!(
+                                "{what}: recorded setup does not examine the host platform"
+                            ));
+                        }
+                        if DEVICE_PRODUCTS.into_iter().any(names_product) {
+                            errors.push(format!(
+                                "{what}: recorded setup does not examine hardware devices"
+                            ));
+                        }
+                    }
+                }
                 if ranged && !mapped {
                     errors.push(format!(
                         "{what}: a version call needs an affected package that maps to a product in the setup"
@@ -1056,7 +1174,7 @@ fn check(
                 }
                 // Facts and expectations must not disagree silently: every
                 // required condition of an advisory whose product runs here
-                // has a fact row, unless the pair's condition is unknown.
+                // has a fact row.
                 // service_running is carried by the services list, and
                 // package_installed by the setup's package entries.
                 // The condition label must equal what the setup says about
@@ -1167,56 +1285,6 @@ fn check(
             ));
         }
     }
-    // Pinned results and fact rows.
-    let actual_results: BTreeSet<(String, String, String)> = out
-        .iter()
-        .map(|e| (e.setup.clone(), e.advisory.clone(), e.result.clone()))
-        .collect();
-    let pinned_results: BTreeSet<(String, String, String)> = PINNED_RESULTS
-        .iter()
-        .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
-        .collect();
-    if actual_results != pinned_results {
-        errors.push(format!(
-            "the results differ from PINNED_RESULTS in the test; only in the file: {:?}; only in the test: {:?}",
-            actual_results.difference(&pinned_results).collect::<Vec<_>>(),
-            pinned_results.difference(&actual_results).collect::<Vec<_>>()
-        ));
-    }
-    type Row = (String, String, Option<String>, Option<String>, String);
-    let actual_facts: BTreeSet<Row> = setups
-        .iter()
-        .flat_map(|(id, st)| {
-            st.fact_rows.iter().map(move |r| {
-                (
-                    id.clone(),
-                    r.name.clone(),
-                    r.service.clone(),
-                    r.subject.clone(),
-                    r.value.clone(),
-                )
-            })
-        })
-        .collect();
-    let pinned_facts: BTreeSet<Row> = PINNED_FACTS
-        .iter()
-        .map(|(a, b, c, d, e)| {
-            (
-                (*a).to_owned(),
-                (*b).to_owned(),
-                c.map(str::to_owned),
-                d.map(str::to_owned),
-                (*e).to_owned(),
-            )
-        })
-        .collect();
-    if actual_facts != pinned_facts {
-        errors.push(format!(
-            "the setups' fact rows differ from PINNED_FACTS in the test; only in the file: {:?}; only in the test: {:?}",
-            actual_facts.difference(&pinned_facts).collect::<Vec<_>>(),
-            pinned_facts.difference(&actual_facts).collect::<Vec<_>>()
-        ));
-    }
     // The withheld-conditions list is the corpus's own marks.
     let listed: BTreeSet<String> = UNDISCLOSED_CONDITIONS
         .iter()
@@ -1264,7 +1332,77 @@ fn check(
         }
     }
     if errors.is_empty() {
-        Ok(out)
+        Ok(CheckedFixture {
+            expects: out,
+            setups,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_pins(fixture: &CheckedFixture) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    // Pinned results and fact rows.
+    let actual_results: BTreeSet<(String, String, String)> = fixture
+        .expects
+        .iter()
+        .map(|e| (e.setup.clone(), e.advisory.clone(), e.result.clone()))
+        .collect();
+    let pinned_results: BTreeSet<(String, String, String)> = PINNED_RESULTS
+        .iter()
+        .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
+        .collect();
+    if actual_results != pinned_results {
+        errors.push(format!(
+            "the results differ from PINNED_RESULTS in the test; only in the file: {:?}; only in the test: {:?}",
+            actual_results.difference(&pinned_results).collect::<Vec<_>>(),
+            pinned_results.difference(&actual_results).collect::<Vec<_>>()
+        ));
+    }
+    type Row = (String, String, Option<String>, Option<String>, String);
+    let actual_facts: BTreeSet<Row> = fixture
+        .setups
+        .iter()
+        .flat_map(|(id, st)| {
+            st.fact_rows.iter().map(move |r| {
+                (
+                    id.clone(),
+                    r.name.clone(),
+                    r.service.clone(),
+                    r.subject.clone(),
+                    r.value.clone(),
+                )
+            })
+        })
+        .collect();
+    let pinned_facts: BTreeSet<Row> = PINNED_FACTS
+        .iter()
+        .map(|(a, b, c, d, e)| {
+            (
+                (*a).to_owned(),
+                (*b).to_owned(),
+                c.map(str::to_owned),
+                d.map(str::to_owned),
+                (*e).to_owned(),
+            )
+        })
+        .collect();
+    if actual_facts != pinned_facts {
+        errors.push(format!(
+            "the setups' fact rows differ from PINNED_FACTS in the test; only in the file: {:?}; only in the test: {:?}",
+            actual_facts.difference(&pinned_facts).collect::<Vec<_>>(),
+            pinned_facts.difference(&actual_facts).collect::<Vec<_>>()
+        ));
+    }
+    for (setup, want) in SETUP_COUNTS {
+        let got = result_counts(&fixture.expects, setup);
+        if got != want {
+            errors.push(format!("{setup}: expected counts {want:?}, got {got:?} (affected, not-affected, possibly-affected)"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
     } else {
         Err(errors)
     }
@@ -1277,6 +1415,15 @@ fn load() -> Vec<Expect> {
 
 fn count(expects: &[Expect], result: &str) -> usize {
     expects.iter().filter(|e| e.result == result).count()
+}
+
+fn result_counts(expects: &[Expect], setup: &str) -> [usize; 3] {
+    RESULTS.map(|result| {
+        expects
+            .iter()
+            .filter(|e| e.setup == setup && e.result == result)
+            .count()
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1341,35 +1488,14 @@ fn no_matcher_yet(_: MatchInput<'_>) -> Option<&'static str> {
 fn expected_matches_cover_every_setup_and_advisory() {
     let expects = load();
     assert_eq!(expects.len(), SETUPS.len() * corpus().entries.len());
-    for setup in SETUPS {
-        let mine: Vec<Expect> = expects
-            .iter()
-            .filter(|e| e.setup == setup)
-            .cloned()
-            .collect();
+    for (setup, want) in SETUP_COUNTS {
+        let got = result_counts(&expects, setup);
         eprintln!(
             "{setup}: affected {}, not-affected {}, possibly-affected {}",
-            count(&mine, "affected"),
-            count(&mine, "not-affected"),
-            count(&mine, "possibly-affected")
+            got[0], got[1], got[2]
         );
-    }
-    for (setup, want) in [
-        ("lab-old-synthetic", (7, 14, 2)),
-        ("lab-regtest", (0, 23, 0)),
-    ] {
-        let mine: Vec<Expect> = expects
-            .iter()
-            .filter(|e| e.setup == setup)
-            .cloned()
-            .collect();
         assert_eq!(
-            (
-                count(&mine, "affected"),
-                count(&mine, "not-affected"),
-                count(&mine, "possibly-affected")
-            ),
-            want,
+            got, want,
             "{setup}: affected, not-affected, possibly-affected"
         );
     }
@@ -1394,21 +1520,57 @@ fn every_platform_scope_is_understood() {
         "every per-entry database_specific.platform in the corpus needs a rule in PLATFORM_SCOPES"
     );
     assert_eq!(
-        scope_applies(PLATFORM_SCOPES[0].0, "64-bit", "tmpfs"),
+        scope_applies(PLATFORM_SCOPES[0].0, "synthetic", "64-bit", "tmpfs"),
         Some(true)
     );
     assert_eq!(
-        scope_applies(PLATFORM_SCOPES[1].0, "64-bit", "tmpfs"),
+        scope_applies(PLATFORM_SCOPES[1].0, "synthetic", "64-bit", "tmpfs"),
         Some(false)
     );
     assert_eq!(
-        scope_applies(PLATFORM_SCOPES[1].0, "64-bit", "fat32"),
+        scope_applies(PLATFORM_SCOPES[1].0, "synthetic", "64-bit", "fat32"),
         Some(true)
     );
     assert_eq!(
-        scope_applies(PLATFORM_SCOPES[1].0, "32-bit", "ext4"),
+        scope_applies(PLATFORM_SCOPES[1].0, "synthetic", "32-bit", "ext4"),
         Some(true)
     );
+    assert_eq!(
+        scope_applies(PLATFORM_SCOPES[0].0, "lab", "32-bit", "tmpfs"),
+        Some(true)
+    );
+    assert_eq!(
+        scope_applies(PLATFORM_SCOPES[1].0, "lab", "64-bit", "tmpfs"),
+        Some(true)
+    );
+}
+
+#[test]
+fn platform_and_device_product_pins_are_current() {
+    let platforms: BTreeSet<String> = fs::read_dir(root().join("catalog"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|suffix| suffix.to_str()) == Some("toml"))
+        .filter_map(|path| {
+            let entry: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+            (entry.get("kind").and_then(Value::as_str) == Some("platform"))
+                .then(|| path.file_stem().unwrap().to_str().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(platforms, PLATFORM_PRODUCTS.map(str::to_owned).into());
+    let fixture: Table = read(FILE).parse().unwrap();
+    let products = fixture["product"].as_array().unwrap();
+    for id in DEVICE_PRODUCTS {
+        assert!(
+            products
+                .iter()
+                .any(|product| product["id"].as_str() == Some(id))
+        );
+        assert!(
+            !fs::exists(root().join(format!("catalog/{id}.toml"))).unwrap(),
+            "revisit DEVICE_PRODUCTS now that {id} is catalogued"
+        );
+    }
 }
 
 #[test]
@@ -1420,7 +1582,7 @@ fn judge_b_matcher_baseline() {
     assert_eq!(
         s,
         Score {
-            expected_alerts: 9,
+            expected_alerts: 13,
             reported: 0,
             correct: 0
         }
@@ -1821,9 +1983,9 @@ fn every_broken_file_is_refused() {
         ),
         (
             "a row for an absent service with value true",
-            "lab-old-synthetic",
-            "subject = \"invoice HTLC interceptor (or any HtlcModifier RPC client)\"\nvalue = \"false\"",
-            "subject = \"invoice HTLC interceptor (or any HtlcModifier RPC client)\"\nvalue = \"true\"",
+            "lab-regtest",
+            "# Expectations for lab-old-synthetic.",
+            "[[setup.fact]]\nname = \"backend_in_use\"\nsubject = \"lnd\"\nvalue = \"true\"\nevidence = \"Proposed answer\"\n\n# Expectations for lab-old-synthetic.",
             "with no `service` the value must be false",
         ),
         (
@@ -1852,13 +2014,6 @@ fn every_broken_file_is_refused() {
             "lab-old-synthetic",
             "reason = \"Bitcoin Core 28.1 is not below the fix 25.0 (range 0 to fixed 25.0).\"",
             "reason = \"Bitcoin Core 28.1 is not below the fix 25.0 (range 0 to fixed 25.0).\"\nreview = \"max\"",
-            "REVIEW_PAIRS in the test says",
-        ),
-        (
-            "a review mark removed without editing the list",
-            "lab-regtest",
-            "tmpfs).\"\nreview = \"max\"",
-            "tmpfs).\"",
             "REVIEW_PAIRS in the test says",
         ),
         (
@@ -1913,15 +2068,15 @@ fn every_broken_file_is_refused() {
         (
             "a pinned fact value flipped",
             "lab-old-synthetic",
-            "name = \"node_builds_block_templates\"\nservice = \"bitcoin-core\"\nvalue = \"true\"",
-            "name = \"node_builds_block_templates\"\nservice = \"bitcoin-core\"\nvalue = \"false\"",
+            "subject = \"nobootstrap\"\nvalue = \"true\"",
+            "subject = \"nobootstrap\"\nvalue = \"false\"",
             "differ from PINNED_FACTS",
         ),
         (
             "a pair's result changed, alert total kept",
             "lab-old-synthetic",
             "advisory = \"CVE-2024-52911\"\nresult = \"affected\"\nversion = \"in-range\"\ncondition = \"met\"",
-            "advisory = \"CVE-2024-52911\"\nresult = \"possibly-affected\"\nquestion = \"Q?\"\nversion = \"in-range\"\ncondition = \"unknown\"",
+            "advisory = \"CVE-2024-52911\"\nresult = \"possibly-affected\"\nquestion = \"Q?\"\nversion = \"unknown\"\ncondition = \"met\"",
             "differ from PINNED_RESULTS",
         ),
         (
@@ -1979,4 +2134,259 @@ fn every_broken_file_is_refused() {
             ),
         }
     }
+    let block = expect_block(&good, "lab-regtest", "CVE-2026-117346");
+    let mut bad = good.clone();
+    bad.replace_range(
+        block.clone(),
+        &good[block].replacen("review = \"max\"\n", "", 1),
+    );
+    assert_refused(&bad, &c, &lab, "REVIEW_PAIRS in the test says");
+
+    let bad = edit_interceptor(&good, "lab-old-synthetic", "true");
+    assert_refused(
+        &bad,
+        &c,
+        &lab,
+        "condition is not-met but the setup's facts say met",
+    );
+
+    for (advisory, version, condition, want) in [
+        (
+            "CVE-2024-3094",
+            "out-of-range",
+            "met",
+            "container package rows alone",
+        ),
+        (
+            "CVE-2024-3094",
+            "not-applicable",
+            "not-met",
+            "container package rows alone",
+        ),
+        (
+            "CVE-2024-49379",
+            "not-applicable",
+            "not-met",
+            "recorded setup does not examine the host platform",
+        ),
+        (
+            "CVE-2026-117346",
+            "out-of-range",
+            "met",
+            "recorded Core release equals a range boundary",
+        ),
+        (
+            "CVE-2026-117349",
+            "out-of-range",
+            "met",
+            "recorded Core release equals a range boundary",
+        ),
+        (
+            "CVE-2026-117349",
+            "in-range",
+            "met",
+            "recorded Core release equals a range boundary",
+        ),
+        (
+            "x_coinkite-2026-07-coldcard-weak-seed-entropy",
+            "not-applicable",
+            "not-met",
+            "recorded setup does not examine hardware devices",
+        ),
+    ] {
+        let bad = edit_expect(&good, "lab-regtest", advisory, version, condition);
+        assert_refused(&bad, &c, &lab, want);
+    }
+
+    // Core 32.0 is an introduced boundary in this advisory, rather than a fix.
+    let release = "id = \"bitcoin-core\"\nversion = \"32.1\"";
+    let introduced = good.replacen(release, "id = \"bitcoin-core\"\nversion = \"32.0\"", 1);
+    let mut introduced_lab = lab.clone();
+    introduced_lab.insert("bitcoin-core".to_owned(), "32.0".to_owned());
+    let bad = edit_expect(
+        &introduced,
+        "lab-regtest",
+        "CVE-2026-117349",
+        "in-range",
+        "met",
+    );
+    assert_refused(
+        &bad,
+        &c,
+        &introduced_lab,
+        "expect lab-regtest x CVE-2026-117349: recorded Core release equals a range boundary",
+    );
+
+    // With only the word-size-scoped entry left, image arch still cannot rule it out.
+    let mut scoped = corpus();
+    scoped
+        .entries
+        .get_mut("CVE-2026-117346")
+        .unwrap()
+        .retain(|entry| entry.platform.as_deref() == Some(PLATFORM_SCOPES[1].0));
+    let bad = edit_expect(
+        &good,
+        "lab-regtest",
+        "CVE-2026-117346",
+        "not-applicable",
+        "not-met",
+    );
+    assert_refused(&bad, &scoped, &lab, "not-applicable is wrong");
+}
+
+fn assert_refused(file: &str, c: &Corpus, lab: &BTreeMap<String, String>, want: &str) {
+    let errors = check(file, c, lab)
+        .err()
+        .unwrap_or_else(|| panic!("the broken file was accepted, expected `{want}`"));
+    assert!(
+        errors.iter().any(|e| e.contains(want)),
+        "expected a problem containing `{want}`, got:\n  {}",
+        errors.join("\n  ")
+    );
+}
+
+fn edit_interceptor(file: &str, setup: &str, value: &str) -> String {
+    let subject = ANY_CLIENT_SUBJECTS[0];
+    let anchor = format!("subject = \"{subject}\"\nvalue = \"false\"");
+    let (start, matched) = file
+        .match_indices(&anchor)
+        .find(|(start, _)| anchor_setup(file, *start) == setup)
+        .unwrap_or_else(|| panic!("missing interceptor row for {setup}"));
+    let mut edited = file.to_owned();
+    edited.replace_range(
+        start..start + matched.len(),
+        &format!("subject = \"{subject}\"\nvalue = \"{value}\""),
+    );
+    edited
+}
+
+#[test]
+fn accepted_edits_pass() {
+    let file = read(FILE);
+    let c = corpus();
+    let lab = lab_versions();
+    let control = check_structure(&file, &c, &lab).unwrap();
+    check_pins(&control).unwrap();
+
+    for (setup, version, true_result, unknown_result) in [
+        (
+            "lab-old-synthetic",
+            "in-range",
+            "affected",
+            "possibly-affected",
+        ),
+        (
+            "lab-regtest",
+            "out-of-range",
+            "not-affected",
+            "not-affected",
+        ),
+    ] {
+        for (value, condition, result) in [
+            ("true", "met", true_result),
+            ("unknown", "unknown", unknown_result),
+        ] {
+            let edited = edit_interceptor(&file, setup, value);
+            let edited = edit_expect(&edited, setup, TAPD_ADVISORY, version, condition);
+            let checked = check_structure(&edited, &c, &lab)
+                .unwrap_or_else(|errors| panic!("{setup} with interceptor {value}: {errors:?}"));
+            let pair = checked
+                .expects
+                .iter()
+                .find(|pair| pair.setup == setup && pair.advisory == TAPD_ADVISORY)
+                .unwrap();
+            assert_eq!(pair.result, result);
+            let errors = check_pins(&checked).expect_err("the edited fact passed its pin");
+            assert!(
+                errors.iter().any(|error| error.contains("PINNED_FACTS")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn find_row_uses_the_setup_scope_when_tapd_runs() {
+    let c = corpus();
+    let mut fixture = check_structure(&read(FILE), &c, &lab_versions()).unwrap();
+    let mut setup = fixture.setups.remove("lab-old-synthetic").unwrap();
+    setup.services.insert("tapd".to_owned(), "0.5.1".to_owned());
+    let subject = ANY_CLIENT_SUBJECTS[0];
+    setup
+        .fact_rows
+        .iter_mut()
+        .find(|row| row.subject.as_deref() == Some(subject))
+        .unwrap()
+        .value = "unknown".to_owned();
+    let condition = c.required[TAPD_ADVISORY]
+        .iter()
+        .find(|req| req.subject.as_deref() == Some(subject))
+        .unwrap();
+    let aliases = BTreeMap::from([("tapd".to_owned(), "tapd".to_owned())]);
+    let row = find_row(condition, &setup, &aliases).unwrap();
+    assert_eq!(row.service, None);
+    assert_eq!(row.value, "unknown");
+}
+
+/// Return the one expectation block with both identifying lines.
+fn expect_block(file: &str, setup: &str, advisory: &str) -> Range<usize> {
+    let setup_line = format!("setup = \"{setup}\"");
+    let advisory_line = format!("advisory = \"{advisory}\"");
+    let mut starts = file
+        .match_indices("\n[[expect]]\n")
+        .map(|(start, _)| start + 1)
+        .peekable();
+    let mut found = None;
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(file.len());
+        let block = &file[start..end];
+        if block.lines().any(|line| line == setup_line)
+            && block.lines().any(|line| line == advisory_line)
+        {
+            assert!(
+                found.replace(start..end).is_none(),
+                "duplicate pair {setup} x {advisory}"
+            );
+        }
+    }
+    found.unwrap_or_else(|| panic!("missing pair {setup} x {advisory}"))
+}
+
+#[test]
+fn expect_block_finds_each_review_pair_once() {
+    let file = read(FILE);
+    for (setup, advisory) in REVIEW_PAIRS {
+        let block = &file[expect_block(&file, setup, advisory)];
+        assert_eq!(
+            block
+                .lines()
+                .filter(|line| *line == "review = \"max\"")
+                .count(),
+            1
+        );
+    }
+}
+
+fn edit_expect(file: &str, setup: &str, advisory: &str, version: &str, condition: &str) -> String {
+    let block = expect_block(file, setup, advisory);
+    let result = implied(version, condition);
+    let before = &file[block.clone()];
+    let mut after = String::new();
+    for chunk in before.split_inclusive('\n') {
+        if chunk.starts_with("result = ") {
+            after.push_str(&format!("result = \"{result}\"\n"));
+            if result == "possibly-affected" {
+                after.push_str("question = \"What would settle this finding?\"\n");
+            }
+        } else if chunk.starts_with("version = ") {
+            after.push_str(&format!("version = \"{version}\"\n"));
+        } else if chunk.starts_with("condition = ") {
+            after.push_str(&format!("condition = \"{condition}\"\n"));
+        } else if !chunk.starts_with("question = ") {
+            after.push_str(chunk);
+        }
+    }
+    let mut edited = file.to_owned();
+    edited.replace_range(block, &after);
+    edited
 }

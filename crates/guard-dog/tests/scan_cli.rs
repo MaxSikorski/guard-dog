@@ -17,6 +17,8 @@ use std::{
     thread,
 };
 
+const RECIPIENT: &str = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -35,7 +37,12 @@ fn binary() -> Command {
     command
 }
 
-fn scan(version: &'static str, scratch: &Scratch, extra_args: &[&str]) -> Output {
+fn scan(
+    version: &'static str,
+    network: &'static str,
+    scratch: &Scratch,
+    extra_args: &[&str],
+) -> Output {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let generated = generate_simple_self_signed(vec!["test.invalid".to_owned()]).unwrap();
@@ -61,7 +68,7 @@ fn scan(version: &'static str, scratch: &Scratch, extra_args: &[&str]) -> Output
         for body in [
             r#"{"state":"SERVER_ACTIVE"}"#.to_owned(),
             format!(r#"{{"version":"{version}"}}"#),
-            r#"{"chains":[{"chain":"bitcoin","network":"signet"}]}"#.to_owned(),
+            format!(r#"{{"chains":[{{"chain":"bitcoin","network":"{network}"}}]}}"#),
         ] {
             let (tcp, _) = socket.accept().unwrap();
             let mut stream = StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp);
@@ -110,7 +117,7 @@ fn scratch() -> Scratch {
 
 #[test]
 fn affected_scan_exits_one() {
-    let out = scan("0.20.0-beta", &scratch(), &[]);
+    let out = scan("0.20.0-beta", "signet", &scratch(), &[]);
     assert_eq!(out.status.code(), Some(1));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("x_lightning-labs-2026-lnd-gossip-validation-barrier-stall"));
@@ -120,7 +127,7 @@ fn affected_scan_exits_one() {
 
 #[test]
 fn scan_without_findings_exits_zero() {
-    let out = scan("0.20.8-beta", &scratch(), &[]);
+    let out = scan("0.20.8-beta", "signet", &scratch(), &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
         String::from_utf8(out.stdout)
@@ -132,20 +139,100 @@ fn scan_without_findings_exits_zero() {
 #[test]
 fn notify_requires_an_existing_state_dir() {
     let scratch = scratch();
-    let state = "./missing-parent/state";
+    let state = "./missing-parent/key's state";
     let out = scan(
         "0.20.0-beta",
+        "signet",
         &scratch,
-        &["--notify", "unused", "--state-dir", state],
+        &["--notify", RECIPIENT, "--state-dir", state],
     );
     assert_eq!(out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&out.stderr).trim_end()
             == format!(
-                "Guard Dog keeps its sending key in {state}. Create that folder first: mkdir -p -m 700 {state}"
+                "Guard Dog keeps its sending key in {state}. Create that folder first: mkdir -p -m 700 -- './missing-parent/key'\\''s state'"
             )
     );
     assert!(!scratch.0.join("missing-parent").exists());
+}
+
+#[test]
+fn mkdir_hint_refuses_control_characters_in_state_dir() {
+    let out = scan(
+        "0.20.0-beta",
+        "signet",
+        &scratch(),
+        &["--notify", RECIPIENT, "--state-dir", "./line\nbreak"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("Give a folder for the sending key with --state-dir."));
+    assert!(!error.contains("mkdir"));
+    assert!(!error.contains("line\nbreak"));
+}
+
+#[test]
+fn clean_scan_with_missing_state_dir_skips_notification() {
+    let out = scan(
+        "0.20.8-beta",
+        "signet",
+        &scratch(),
+        &["--notify", RECIPIENT, "--state-dir", "./absent"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No message sent: nothing to report."));
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn mainnet_refusal_takes_precedence_over_missing_state_dir() {
+    let out = scan(
+        "0.20.0-beta",
+        "mainnet",
+        &scratch(),
+        &["--notify", RECIPIENT, "--state-dir", "./absent"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("only sends alerts about regtest or signet nodes"));
+    assert!(!error.contains("mkdir"));
+}
+
+#[test]
+fn notify_requires_a_state_dir_when_home_and_xdg_are_unset() {
+    let out = binary()
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .args([
+            "scan",
+            "--lnd",
+            "--lnd-tlscert",
+            "unused.cert",
+            "--lnd-macaroon",
+            "unused.macaroon",
+            "--notify",
+            RECIPIENT,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim_end(),
+        "Give a folder for the sending key with --state-dir; HOME is not set."
+    );
+}
+
+#[test]
+fn empty_state_dir_is_refused() {
+    let out = binary()
+        .args(["scan", "--lnd", "--notify", RECIPIENT, "--state-dir", ""])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim_end(),
+        "Give a non-empty folder for the sending key with --state-dir."
+    );
 }
 
 #[test]
