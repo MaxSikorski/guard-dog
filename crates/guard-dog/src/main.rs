@@ -1,6 +1,10 @@
 //! The `guard-dog` command.
 
-use clap::{Args, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::{OsStringValueParser, TypedValueParser},
+    error::ErrorKind,
+};
 use gd_scan::{lnd::scan_lnd, lnd_rest::LndRest, notify::send, report::render};
 use std::{
     env,
@@ -53,7 +57,7 @@ struct ScanArgs {
     notify: Option<String>,
     /// Where to keep the notification key. Defaults to $XDG_STATE_HOME/guard-dog
     /// or $HOME/.local/state/guard-dog.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     state_dir: Option<PathBuf>,
 }
 
@@ -62,6 +66,23 @@ impl ScanArgs {
         if !self.lnd {
             return Err("Say what to scan: guard-dog scan --lnd".to_owned());
         }
+        if self
+            .state_dir
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err("Give a non-empty folder for the sending key with --state-dir.".to_owned());
+        }
+        let notification = match self.notify {
+            Some(recipient) => {
+                let state_dir = self.state_dir.or_else(default_state_dir).ok_or_else(|| {
+                    "Give a folder for the sending key with --state-dir; HOME is not set."
+                        .to_owned()
+                })?;
+                Some((recipient, state_dir))
+            }
+            None => None,
+        };
         let macaroon = self
             .lnd_macaroon
             .ok_or_else(|| MISSING_MACAROON.to_owned())?;
@@ -79,20 +100,7 @@ impl ScanArgs {
         out.write_all(render(&report).as_bytes())
             .and_then(|()| out.flush())
             .map_err(output_error)?;
-        if let Some(recipient) = self.notify {
-            let state_dir = self
-                .state_dir
-                .or_else(default_state_dir)
-                .unwrap_or_default();
-            if state_dir
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            {
-                let path = state_dir.display();
-                return Err(format!(
-                    "Guard Dog keeps its sending key in {path}. Create that folder first: mkdir -p -m 700 {path}"
-                ));
-            }
+        if let Some((recipient, state_dir)) = notification {
             let outcomes = send(&report, &recipient, &state_dir).map_err(|err| err.to_string())?;
             if outcomes.is_empty() {
                 writeln!(out, "No message sent: nothing to report.").map_err(output_error)?;
