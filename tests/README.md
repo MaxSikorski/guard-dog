@@ -410,7 +410,7 @@ The judges measure outcomes from outside the code. They arrive next, each with a
 - **Judge C, egress capture:** does anything leave the box that shouldn't, including planted canary secrets?
 - **Judge D, injection corpus:** can hostile text in any channel make Guard Dog do or show anything? Running since Phase 0.7 (see below).
 
-**Independent exposure judge** (`crates/gd-core/tests/exposure_oracle.rs`) checks TCP reach on the regtest lab bridge. P33 supplies the outside-in vantage. The synthetic grepable fixture exercises the comparator offline against a hand-maintained listener list. Once the judge image digest is resolved and the regtest lab is running, use `GD_LAB=1 cargo test --locked -p gd-core --test exposure_oracle` to run the live nmap reference.
+**Independent exposure judge** (`crates/gd-core/tests/exposure_oracle.rs`) checks TCP reach on the regtest lab bridge. P33 supplies the outside-in vantage. The synthetic grepable fixture exercises the comparator offline against a hand-maintained listener list. With the regtest lab running, `GD_LAB=1 cargo test --locked -p gd-core --test exposure_oracle` runs the live nmap reference; with `GD_LAB=1` and no lab it fails, never skips. The live check is a minimum: listeners beyond `expected-ports.toml` are printed. Offline, `the_inventory_equals_the_baseline_fixture` requires the hand-kept list and the synthetic fixture to agree exactly.
 
 | Test | What it proves |
 |---|---|

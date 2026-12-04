@@ -9,6 +9,8 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 const REFERENCE: &str = include_str!("../../../fixtures/exposure/nmap-lab.gnmap");
 const EXPECTED: &str = include_str!("../../../fixtures/exposure/expected-ports.toml");
+// The one scan the reference may come from: the judge's fixed argv (compose.judge.yml), five lab targets.
+const SCAN_COMMAND: &str = "nmap --unprivileged -sT -Pn -n -p- --max-rate 1000 --host-timeout 15m -oG - 172.29.208.10 172.29.208.11 172.29.208.12 172.29.208.13 172.29.208.14";
 const TARGETS: [(&str, Ipv4Addr); 5] = [
     ("bitcoind", Ipv4Addr::new(172, 29, 208, 10)),
     ("lnd", Ipv4Addr::new(172, 29, 208, 11)),
@@ -94,6 +96,8 @@ fn malformed_or_incomplete_reference_fails() {
         ("unknown state", REFERENCE.replace("8080/open", "8080/maybe")),
         ("bad port record", REFERENCE.replace("8080/open/tcp//", "8080/open/tcp/")),
         ("trailing content", format!("{REFERENCE}unexpected\n")),
+        ("another scan's command", REFERENCE.replacen(" -p- ", " -p 80 ", 1)),
+        ("a sixth target", REFERENCE.replacen(" 172.29.208.14\n", " 172.29.208.14 172.29.208.15\n", 1)),
     ] {
         assert!(parse_reference(&output).is_err(), "{reason}");
     }
@@ -239,6 +243,15 @@ exec bash "$1"
 }
 
 #[test]
+fn the_inventory_equals_the_baseline_fixture() {
+    // Offline, the hand-kept list and the synthetic fixture must agree exactly, so a listener
+    // dropped from expected-ports.toml alone fails here instead of weakening the live check.
+    let expected = expected_listeners(EXPECTED).unwrap();
+    let reference = parse_reference(REFERENCE).unwrap();
+    assert_eq!(expected, reference);
+}
+
+#[test]
 fn live_reference_covers_the_seeded_listeners() {
     match std::env::var("GD_LAB").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("" | "0") => {
@@ -249,10 +262,13 @@ fn live_reference_covers_the_seeded_listeners() {
         _ => panic!("GD_LAB must be 0 or 1"),
     }
     let result = Command::new("bash").arg(judge_script()).output().unwrap();
-    if result.status.code() == Some(77) {
-        eprintln!("SKIPPED: the exposure judge needs the running regtest lab.");
-        return;
-    }
+    // GD_LAB=1 means a lab is expected (as in two_backends.rs): a missing lab or
+    // network fails here instead of passing without a reference.
+    assert_ne!(
+        result.status.code(),
+        Some(77),
+        "GD_LAB=1 but lab/exposure/judge.sh found no running regtest lab"
+    );
     assert!(
         result.status.success(),
         "lab/exposure/judge.sh failed: {}",
@@ -261,6 +277,12 @@ fn live_reference_covers_the_seeded_listeners() {
     let reference = parse_reference(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
     let expected = expected_listeners(EXPECTED).unwrap();
     assert_eq!(check_seed(&expected, &reference), Ok(()));
+    // The live check is a minimum by design; listeners beyond the list are printed, not hidden.
+    for (address, port) in reference.difference(&expected) {
+        eprintln!(
+            "NOTE: the live lab also answers on {address}:{port}, which expected-ports.toml does not list"
+        );
+    }
 }
 
 fn keys(yaml: &Yaml) -> BTreeSet<&str> {
@@ -334,7 +356,7 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
         .and_then(|line| line.split_once(" scan initiated "))
         .filter(|(version, _)| !version.is_empty())
         .and_then(|(_, line)| line.split_once(" as: "))
-        .filter(|(time, command)| !time.is_empty() && !command.is_empty());
+        .filter(|(time, command)| !time.is_empty() && *command == SCAN_COMMAND);
     if header.is_none() || !input.ends_with('\n') {
         return Err("invalid or incomplete nmap output");
     }
