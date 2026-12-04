@@ -44,6 +44,7 @@ endpoint_port = 10009
 credential = "macaroon baked with info:read"
 regex = '^(?P<version>\d+\.\d+\.\d+-beta(?:\.rc\d+)?)$'
 scheme = "semver-beta"
+channel = "beta"
 
 [version.call]
 method = "verrpc.Versioner/GetVersion"
