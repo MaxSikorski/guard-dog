@@ -421,55 +421,58 @@ fn compare(
 
 // nmap's own clock format, as in "Fri Dec  4 12:00:00 2026": weekday, month, a day that is
 // " d" or "dd" (space-padded, never a tab or leading zero), hh:mm:ss in range, a four-digit year.
-// Anything else is not nmap's output.
-fn nmap_time(time: &str) -> bool {
+// Returns (month 1-12, day, [h, m, s], year); anything else is not nmap's output.
+fn nmap_clock(time: &str) -> Option<(i64, i64, [i64; 3], i64)> {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let number = |s: &str, max: u16| {
-        s.len() == 2
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse::<u16>().is_ok_and(|n| n <= max)
-    };
-    let b = time.as_bytes();
-    if b.len() != 24
-        || !time.is_ascii()
-        || b[3] != b' '
-        || b[7] != b' '
-        || b[10] != b' '
-        || b[19] != b' '
-    {
-        return false;
+    if time.len() != 24 || !time.is_ascii() {
+        return None;
     }
-    let day = match (b[8], b[9]) {
-        (b' ', d @ b'1'..=b'9') => u16::from(d - b'0'),
-        (t @ b'1'..=b'3', u @ b'0'..=b'9') => u16::from(t - b'0') * 10 + u16::from(u - b'0'),
-        _ => return false,
+    let weekday = time.get(0..3)?;
+    let month = time.get(4..7)?;
+    let day = time.get(8..10)?;
+    let clock = time.get(11..19)?;
+    let year = time.get(20..24)?;
+    let gaps = [
+        time.get(3..4)?,
+        time.get(7..8)?,
+        time.get(10..11)?,
+        time.get(19..20)?,
+    ];
+    if !DAYS.contains(&weekday) || gaps.iter().any(|gap| *gap != " ") {
+        return None;
+    }
+    let month = i64::try_from(MONTHS.iter().position(|m| *m == month)? + 1).ok()?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let day = match day.strip_prefix(' ') {
+        Some(one) if one.len() == 1 && digits(one) && one != "0" => one.parse().ok()?,
+        None if digits(day) && !day.starts_with('0') => day.parse().ok()?,
+        _ => return None,
     };
-    let clock: Vec<&str> = time[11..19].split(':').collect();
-    DAYS.contains(&&time[0..3])
-        && MONTHS.contains(&&time[4..7])
-        && (1..=31).contains(&day)
-        && clock.len() == 3
-        && number(clock[0], 23)
-        && number(clock[1], 59)
-        && number(clock[2], 60)
-        && time[20..24].bytes().all(|c| c.is_ascii_digit())
+    let mut hms = [0_i64; 3];
+    let mut fields = clock.split(':');
+    for (slot, max) in hms.iter_mut().zip([23, 59, 60]) {
+        let field = fields.next()?;
+        if field.len() != 2 || !digits(field) {
+            return None;
+        }
+        *slot = field.parse().ok().filter(|n| *n <= max)?;
+    }
+    if fields.next().is_some() || !digits(year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((month, day, hms, year.parse().ok()?))
 }
 
-// Seconds since 1970 for a time nmap_time accepted (days from civil, Howard Hinnant's algorithm).
+fn nmap_time(time: &str) -> bool {
+    nmap_clock(time).is_some()
+}
+
+// Seconds since 1970 for a time nmap_clock accepted (days from civil, Howard Hinnant's algorithm).
 fn epoch_seconds(time: &str) -> i64 {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month = MONTHS.iter().position(|m| *m == &time[4..7]).unwrap() as i64 + 1;
-    let day: i64 = time[8..10].trim_start().parse().unwrap();
-    let year: i64 = time[20..24].parse().unwrap();
-    let clock: Vec<i64> = time[11..19]
-        .split(':')
-        .map(|p| p.parse().unwrap())
-        .collect();
+    let (month, day, [h, m, s], year) = nmap_clock(time).expect("checked by nmap_time");
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -477,7 +480,7 @@ fn epoch_seconds(time: &str) -> i64 {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + clock[0] * 3_600 + clock[1] * 60 + clock[2]
+    days * 86_400 + h * 3_600 + m * 60 + s
 }
 
 // nmap's version token: digits, one dot, digits (for example 7.95).
