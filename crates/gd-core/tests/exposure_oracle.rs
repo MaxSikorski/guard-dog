@@ -107,6 +107,7 @@ fn malformed_or_incomplete_reference_fails() {
         ("a tab-padded day", REFERENCE.replacen("Dec  4", "Dec\t 4", 1)),
         ("a missing version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap   ", 1)),
         ("a junk version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap x.y ", 1)),
+        ("a listed port in the suppressed state", REFERENCE.replacen("8080/open/tcp", "8080/closed/tcp", 1)),
         ("a sixth target", REFERENCE.replacen(" 172.29.208.14\n", " 172.29.208.14 172.29.208.15\n", 1)),
     ] {
         assert!(parse_reference(&output).is_err(), "{reason}");
@@ -524,7 +525,7 @@ fn parse_ports(
 ) -> Result<(), &'static str> {
     let mut fields = fields.split('\t');
     let records = fields.next().ok_or("missing nmap ports field")?;
-    let ignored_count = match fields.next() {
+    let (ignored_state, ignored_count) = match fields.next() {
         Some(field) => {
             let (state, count) = field
                 .strip_prefix("Ignored State: ")
@@ -533,14 +534,15 @@ fn parse_ports(
             if !matches!(state, "closed" | "filtered") {
                 return Err("unexpected ignored port state");
             }
-            usize::from(
+            let count = usize::from(
                 count
                     .strip_suffix(')')
                     .and_then(positive_number)
                     .ok_or("invalid ignored port count")?,
-            )
+            );
+            (Some(state), count)
         }
-        None => 0,
+        None => (None, 0),
     };
     if fields.next().is_some() {
         return Err("unexpected nmap field after ports");
@@ -558,6 +560,10 @@ fn parse_ports(
         let port = positive_number(port).ok_or("invalid nmap port number")?;
         if !seen.insert(port) {
             return Err("duplicate nmap port number");
+        }
+        // A port listed in the very state nmap says it suppressed contradicts the record.
+        if Some(*state) == ignored_state {
+            return Err("a listed port has the suppressed state");
         }
         match *state {
             "open" => {

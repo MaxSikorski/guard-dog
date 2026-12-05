@@ -417,6 +417,8 @@ The judges measure outcomes from outside the code. They arrive next, each with a
 | `a_missing_reference_listener_fails` | Dropping a listener from the candidate fails even when the reference reports it, and dropping it from both still fails against the expected inventory. |
 | `extra_exposure_requires_independent_evidence` | A candidate's extra listener passes only when nmap independently reports the same host and port, and the candidate must cover every open reference listener. |
 | `malformed_or_incomplete_reference_fails` | Rejects a missing or invalid trailer, a header or trailer time that isn't nmap's clock format (with real ranges), a missing or junk version, another scan's command, unknown fields, incomplete host and port records, timeouts, foreign hosts, duplicates and trailing content. |
+| `nmap_clock_and_version_forms` | `nmap_time` accepts nmap's clock (space-padded or two-digit day, clock in range) and refuses other forms; `nmap_version` accepts only digits.digits. |
+| `the_inventory_equals_the_baseline_fixture` | Offline, the hand-kept list equals the synthetic fixture's open listeners. |
 | `judge_target_cannot_escape_the_lab` | Checks that Compose uses only the five fixed targets on the existing isolated lab bridge and that the wrapper refuses arguments, an unsuitable bridge or a mismatched container address. |
 | `live_reference_covers_the_seeded_listeners` | With `GD_LAB=1`, requires complete live nmap output containing every seeded listener. Skips only when `GD_LAB` is unset, empty or 0; with `GD_LAB=1`, a missing Docker CLI or lab bridge fails. Listeners beyond the list are printed (add `-- --show-output` to see them on a pass). |
 
