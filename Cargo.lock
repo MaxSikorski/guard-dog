@@ -750,6 +750,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gd-sensors"
+version = "0.0.1"
+dependencies = [
+ "gd-core",
+ "gd-sensors",
+ "httparse",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "yaml-rust2",
+ "zeroize",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
