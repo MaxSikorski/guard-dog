@@ -108,6 +108,17 @@ fn malformed_or_incomplete_reference_fails() {
         ("a missing version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap   ", 1)),
         ("a junk version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap x.y ", 1)),
         ("a listed port in the suppressed state", REFERENCE.replacen("8080/open/tcp", "8080/closed/tcp", 1)),
+        ("a filtered port", REFERENCE.replacen("8080/open/tcp", "8080/filtered/tcp", 1)),
+        ("filtered ports summarised", REFERENCE.replacen("Ignored State: closed", "Ignored State: filtered", 1)),
+        ("ports out of order", {
+            let line = REFERENCE.lines().find(|l| l.contains("18443/open")).unwrap();
+            let (head, ports) = line.split_once("Ports: ").unwrap();
+            let (ports, tail) = ports.split_once('\t').unwrap();
+            let mut entries: Vec<&str> = ports.split(", ").collect();
+            entries.reverse();
+            REFERENCE.replacen(line, &format!("{head}Ports: {}\t{tail}", entries.join(", ")), 1)
+        }),
+        ("an end time that doesn't fit", REFERENCE.replacen("12:06:00", "11:59:59", 1)),
         ("a sixth target", REFERENCE.replacen(" 172.29.208.14\n", " 172.29.208.14 172.29.208.15\n", 1)),
     ] {
         assert!(parse_reference(&output).is_err(), "{reason}");
@@ -447,6 +458,28 @@ fn nmap_time(time: &str) -> bool {
         && time[20..24].bytes().all(|c| c.is_ascii_digit())
 }
 
+// Seconds since 1970 for a time nmap_time accepted (days from civil, Howard Hinnant's algorithm).
+fn epoch_seconds(time: &str) -> i64 {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| *m == &time[4..7]).unwrap() as i64 + 1;
+    let day: i64 = time[8..10].trim_start().parse().unwrap();
+    let year: i64 = time[20..24].parse().unwrap();
+    let clock: Vec<i64> = time[11..19]
+        .split(':')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + clock[0] * 3_600 + clock[1] * 60 + clock[2]
+}
+
 // nmap's version token: digits, one dot, digits (for example 7.95).
 fn nmap_version(version: &str) -> bool {
     version.split_once('.').is_some_and(|(major, minor)| {
@@ -467,24 +500,33 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
         .filter(|(version, _)| nmap_version(version))
         .and_then(|(_, line)| line.split_once(" as: "))
         .filter(|(time, command)| nmap_time(time) && *command == SCAN_COMMAND);
-    if header.is_none() || !input.ends_with('\n') {
+    let Some((started, _)) = header.filter(|_| input.ends_with('\n')) else {
         return Err("invalid or incomplete nmap output");
-    }
+    };
 
     let trailer = lines.next_back().ok_or("missing nmap completion line")?;
-    let duration = trailer
+    let (finished, duration) = trailer
         .strip_prefix("# Nmap done at ")
         .and_then(|line| line.split_once(" -- 5 IP addresses (5 hosts up) scanned in "))
         .filter(|(time, _)| nmap_time(time))
-        .and_then(|(_, duration)| duration.strip_suffix(" seconds"))
-        .and_then(|duration| duration.split_once('.'));
-    if !duration.is_some_and(|(whole, fraction)| {
-        !whole.is_empty()
-            && whole.bytes().all(|b| b.is_ascii_digit())
-            && fraction.len() == 2
-            && fraction.bytes().all(|b| b.is_ascii_digit())
-    }) {
+        .and_then(|(time, duration)| {
+            Some((time, duration.strip_suffix(" seconds")?.split_once('.')?))
+        })
+        .ok_or("invalid nmap completion line")?;
+    let (whole, fraction) = duration;
+    if whole.is_empty()
+        || whole.len() > 6
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() != 2
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err("invalid nmap completion line");
+    }
+    // One scan: the completion time is the start time plus the reported duration (within a second).
+    let elapsed: i64 = whole.parse().map_err(|_| "invalid nmap completion line")?;
+    let gap = epoch_seconds(finished) - epoch_seconds(started) - elapsed;
+    if !(-1..=1).contains(&gap) {
+        return Err("nmap start, end and duration disagree");
     }
 
     let mut up = BTreeSet::new();
@@ -525,13 +567,15 @@ fn parse_ports(
 ) -> Result<(), &'static str> {
     let mut fields = fields.split('\t');
     let records = fields.next().ok_or("missing nmap ports field")?;
-    let (ignored_state, ignored_count) = match fields.next() {
+    let (_ignored_state, ignored_count) = match fields.next() {
         Some(field) => {
             let (state, count) = field
                 .strip_prefix("Ignored State: ")
                 .and_then(|value| value.split_once(" ("))
                 .ok_or("unexpected nmap field after ports")?;
-            if !matches!(state, "closed" | "filtered") {
+            // On the internal lab bridge nothing should be filtered: a filtered port is
+            // inconclusive, so only "closed" may be summarised.
+            if state != "closed" {
                 return Err("unexpected ignored port state");
             }
             let count = usize::from(
@@ -558,20 +602,16 @@ fn parse_ports(
             return Err("invalid nmap service field");
         }
         let port = positive_number(port).ok_or("invalid nmap port number")?;
-        if !seen.insert(port) {
-            return Err("duplicate nmap port number");
+        if seen.last().is_some_and(|&last| last >= port) {
+            return Err("nmap port records out of order or repeated");
         }
-        // A port listed in the very state nmap says it suppressed contradicts the record.
-        if Some(*state) == ignored_state {
-            return Err("a listed port has the suppressed state");
+        seen.insert(port);
+        // Only open ports are listed: closed ones are in the Ignored State count, and a
+        // filtered or other state is inconclusive on the lab bridge.
+        if *state != "open" {
+            return Err("a listed port is not open");
         }
-        match *state {
-            "open" => {
-                listeners.insert((address, port));
-            }
-            "closed" | "filtered" => {}
-            _ => return Err("unexpected TCP port state"),
-        }
+        listeners.insert((address, port));
     }
     // With more than one suppressed state nmap omits the aggregate counts
     // in grepable output. Treat that report as incomplete too.
