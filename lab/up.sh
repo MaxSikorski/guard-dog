@@ -3,7 +3,8 @@
 # Lightning, open one channel between them, prove the least-privileged logins
 # work (and are refused for anything else), prove each service can be told apart
 # without a credential, record the raw version replies in lab/.data/replies/
-# <service>/<call>.json, and write lab/.data/manifest.toml with each service's
+# <service>/<call>.json and .head.toml, and write lab/.data/manifest.toml (or
+# manifest-old.toml with --old) with each service's
 # version as the service itself reports it, plus the containers' arch, block
 # storage and exposure as docker inspect shows them.
 #
@@ -18,13 +19,26 @@ export LC_ALL=C
 
 LAB_DIR="$(cd "$(dirname "$0")" && pwd)"
 DATA="$LAB_DIR/.data"
-PROJECT=gd-lab
+PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml
+DESCRIPTION="Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint."
+case "$#:${1-}" in
+  0:) ;;
+  1:--old)
+    PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml
+    DESCRIPTION="Guard Dog's old regtest lab (lab/compose.old.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint at older, affected releases."
+    if [ ! -f "$LAB_DIR/$COMPOSE" ]; then
+      echo "lab/up.sh: $COMPOSE is missing; the old lab needs its reviewed image pins" >&2
+      exit 1
+    fi
+    ;;
+  *) echo "usage: lab/up.sh [--old]" >&2; exit 2 ;;
+esac
 # shellcheck source=lab/lib.sh
 . "$LAB_DIR/lib.sh"
 MAX_SECONDS="${GD_LAB_MAX_SECONDS:-300}"
 CHANNEL_SATS=1000000
 
-dc() { docker compose -p "$PROJECT" -f "$LAB_DIR/compose.yml" --env-file "$DATA/lab.env" "$@"; }
+dc() { docker compose -p "$PROJECT" -f "$LAB_DIR/$COMPOSE" --env-file "$DATA/lab.env" "$@"; }
 bcli() { dc exec -T bitcoind bitcoin-cli -chain=regtest -datadir=/data "$@"; }
 # gdwatch's password goes in on stdin, never on a command line.
 bwatch() { printf '%s\n' "$WATCH_PASSWORD" | bcli -rpcuser=gdwatch -stdinrpcpass "$@"; }
@@ -41,7 +55,11 @@ cleanup() {
   trap - EXIT
   if [ "$STARTED" = 1 ] && [ "$CHAINS_OK" = 0 ]; then
     echo "lab/up.sh: removing the lab: no node may stay up before all three chain checks pass" >&2
-    lab_teardown >/dev/null 2>&1 || echo "lab/up.sh: the lab was not fully removed; run lab/down.sh" >&2
+    if lab_teardown "$PROJECT" >/dev/null 2>&1; then
+      rm -rf "$DATA" || echo "lab/up.sh: could not remove lab/.data" >&2
+    else
+      echo "lab/up.sh: the lab was not fully removed; run lab/down.sh" >&2
+    fi
   elif [ "$DATA_MADE" = 1 ] && [ "$STARTED" = 0 ]; then
     rm -rf "$DATA"
   fi
@@ -107,8 +125,10 @@ lab_lock || fail "could not take the lab lock"
 LOCK_OWNED=1
 for tool in docker jq openssl xxd; do command -v "$tool" >/dev/null || fail "$tool is not installed"; done
 docker compose version >/dev/null 2>&1 || fail "docker compose (v2) is not available"
-[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ] || fail "a gd-lab is already running; run lab/down.sh first"
-[ -z "$(docker ps -q --filter label=org.guard-dog.lab.service)" ] || fail "another Guard Dog lab container is running; only one lab at a time"
+project_containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" || fail "could not list $PROJECT containers"
+[ -z "$project_containers" ] || fail "$PROJECT has containers; run lab/down.sh first"
+running_lab="$(docker ps -q --filter label=org.guard-dog.lab.service)" || fail "could not check for another lab"
+[ -z "$running_lab" ] || fail "another Guard Dog lab container is running; only one lab at a time"
 
 # 2. Fresh throwaway regtest credentials, never committed (lab/.data is in .gitignore).
 rm -rf "$DATA"
@@ -139,7 +159,7 @@ for v in "$RPCAUTH_LINE" "$WATCH_RPCAUTH_LINE"; do [[ $v =~ $re_auth ]] || fail 
 step "starting the five services (pulls the pinned images the first time)"
 dc config -q
 STARTED=1
-dc up -d --wait --wait-timeout 240 >/dev/null || fail "a service did not become healthy (docker compose -p gd-lab ps)"
+dc up -d --wait --wait-timeout 240 >/dev/null || fail "a service did not become healthy (docker compose -p $PROJECT ps)"
 
 # 4. Chain guard: every node must say regtest, or the lab removes itself and refuses.
 # refuse exits 3, and the exit trap removes the lab.
@@ -204,16 +224,19 @@ step "least-privileged logins: bitcoind gdwatch, LND info:read, CLN getinfo rune
 # in lab/.data/creds. TLS: the two REST servers use their own
 # self-signed certificates, so the certificate is pinned by its public key
 # (taken from the certificate copied below); a wrong pin must be refused.
-# call [curl arguments]: sets HTTP_STATUS, HTTP_BODY and HTTP_AUTH (the
-# WWW-Authenticate header, if any). Whatever is on stdin goes to curl.
-HTTP_STATUS="" HTTP_BODY="" HTTP_AUTH=""
-probe() { dc run --rm -T probe --silent --show-error --max-time 10 --write-out '\n%{http_code}\n%header{www-authenticate}END' "$@"; }
+# call [curl arguments]: sets HTTP_STATUS, HTTP_BODY, HTTP_CTYPE and HTTP_AUTH
+# (WWW-Authenticate, if present). Whatever is on stdin goes to curl.
+HTTP_STATUS="" HTTP_BODY="" HTTP_CTYPE="" HTTP_AUTH=""
+probe() { dc run --rm -T probe --silent --show-error --max-time 10 --write-out '\n%{http_code}\n%{content_type}\n%header{www-authenticate}END' "$@"; }
 call() {
   local out rest re='^[0-9]{3}$'
   out="$(probe "$@")" || fail "a request from the probe to the lab failed"
+  [[ $out == *END ]] || fail "the probe got an unreadable reply"
   HTTP_AUTH="${out##*$'\n'}"
   HTTP_AUTH="${HTTP_AUTH%END}"
   rest="${out%$'\n'*}"
+  HTTP_CTYPE="${rest##*$'\n'}"
+  rest="${rest%$'\n'*}"
   HTTP_STATUS="${rest##*$'\n'}"
   HTTP_BODY="${rest%$'\n'*}"
   [[ $HTTP_STATUS =~ $re ]] || fail "the probe got an unreadable reply"
@@ -234,7 +257,7 @@ fetch_cert() {
   printf '%s\n' "$pem" > "$3"
   chmod 600 "$3"
 }
-# record <service> <call> <body>: keep a raw reply in lab/.data/replies/<service>/<call>.json.
+# record <service> <call>: keep the last reply's body and HTTP metadata.
 # Nothing is stripped: a reply holding a credential or a canary fails the run instead.
 REPLIES="$DATA/replies"
 # Every form of a credential a reply must not hold: the passwords, the mint key,
@@ -243,21 +266,38 @@ MAC_B64="$(printf '%s' "$MAC_HEX" | xxd -r -p | openssl base64 -A)" || fail "cou
 MAC_B64URL="$(printf '%s' "$MAC_B64" | tr '+/' '-_' | tr -d '=')"
 REPLY_SECRETS=("$RPC_PASSWORD" "$WATCH_PASSWORD" "$MINT_KEY" "$MAC_HEX" "$MAC_B64" "$MAC_B64URL" "$RUNE" "${RPCAUTH_LINE#*:}" "${WATCH_RPCAUTH_LINE#*:}")
 for each in "${REPLY_SECRETS[@]}"; do [ -n "$each" ] || fail "an empty credential in the reply check"; done
-record() {
-  local svc=$1 name=$2 body=$3 secret
-  [[ $svc =~ ^[a-z]+$ ]] && [[ $name =~ ^[a-z0-9-]+$ ]] || fail "unexpected reply name"
+check_recordable() {
+  local value=$1 where=$2 secret
   for secret in "${REPLY_SECRETS[@]}"; do
-    [[ $body != *"$secret"* ]] || fail "the $svc $name reply holds a credential: not recording it"
+    [[ $value != *"$secret"* ]] || fail "$where holds a credential: not recording it"
   done
-  [[ $body != *gdlabcanary-* ]] || fail "the $svc $name reply holds a canary: not recording it"
-  printf '%s' "$body" | jq -e . >/dev/null || fail "the $svc $name reply is not JSON"
+  [[ $value != *gdlabcanary-* ]] || fail "$where holds a canary: not recording it"
+}
+check_content_type() {
+  local re='^[a-z0-9.+/-]+(; ?charset=[A-Za-z0-9-]+)?$'
+  [[ $HTTP_CTYPE =~ $re ]] || fail "the probe got an invalid Content-Type"
+  check_recordable "$HTTP_CTYPE" "the probe's Content-Type"
+}
+record() {
+  local svc=$1 name=$2
+  [[ $svc =~ ^[a-z]+$ ]] && [[ $name =~ ^[a-z0-9-]+$ ]] || fail "unexpected reply name"
+  check_recordable "$HTTP_BODY" "the $svc $name reply"
+  check_content_type
+  printf '%s' "$HTTP_BODY" | jq -e . >/dev/null || fail "the $svc $name reply is not JSON"
   mkdir -p "$REPLIES/$svc"
-  printf '%s' "$body" > "$REPLIES/$svc/$name.json"
+  printf '%s' "$HTTP_BODY" > "$REPLIES/$svc/$name.json"
+  printf 'status = %s\ncontent_type = "%s"\n' "$HTTP_STATUS" "$HTTP_CTYPE" > "$REPLIES/$svc/$name.head.toml"
 }
 
 # bitcoind, no credential: only a 401 with Basic realm="jsonrpc" says "Bitcoin Core's RPC".
 call -H 'Content-Type: application/json' --data '{"jsonrpc":"1.0","id":"gd","method":"getnetworkinfo","params":[]}' http://bitcoind:18443/ </dev/null
 { [ "$HTTP_STATUS" = 401 ] && [ "$HTTP_AUTH" = 'Basic realm="jsonrpc"' ]; } || fail "bitcoind did not answer an unauthenticated call with 401 and WWW-Authenticate: Basic realm=\"jsonrpc\""
+if [ -n "$HTTP_CTYPE" ]; then check_content_type; fi
+mkdir -p "$REPLIES/bitcoind"
+{
+  printf 'status = 401\ncontent_type = "%s"\n' "$HTTP_CTYPE"
+  printf '%s\n' "www_authenticate = 'Basic realm=\"jsonrpc\"'"
+} > "$REPLIES/bitcoind/challenge.head.toml"
 # bitcoind, gdwatch: the real wire reply (the {"result", "error", "id"} envelope), through the
 # probe, with the Basic header built here and sent on stdin.
 btc_rpc() {
@@ -266,9 +306,9 @@ btc_rpc() {
   printf '%s' "$HTTP_BODY" | jq -e '.error == null and .result != null' >/dev/null || fail "bitcoind $1 over HTTP returned an error"
 }
 btc_rpc getnetworkinfo
-record bitcoind getnetworkinfo "$HTTP_BODY"
+record bitcoind getnetworkinfo
 btc_rpc getblockchaininfo
-record bitcoind getblockchaininfo "$HTTP_BODY"
+record bitcoind getblockchaininfo
 
 # The two REST certificates (certificates only), and the pins taken from them.
 fetch_cert lnd /data/tls.cert "$DATA/creds/lnd-tls.cert"
@@ -289,7 +329,7 @@ wrong_pin clnrest --insecure --pinnedpubkey "$LND_PIN" https://cln:3010/v1/getin
 call --insecure --pinnedpubkey "$LND_PIN" https://lnd:8080/v1/state </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "LND's REST /v1/state answered HTTP $HTTP_STATUS, not 200"
 printf '%s' "$HTTP_BODY" | jq -e '.state | type == "string"' >/dev/null || fail "LND's /v1/state reply has no state"
-record lnd state "$HTTP_BODY"
+record lnd state
 # LND, info:read macaroon: the versioner reads, the balance is refused.
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/version < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 [ "$HTTP_STATUS" = 200 ] || fail "the info:read macaroon could not read LND's versioner over REST (HTTP $HTTP_STATUS)"
@@ -297,7 +337,7 @@ LND_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "LND's REST
 LND_REST_VER="$(plain "$LND_REST_RAW")"
 LND_WANT="$(label lnd expected-version)" || fail "could not read LND's expected version"
 [ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner says '$LND_REST_VER', not the pinned image's version"
-record lnd versioner-version "$HTTP_BODY"
+record lnd versioner-version
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v1/balance/blockchain < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 case $HTTP_STATUS in 403 | 500) ;; *) fail "the info:read macaroon was not refused the blockchain balance over REST (HTTP $HTTP_STATUS)" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'permission denied' || fail "LND refused the blockchain balance, but not with a permission error"
@@ -310,7 +350,7 @@ CLN_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "clnrest ge
 CLN_REST_VER="$(plain "$CLN_REST_RAW")"
 CLN_WANT="$(label cln expected-version)" || fail "could not read Core Lightning's expected version"
 [ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest says '$CLN_REST_VER', not the pinned image's version"
-record cln getinfo "$HTTP_BODY"
+record cln getinfo
 call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/listfunds < <(printf 'Rune: %s\n' "$RUNE")
 case $HTTP_STATUS in 2*) fail "the getinfo rune was allowed clnrest listfunds" ;; esac
 printf '%s' "$HTTP_BODY" | grep -qi 'not permitted' || fail "clnrest refused listfunds, but with an unexpected error"
@@ -318,10 +358,10 @@ CLN_REFUSED_STATUS=$HTTP_STATUS
 # Nutshell and strfry, no credential.
 call http://nutshell:3338/v1/info </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "Nutshell's /v1/info answered HTTP $HTTP_STATUS, not 200"
-record nutshell info "$HTTP_BODY"
+record nutshell info
 call -H 'Accept: application/nostr+json' http://strfry:7777/ </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "strfry's NIP-11 answered HTTP $HTTP_STATUS, not 200"
-record strfry nip11 "$HTTP_BODY"
+record strfry nip11
 step "identification: bitcoind 401 without a login; LND and clnrest answer under a pinned certificate; REST logins read the version and are refused wider calls (LND HTTP $LND_REFUSED_STATUS, clnrest HTTP $CLN_REFUSED_STATUS); 7 replies recorded"
 
 # 9. Versions, read from the services themselves, must match the pinned images' labels.
@@ -428,25 +468,25 @@ entry() { # compose-service reported-text how-it-was-read version
   printf 'format = 1\nplatform = "docker"\nsource = "lab"\nrecorder = "lab/up.sh format 1"\n'
   printf 'chain = "%s"\n' "$BTC_CHAIN"
   printf 'arch = "%s"\nblock_storage = "%s"\nexposure = "%s"\n' "$LAB_ARCH" "$LAB_STORAGE" "$LAB_EXPOSURE"
-  printf 'description = "Guard Dog regtest lab (lab/compose.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint."\n'
+  printf 'description = "%s"\n' "$DESCRIPTION"
   entry bitcoind "$BTC_RAW" "bitcoin-cli getnetworkinfo .subversion" "$BTC_VER"
   entry cln "$CLN_RAW" "lightning-cli getinfo .version" "$CLN_VER"
   entry lnd "$LND_RAW" "lncli version .lnd.version" "$LND_VER"
   entry nutshell "$NUT_RAW" "NUT-06 GET /v1/info .version" "$NUT_VER"
   entry strfry "$STRFRY_RAW" "NIP-11 GET / .version" "$STRFRY_VER"
-} > "$DATA/manifest.toml"
-chmod 644 "$DATA/manifest.toml"
+} > "$DATA/$MANIFEST"
+chmod 644 "$DATA/$MANIFEST"
 
 # 11. Health summary. Never prints a credential.
 ELAPSED=$(( $(date +%s) - T0 ))
 HEIGHT="$(bcli getblockcount)"
 echo
-echo "gd-lab is up (regtest), cold start to funded channel in ${ELAPSED}s"
+echo "$PROJECT is up (regtest), cold start to funded channel in ${ELAPSED}s"
 printf '  %-9s %-20s %s\n' service version status
 printf '  %-9s %-20s %s\n' bitcoind "$BTC_VER" "height $HEIGHT"
 printf '  %-9s %-20s %s\n' lnd "$LND_VER" "1 active channel, $CHANNEL_SATS sats"
 printf '  %-9s %-20s %s\n' cln "$CLN_VER" "CHANNELD_NORMAL"
 printf '  %-9s %-20s %s\n' strfry "$STRFRY_VER" "NIP-11 answers"
 printf '  %-9s %-20s %s\n' nutshell "$NUT_VER" "NUT-06 answers"
-echo "  manifest: lab/.data/manifest.toml   narrow logins: lab/.data/creds/   raw replies: lab/.data/replies/"
+echo "  manifest: lab/.data/$MANIFEST   narrow logins: lab/.data/creds/   raw replies: lab/.data/replies/"
 [ "$ELAPSED" -le "$MAX_SECONDS" ] || { echo "lab/up.sh: FAILED: took ${ELAPSED}s, over the ${MAX_SECONDS}s budget" >&2; exit 4; }

@@ -4,7 +4,7 @@ A throwaway copy of a small Bitcoin and Nostr setup, for testing Guard Dog again
 
 ```bash
 lab/up.sh     # start from cold, fund and open a Lightning channel, print a summary
-lab/down.sh   # remove everything: containers, network, volumes, lab/.data
+lab/down.sh   # remove both projects' containers, networks, volumes and lab/.data
 ```
 
 You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.sh` refuses to start a second one.
@@ -25,7 +25,7 @@ You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.
    - LND with no macaroon: `GET /v1/state` returns a state.
    - LND with the `info:read` macaroon: `GET /v2/versioner/version` returns the manifest's version, and `GET /v1/balance/blockchain` is refused with a permission error.
    - `clnrest` with the rune: `POST /v1/getinfo` returns the manifest's version, and `POST /v1/listfunds` is refused.
-   - The raw replies to the version calls (bitcoind `getnetworkinfo` and `getblockchaininfo`, LND `/v1/state` and `/v2/versioner/version`, `clnrest` `getinfo`, Nutshell `GET /v1/info`, strfry's NIP-11 page) are saved byte for byte (no trailing newline added) in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. `fixtures/lab-recorded/replies/` holds a recorded copy (`fixtures/README.md`).
+   - The seven raw reply bodies are saved byte for byte in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. Each `.head.toml` records the HTTP status and the validated Content-Type. The separate `bitcoind/challenge.head.toml` also records the verified WWW-Authenticate header. `fixtures/lab-recorded/replies/` holds the current lab recording.
 7. Reads each service's version from the service itself and checks it against the version its pinned image is labelled with.
 8. Writes `lab/.data/manifest.toml` in Judge A's format: the services and versions that are really there, plus the containers' arch, block storage and exposure, read-only from `docker inspect`.
 9. Prints a summary. If the whole start takes over 5 minutes, that counts as a failure (exit 4). If a step fails before all three chain checks pass, or you press Ctrl-C before all three chain checks pass, the lab removes itself. A later failure leaves the lab running so you can look; `lab/down.sh` cleans up. `lab/up.sh` and `lab/down.sh` share a lock (`lab/.lock`, which names the process holding it), so two can never run at once. A lock is never taken over automatically, even one left by a crash: once you have checked that no lab script is running, `lab/down.sh --unlock` removes it. Both scripts share `lab/lib.sh` for the lock and the teardown.
@@ -56,6 +56,22 @@ LND's REST port (8080) and Core Lightning's `clnrest` (3010) are open on the lab
 strfry is GPL-3.0. The lab only runs strfry's own upstream image as a separate test container, the same way Guard Dog's users run it. Guard Dog never ships, links or redistributes it. Guard Dog's own code stays permissive (`cargo deny`).
 
 The mint uses Nutshell's `FakeWallet` backend: it has no real Lightning connection, so it can't pay or be paid.
+
+## Old lab
+
+`lab/up.sh --old` selects `lab/compose.old.yml` and writes `lab/.data/manifest-old.toml`. It uses the same regtest checks, narrow logins, and recording steps as the current lab. Both projects use the same isolated subnet, share one lock, and are removed by `lab/down.sh`.
+
+The old Compose file awaits the four index digests from the reserved lab run. Resolve each tag with `docker buildx imagetools inspect`, confirm that the release is at least 14 days old and the index lists both platforms, and record the index digest and date below. Copy `compose.yml` and change only the project name to `gd-lab-old`, the four image pins and version labels, and the comments.
+
+| Service | Version | Tag or pinned image | Index digest and date | Platforms |
+|---|---|---|---|---|
+| `bitcoind` | 28.1 | `bitcoin/bitcoin:28.1` | Pending | linux/amd64, linux/arm64 |
+| `cln` | 25.09 | `elementsproject/lightningd:v25.09` | Pending | linux/amd64, linux/arm64 |
+| `lnd` | 0.18.4-beta | `lightninglabs/lnd:v0.18.4-beta` | Pending | linux/amd64, linux/arm64 |
+| `nutshell` | 0.17.0 | `cashubtc/nutshell:0.17.0` | Pending | linux/amd64, linux/arm64 |
+| `strfry` | 1.1.2-148-g4cd3cf6 | `ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3` | Current lab pin | linux/amd64, linux/arm64 |
+
+In the reserved lab slot, start the current lab and compare the versions in the fresh bodies with the committed bodies. Copy only the eight HTTP heads into `fixtures/lab-recorded/replies/`, then run `lab/down.sh`. Start the old lab, review every recorded file for credentials and canaries, and copy the generated manifest and all 15 reply files to `fixtures/lab-old-recorded/`. Run `lab/down.sh` and confirm both projects are empty before running the offline gate.
 
 ## How it's locked down
 
