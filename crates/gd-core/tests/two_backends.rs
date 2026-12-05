@@ -1181,7 +1181,9 @@ fn up_sh_still_writes_this_format() {
         r#"printf 'chain = "%s"\n' "$BTC_CHAIN""#,
         r#"printf 'format = 1\nplatform = "docker"\nsource = "lab"\nrecorder = "lab/up.sh format 1"\n'"#,
         r#"[[service]]\nid = "%s"\nversion = "%s"\n"#,
-        r#"> "$DATA/manifest.toml""#,
+        r#"MANIFEST=manifest.toml"#,
+        r#"MANIFEST=manifest-old.toml"#,
+        r#"> "$DATA/$MANIFEST""#,
     ] {
         assert!(up.contains(line), "lab/up.sh no longer writes: {line}");
     }

@@ -1,0 +1,31 @@
+# Planned manifest. Replace with lab/.data/manifest-old.toml after the reserved
+# Docker run verifies the image pins, runtime facts and service versions.
+format = 1
+platform = "docker"
+source = "lab"
+recorder = "lab/up.sh format 1"
+chain = "regtest"
+arch = "64-bit"
+block_storage = "tmpfs"
+exposure = "none"
+description = "Guard Dog's old regtest lab (lab/compose.old.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint at older, affected releases."
+
+[[service]]
+id = "bitcoin-core"
+version = "28.1"
+
+[[service]]
+id = "core-lightning"
+version = "25.09"
+
+[[service]]
+id = "lnd"
+version = "0.18.4-beta"
+
+[[service]]
+id = "nutshell"
+version = "0.17.0"
+
+[[service]]
+id = "strfry"
+version = "1.1.2-148-g4cd3cf6"

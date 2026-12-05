@@ -26,6 +26,9 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 /// The compose project name.
 const PROJECT: &str = "gd-lab";
+const OLD_PROJECT: &str = "gd-lab-old";
+const OLD_COMPOSE: &str = "lab/compose.old.yml";
+const VERSION_LABEL: &str = "org.guard-dog.lab.expected-version";
 /// The lab network's only subnet.
 const SUBNET: &str = "172.29.208.0/24";
 /// Total memory budget for the lab, in MiB (plan 0.8: under 4 GB).
@@ -68,6 +71,14 @@ const EXPECTED: [(&str, &str, &str, &str, &str); 5] = [
         "1000:1000",
     ),
 ];
+const EXPECTED_OLD: [&str; 5] = [
+    "28.1",
+    "25.09",
+    "0.18.4-beta",
+    "0.17.0",
+    "1.1.2-148-g4cd3cf6",
+];
+type Service<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 /// The two tool services: (compose name, exact image, user, compose profile).
 /// Neither is started by `lab/up.sh` without its profile. `probe` is a pinned
 /// curl image; `scanner` is built locally from `lab/scanner/Dockerfile` and
@@ -369,7 +380,7 @@ fn is_pinned(image: &str) -> bool {
 
 /// Every problem in a compose file's text, never stopping at the first. The
 /// order is stable: top level, then services in `EXPECTED` order, then totals.
-fn check(text: &str) -> Vec<Problem> {
+fn check(text: &str, project: &str, expected: &[Service<'_>]) -> Vec<Problem> {
     let mut out = Vec::new();
     // A bare CR is a line break to YAML but not to `lines()`, so it could hide a
     // tag or a key from the checks below. Only newline and tab may be control characters.
@@ -438,17 +449,17 @@ fn check(text: &str) -> Vec<Problem> {
             ));
         }
     }
-    if doc["name"].as_str() != Some(PROJECT) {
+    if doc["name"].as_str() != Some(project) {
         out.push(problem(
             "top-level",
-            format!("name must be {PROJECT}, found {:?}", doc["name"]),
+            format!("name must be {project}, found {:?}", doc["name"]),
         ));
     }
 
     // The set of services.
     let services = &doc["services"];
     let names: BTreeSet<String> = keys(services).into_iter().collect();
-    let want: BTreeSet<String> = EXPECTED
+    let want: BTreeSet<String> = expected
         .iter()
         .map(|e| e.0.to_owned())
         .chain(TOOLS.iter().map(|t| t.0.to_owned()))
@@ -462,7 +473,7 @@ fn check(text: &str) -> Vec<Problem> {
 
     // Each reviewed service, in order.
     let mut total_mib = 0;
-    for (name, id, image, version, user) in EXPECTED {
+    for &(name, id, image, version, user) in expected {
         let svc = &services[name];
         if svc.as_hash().is_none() {
             continue;
@@ -486,7 +497,7 @@ fn check(text: &str) -> Vec<Problem> {
 
     // No two services share a fixed address.
     let mut fixed_addresses: Vec<&str> = Vec::new();
-    let all_names = EXPECTED
+    let all_names = expected
         .iter()
         .map(|e| e.0)
         .chain(TOOLS.iter().map(|t| t.0));
@@ -1436,8 +1447,105 @@ const MUTATIONS: [(&str, &str, &str); 71] = [
 /// The real compose file passes every check.
 #[test]
 fn lab_compose_passes_every_check() {
-    let problems = check(&read("lab/compose.yml"));
+    let problems = check(&read("lab/compose.yml"), PROJECT, &EXPECTED);
     assert!(problems.is_empty(), "problems:\n{}", describe(&problems));
+    if let Some(old) = read_old_compose() {
+        let parsed = parse_compose(&old);
+        let expected = old_services(&parsed);
+        let problems = check(&old, OLD_PROJECT, &expected);
+        assert!(
+            problems.is_empty(),
+            "old lab problems:\n{}",
+            describe(&problems)
+        );
+    }
+}
+
+fn read_old_compose() -> Option<String> {
+    match fs::read_to_string(root().join(OLD_COMPOSE)) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            assert!(
+                !root().join("fixtures/lab-old-recorded/replies").exists(),
+                "{OLD_COMPOSE} is missing for the old lab recording"
+            );
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED old Compose checks: {OLD_COMPOSE} awaits the lab-slot image pins"
+            );
+            None
+        }
+        Err(e) => panic!("{OLD_COMPOSE}: {e}"),
+    }
+}
+
+fn parse_compose(text: &str) -> Yaml {
+    let mut docs = YamlLoader::load_from_str(text).unwrap();
+    assert_eq!(docs.len(), 1);
+    docs.remove(0)
+}
+
+fn old_services(old: &Yaml) -> [Service<'_>; 5] {
+    std::array::from_fn(|i| {
+        let (name, id, current, _, user) = EXPECTED[i];
+        let image = old["services"][name]["image"].as_str().unwrap();
+        if name == "strfry" {
+            assert_eq!(image, current);
+        } else {
+            assert!(is_pinned(image), "{name} must have a pinned old image");
+            assert_eq!(
+                image.split_once('@').unwrap().0,
+                current.split_once('@').unwrap().0
+            );
+            assert_ne!(image, current, "{name} must have a distinct old image");
+        }
+        (name, id, image, EXPECTED_OLD[i], user)
+    })
+}
+
+#[test]
+fn old_lab_differs_only_in_images_and_versions() {
+    let Some(old) = read_old_compose() else {
+        return;
+    };
+    let old = parse_compose(&old);
+    let mut current = parse_compose(&read("lab/compose.yml"));
+    fn replace(node: &mut Yaml, path: &[&str], new: &Yaml) {
+        if let Some((first, rest)) = path.split_first() {
+            let Yaml::Hash(map) = node else {
+                panic!("expected Compose mapping")
+            };
+            replace(
+                map.get_mut(&Yaml::String((*first).to_owned())).unwrap(),
+                rest,
+                new,
+            );
+        } else {
+            *node = new.clone();
+        }
+    }
+    replace(
+        &mut current,
+        &["name"],
+        &Yaml::String(OLD_PROJECT.to_owned()),
+    );
+    for (name, _, image, version, _) in old_services(&old) {
+        replace(
+            &mut current,
+            &["services", name, "image"],
+            &Yaml::String(image.to_owned()),
+        );
+        replace(
+            &mut current,
+            &["services", name, "labels", VERSION_LABEL],
+            &Yaml::String(version.to_owned()),
+        );
+    }
+    assert!(
+        old == current,
+        "old Compose differs outside project name, images and expected versions"
+    );
 }
 
 /// Each named unsafe edit is refused with its own problem code, so the
@@ -1457,7 +1565,7 @@ fn every_unsafe_change_is_caught() {
             );
             original.replacen(from, to, 1)
         };
-        let problems = check(&mutated);
+        let problems = check(&mutated, PROJECT, &EXPECTED);
         if problems.iter().any(|p| p.code == "unparseable") {
             misses.push(format!("mutation {n} ({code}): the edit no longer parses"));
         } else if !problems.iter().any(|p| p.code == *code) {
@@ -1487,6 +1595,22 @@ fn lab_readme_lists_every_pinned_image() {
             }
         }
     }
+    if let Some(old) = read_old_compose() {
+        let old = parse_compose(&old);
+        let section = readme.split_once("\n## Old lab\n").unwrap().1;
+        for (name, _, image, version, _) in old_services(&old) {
+            assert!(
+                section.lines().any(|line| {
+                    line.starts_with(&format!("| `{name}` |"))
+                        && line.contains(image)
+                        && line.contains(&format!("| {version} |"))
+                        && line.contains("linux/amd64")
+                        && line.contains("linux/arm64")
+                }),
+                "old image row missing for {name}"
+            );
+        }
+    }
     // The two images the scanner is built from, named in the Dockerfile.
     for line in read("lab/scanner/Dockerfile").lines() {
         if let Some(from) = line.strip_prefix("FROM ") {
@@ -1514,7 +1638,7 @@ fn lab_readme_lists_every_pinned_image() {
     assert!(missing.is_empty(), "lab/README.md lacks: {missing:?}");
 }
 
-/// The scripts only touch the `gd-lab` project, check every chain, and never
+/// The scripts only touch the two lab projects, check every chain, and never
 /// reach for anything dangerous.
 #[test]
 fn lab_scripts_stay_on_the_lab_project_and_regtest() {
@@ -1522,11 +1646,7 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
     let down = read("lab/down.sh");
     let mut problems = Vec::new();
     for (name, text) in [("up.sh", &up), ("down.sh", &down)] {
-        for needle in [
-            "#!/usr/bin/env bash\n",
-            "set -euo pipefail",
-            "PROJECT=gd-lab",
-        ] {
+        for needle in ["#!/usr/bin/env bash\n", "set -euo pipefail"] {
             if (needle.starts_with('#') && !text.starts_with(needle))
                 || (!needle.starts_with('#') && !text.contains(needle))
             {
@@ -1562,13 +1682,24 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
         "-stdinrpcpass",
         "trap cleanup EXIT",
         "lab_lock",
-        "lab_teardown",
+        "lab_teardown \"$PROJECT\"",
+        "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+        "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+        "-f \"$LAB_DIR/$COMPOSE\"",
+        "%{content_type}",
+        "challenge.head.toml",
     ] {
         if !up.contains(needle) {
             problems.push(format!("up.sh lacks {needle:?}"));
         }
     }
-    for needle in ["lab_lock", "lab_teardown", "trap lab_unlock EXIT"] {
+    for needle in [
+        "lab_lock",
+        "for project in gd-lab gd-lab-old",
+        "lab_teardown \"$project\"",
+        "rm -rf \"$LAB_DIR/.data\"",
+        "trap lab_unlock EXIT",
+    ] {
         if !down.contains(needle) {
             problems.push(format!("down.sh lacks {needle:?}"));
         }
@@ -1579,8 +1710,8 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
     // The shared library holds the teardown, and gets the same banned-word check.
     let lib = read("lab/lib.sh");
     for needle in [
-        "down --volumes --remove-orphans",
-        "rm -rf \"$LAB_DIR/.data\"",
+        "gd-lab | gd-lab-old",
+        "label=com.docker.compose.project=$project",
         "mkdir \"$LOCK\"",
     ] {
         if !lib.contains(needle) {
@@ -1604,6 +1735,19 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("up-args", "exit 1");
+        for args in [
+            &["--unknown"][..],
+            &["old"],
+            &[""],
+            &["--old", "--old"],
+            &["--old", ""],
+        ] {
+            let result = scratch.run_with("up.sh", args);
+            assert_eq!(result.status.code(), Some(2), "up.sh {args:?}");
+            assert!(!scratch.lock().exists());
+            assert!(!scratch.dir.join("lab/.data").exists());
+        }
         for rel in ["lab/up.sh", "lab/down.sh"] {
             let mode = fs::metadata(root().join(rel)).unwrap().permissions().mode();
             if mode & 0o100 == 0 {
@@ -1753,6 +1897,57 @@ fn an_existing_lock_is_refused_until_unlock() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(fs::read_to_string(s.dir.join("precious")).unwrap(), "keep");
     assert!(lock.symlink_metadata().is_ok(), "the symlink must stay");
+}
+
+#[cfg(unix)]
+#[test]
+fn down_sh_removes_both_lab_projects() {
+    let scratch = Scratch::new("down-projects", "exit 1");
+    let bin = scratch.dir.join("bin");
+    fs::write(
+        bin.join("docker"),
+        r#"#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case "$*" in
+  'compose -p gd-lab down --volumes --remove-orphans --timeout 10')
+    rm gd-lab
+    printf 'gd-lab\n' >> removed ;;
+  'compose -p gd-lab-old down --volumes --remove-orphans --timeout 10')
+    rm gd-lab-old
+    printf 'gd-lab-old\n' >> removed ;;
+  'ps -aq --filter label=com.docker.compose.project=gd-lab')
+    if [ -f gd-lab ]; then printf 'container\n'; fi ;;
+  'ps -aq --filter label=com.docker.compose.project=gd-lab-old')
+    if [ -f gd-lab-old ]; then printf 'container\n'; fi ;;
+  'network ls -q --filter label=com.docker.compose.project=gd-lab'|\
+  'network ls -q --filter label=com.docker.compose.project=gd-lab-old'|\
+  'volume ls -q --filter label=com.docker.compose.project=gd-lab'|\
+  'volume ls -q --filter label=com.docker.compose.project=gd-lab-old') ;;
+  *) exit 42 ;;
+esac
+"#,
+    )
+    .unwrap();
+    for project in ["gd-lab", "gd-lab-old", "unrelated"] {
+        fs::write(bin.join(project), "").unwrap();
+    }
+    fs::create_dir(scratch.dir.join("lab/.data")).unwrap();
+    for _ in 0..2 {
+        let out = scratch.run("down.sh");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(bin.join("removed")).unwrap(),
+        "gd-lab\ngd-lab-old\n"
+    );
+    assert!(bin.join("unrelated").is_file());
+    assert!(!scratch.dir.join("lab/.data").exists());
+    assert!(!scratch.lock().exists());
 }
 
 fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -2235,17 +2430,23 @@ fn reply_problems(text: &str) -> Vec<String> {
 /// No committed recorded reply holds a credential or a public address.
 #[test]
 fn recorded_lab_replies_hold_no_credential_or_public_address() {
-    let mut files = Vec::new();
-    walk(&root().join("fixtures/lab-recorded/replies"), &mut files);
-    assert!(
-        files.len() >= 7,
-        "expected the seven recorded replies, found {}",
-        files.len()
-    );
-    for f in files {
-        let text = fs::read_to_string(&f).unwrap();
-        let problems = reply_problems(&text);
-        assert!(problems.is_empty(), "{}: {problems:?}", f.display());
+    for recording in ["lab-recorded", "lab-old-recorded"] {
+        let replies = root().join("fixtures").join(recording).join("replies");
+        if recording == "lab-old-recorded" && !replies.exists() {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk(&replies, &mut files);
+        let bodies: Vec<_> = files
+            .into_iter()
+            .filter(|f| f.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(bodies.len(), 7, "{recording} must have seven JSON bodies");
+        for body in bodies {
+            let text = fs::read_to_string(&body).unwrap();
+            let problems = reply_problems(&text);
+            assert!(problems.is_empty(), "{}: {problems:?}", body.display());
+        }
     }
 }
 
