@@ -103,6 +103,10 @@ fn malformed_or_incomplete_reference_fails() {
             format!("{body}\n# Nmap done at ? -- {rest}\n")
         }),
         ("a made-up start time", REFERENCE.replacen("Fri Dec  4 12:00:00 2026 as:", "? as:", 1)),
+        ("an impossible clock", REFERENCE.replacen("12:00:00", "99:99:99", 1)),
+        ("a tab-padded day", REFERENCE.replacen("Dec  4", "Dec\t 4", 1)),
+        ("a missing version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap   ", 1)),
+        ("a junk version", REFERENCE.replacen("# Nmap 7.95 ", "# Nmap x.y ", 1)),
         ("a sixth target", REFERENCE.replacen(" 172.29.208.14\n", " 172.29.208.14 172.29.208.15\n", 1)),
     ] {
         assert!(parse_reference(&output).is_err(), "{reason}");
@@ -221,8 +225,21 @@ exec bash "$1"
 "#;
     // Run a copy of judge.sh and lib.sh in a private lab/ tree, so these offline cases never
     // touch the checkout's real lab/.lock (a running lab/up.sh or the live test would race them).
-    let lab = std::env::temp_dir().join(format!("gd-exposure-judge-{}", std::process::id()));
-    std::fs::create_dir_all(lab.join("exposure")).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let lab = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("exposure-judge-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&lab).unwrap(); // fails if anything is already there
+    let _cleanup = Remove(lab.clone());
+    std::fs::create_dir(lab.join("exposure")).unwrap();
     std::fs::copy(judge_script(), lab.join("exposure/judge.sh")).unwrap();
     std::fs::copy(
         judge_script().with_file_name("../lib.sh"),
@@ -256,7 +273,34 @@ exec bash "$1"
         assert!(result.stdout.is_empty(), "{case}");
         assert_eq!(result.stderr, message.as_bytes(), "{case}");
     }
-    std::fs::remove_dir_all(&lab).unwrap();
+}
+
+#[test]
+fn nmap_clock_and_version_forms() {
+    for ok in [
+        "Fri Dec  4 12:00:00 2026",
+        "Mon Dec 14 09:05:00 2026",
+        "Thu Dec 31 23:59:60 2026",
+    ] {
+        assert!(nmap_time(ok), "{ok}");
+    }
+    for bad in [
+        "Fri Dec 4 12:00:00 2026",
+        "Fri Dec 04 12:00:00 2026",
+        "Fri Dec 32 12:00:00 2026",
+        "Fri Dec  4 24:00:00 2026",
+        "Fri Dec  0 12:00:00 2026",
+    ] {
+        assert!(!nmap_time(bad), "{bad}");
+    }
+    assert!(nmap_version("7.95") && nmap_version("7.97"));
+    assert!(
+        !nmap_version("")
+            && !nmap_version(" ")
+            && !nmap_version("7")
+            && !nmap_version("7.95.1")
+            && !nmap_version("x.y")
+    );
 }
 
 #[test]
@@ -363,14 +407,19 @@ fn compare(
     Ok(())
 }
 
-// nmap's own clock format, as in "Fri Dec  4 12:00:00 2026": weekday, month, a space-padded
-// day, hh:mm:ss and a four-digit year. Anything else is not nmap's output.
+// nmap's own clock format, as in "Fri Dec  4 12:00:00 2026": weekday, month, a day that is
+// " d" or "dd" (space-padded, never a tab or leading zero), hh:mm:ss in range, a four-digit year.
+// Anything else is not nmap's output.
 fn nmap_time(time: &str) -> bool {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let number = |s: &str, max: u16| {
+        s.len() == 2
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u16>().is_ok_and(|n| n <= max)
+    };
     let b = time.as_bytes();
     if b.len() != 24
         || !time.is_ascii()
@@ -381,16 +430,29 @@ fn nmap_time(time: &str) -> bool {
     {
         return false;
     }
-    let day = time[8..10].trim_start();
+    let day = match (b[8], b[9]) {
+        (b' ', d @ b'1'..=b'9') => u16::from(d - b'0'),
+        (t @ b'1'..=b'3', u @ b'0'..=b'9') => u16::from(t - b'0') * 10 + u16::from(u - b'0'),
+        _ => return false,
+    };
     let clock: Vec<&str> = time[11..19].split(':').collect();
     DAYS.contains(&&time[0..3])
         && MONTHS.contains(&&time[4..7])
-        && (1..=2).contains(&day.len())
-        && day.bytes().all(|c| c.is_ascii_digit())
-        && (1..=31).contains(&day.parse::<u8>().unwrap_or(0))
+        && (1..=31).contains(&day)
         && clock.len() == 3
-        && clock.iter().all(|part| digits(part, 2))
-        && digits(&time[20..24], 4)
+        && number(clock[0], 23)
+        && number(clock[1], 59)
+        && number(clock[2], 60)
+        && time[20..24].bytes().all(|c| c.is_ascii_digit())
+}
+
+// nmap's version token: digits, one dot, digits (for example 7.95).
+fn nmap_version(version: &str) -> bool {
+    version.split_once('.').is_some_and(|(major, minor)| {
+        [major, minor].iter().all(|part| {
+            !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
 }
 
 // Accept only the grepable records emitted by the fixed numeric TCP connect scan.
@@ -401,7 +463,7 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
         .next()
         .and_then(|line| line.strip_prefix("# Nmap "))
         .and_then(|line| line.split_once(" scan initiated "))
-        .filter(|(version, _)| !version.is_empty())
+        .filter(|(version, _)| nmap_version(version))
         .and_then(|(_, line)| line.split_once(" as: "))
         .filter(|(time, command)| nmap_time(time) && *command == SCAN_COMMAND);
     if header.is_none() || !input.ends_with('\n') {
