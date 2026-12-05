@@ -10,6 +10,41 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 
 | Test | Where | What it proves |
 |---|---|---|
+| `lab_targets_parse_only_lab_hosts` | `crates/gd-sensors/tests/targets.rs` | Only the five exact names and canonical ports parse, and list errors omit the input. |
+| `lab_hosts_equal_compose_addresses` | same | The names and addresses agree with the checked-in lab Compose table. |
+| `lab_dial_refuses_non_lab_addresses` | same | Only usable lab IPv4 and IPv4-mapped addresses pass the subnet guard. |
+| `limits_are_the_lab_values` | same | The default connect, call, endpoint, head and body limits match the lab values. |
+| `release_builds_have_no_loopback_dial` | same | Production dependency declarations do not enable loopback support, and the dial is gated. |
+| `sensors_never_read_the_environment` | same | Sensor source has no environment lookups for proxies or other settings. |
+| `request_bytes_are_exact` | `crates/gd-sensors/tests/client.rs` | The fake receives the exact GET, Basic RPC and Rune POST wire bytes. |
+| `recording_head_reads_status_and_content_type` | same | A recording sidecar supplies the status and media type, and incomplete or ambiguous values are refused. |
+| `reads_recorded_replies` | same | All seven recorded replies come back from the loopback fake byte for byte. |
+| `slow_server_times_out` | same | A peer dripping bytes cannot reset the absolute deadline. |
+| `silent_server_times_out` | same | A silent peer cannot outlast the call deadline. |
+| `endpoint_budget_spans_calls` | same | Multiple individually short calls share the same endpoint deadline. |
+| `connect_refused_is_connect` | same | A refused loopback connection is reported as a connect failure. |
+| `redirects_are_never_followed` | same | Redirects return their status and the second fake receives no connections. |
+| `no_cookies_and_no_extra_headers` | same | A Set-Cookie reply cannot add headers to the next request. |
+| `pinned_server_is_accepted` | `crates/gd-sensors/tests/tls.rs` | The pinned server returns recorded LND state and receives the expected macaroon header. |
+| `other_certificate_is_pin_mismatch` | same | A different leaf certificate receives no HTTP request. |
+| `pinned_der_with_wrong_key_fails` | same | The correct leaf with another signing key cannot complete TLS or receive HTTP. |
+| `plain_http_to_tls_endpoint_fails` | same | A pinned call fails when its peer only speaks HTTP. |
+| `handshake_only_sends_nothing` | same | A successful standalone TLS handshake sends no HTTP request. |
+| `pin_from_pem` | same | A single valid certificate is accepted and malformed, multiple, oversized or private-key inputs are refused. |
+| `strict_json` | `crates/gd-sensors/tests/json.rs` | Duplicate keys, excessive nesting, invalid and trailing data are refused, and dotted lookup reads only string leaves. |
+| `basic_encoding_matches_rfc4648_vectors` | `crates/gd-sensors/src/base64.rs` | Ordinary Base64 padding and encoding match the RFC vectors. |
+| `request_fields_cannot_inject_lines` | `crates/gd-sensors/src/http.rs` | Invalid paths, RPC method names and credential bytes are rejected before serialization. |
+| `credential_without_pin_is_refused_before_dial` | same | A request with a credential and no pin returns a TLS error before trying to route. |
+| `exhausted_endpoint_refuses_calls_and_handshakes` | same | An expired endpoint refuses HTTP and TLS-only attempts before dialling, while another endpoint keeps its own budget. |
+| `tls_peer_must_present_the_pin_and_prove_possession` | `crates/gd-sensors/src/tls.rs` | In-memory TLS 1.2 and 1.3 exchanges require both the pinned leaf and its matching signer. |
+| `oversize_body_is_refused` | `crates/gd-sensors/src/wire.rs` | Length, chunked and EOF framing enforce body limits, including a ninth chunk-size digit. |
+| `oversize_head_is_refused` | same | The response head has separate byte and line limits. |
+| `framing_conflicts_are_refused` | same | Ambiguous lengths, invalid lines, unsupported framing and incomplete fixed-length bodies are rejected. |
+| `content_encoding_is_refused` | same | Gzip and Brotli reply encodings are rejected. |
+| `non_utf8_body_is_refused` | same | A framed body with invalid UTF-8 is rejected. |
+| `supported_framing_reads_the_same_body` | same | Content-Length, chunked and EOF framing return the same text. |
+| `recordings_replay_through_wire_parser` | same | All seven recordings survive response parsing without sockets. |
+| `redirect_does_not_read_the_body` | same | Redirect status is returned without trying to finish the declared body. |
 | `terminal_escaping_neutralises_attacks` | `crates/gd-core/src/untrusted.rs` | Colour codes, cursor moves, OSC 8 hyperlinks, title changes, the C1 escape starter and NEL, newlines, NUL, bidirectional overrides, zero-width and tag characters, smuggling variation selectors, blank look-alikes and a leading combining mark all come out as visible text. |
 | `terminal_escaping_leaves_ordinary_text_alone` | same | Accents, emoji (with their one presentation selector), quotes, arrows and right-to-left scripts pass through unchanged. |
 | `html_escaping_neutralises_markup` | same | Script tags, event-handler attributes and quote breakouts are escaped, exactly once. |
