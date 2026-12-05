@@ -471,8 +471,8 @@ fn nmap_time(time: &str) -> bool {
 }
 
 // Seconds since 1970 for a time nmap_clock accepted (days from civil, Howard Hinnant's algorithm).
-fn epoch_seconds(time: &str) -> i64 {
-    let (month, day, [h, m, s], year) = nmap_clock(time).expect("checked by nmap_time");
+fn epoch_seconds(time: &str) -> Option<i64> {
+    let (month, day, [h, m, s], year) = nmap_clock(time)?;
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -480,7 +480,7 @@ fn epoch_seconds(time: &str) -> i64 {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + h * 3_600 + m * 60 + s
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
 }
 
 // nmap's version token: digits, one dot, digits (for example 7.95).
@@ -527,7 +527,10 @@ fn parse_reference(input: &str) -> Result<Listeners, &'static str> {
     }
     // One scan: the completion time is the start time plus the reported duration (within a second).
     let elapsed: i64 = whole.parse().map_err(|_| "invalid nmap completion line")?;
-    let gap = epoch_seconds(finished) - epoch_seconds(started) - elapsed;
+    let (Some(end), Some(start)) = (epoch_seconds(finished), epoch_seconds(started)) else {
+        return Err("invalid nmap time");
+    };
+    let gap = end - start - elapsed;
     if !(-1..=1).contains(&gap) {
         return Err("nmap start, end and duration disagree");
     }
