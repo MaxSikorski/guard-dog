@@ -1,0 +1,41 @@
+# Written by lab/up.sh. Every version was read from the running service itself,
+# never from an image tag.
+format = 1
+platform = "docker"
+source = "lab"
+recorder = "lab/up.sh format 1"
+chain = "regtest"
+arch = "64-bit"
+block_storage = "tmpfs"
+exposure = "none"
+description = "Guard Dog's old regtest lab (lab/compose.old.yml): bitcoind, LND, Core Lightning, strfry and a Nutshell mint at older, affected releases."
+
+# bitcoind reported "/Satoshi:28.1.0/" (bitcoin-cli getnetworkinfo .subversion)
+# image bitcoin/bitcoin@sha256:f332e1117453886b704e8f985dc21594917e79422860effe7842f2aa45a3ac6e
+[[service]]
+id = "bitcoin-core"
+version = "28.1"
+
+# cln reported "v25.12.1" (lightning-cli getinfo .version)
+# image elementsproject/lightningd@sha256:618eed33ba923cc459164bba38e8c554f97113f730a2f96e8423b18c0c515d9d
+[[service]]
+id = "core-lightning"
+version = "25.12.1"
+
+# lnd reported "0.18.4-beta" (lncli version .lnd.version)
+# image lightninglabs/lnd@sha256:e44e6296611cb60c5d8382c69ab959281f4f9b96e2249949829d90752bc0df99
+[[service]]
+id = "lnd"
+version = "0.18.4-beta"
+
+# nutshell reported "Nutshell/0.17.0" (NUT-06 GET /v1/info .version)
+# image cashubtc/nutshell@sha256:a1a6dd26d4354e520f144622469e3ab0c92a94d32a670a4a5256dcd1537cc7d7
+[[service]]
+id = "nutshell"
+version = "0.17.0"
+
+# strfry reported "1.1.2-148-g4cd3cf6" (NIP-11 GET / .version)
+# image ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3
+[[service]]
+id = "strfry"
+version = "1.1.2-148-g4cd3cf6"

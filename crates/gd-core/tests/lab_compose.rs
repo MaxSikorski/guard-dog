@@ -2,10 +2,13 @@
 //! starting Docker.
 //!
 //! Deterministic by design: no Docker, no network, no clock, nothing random.
-//! `check()` reads `lab/compose.yml` the way Docker does (the file uses no YAML
-//! anchors) and returns every problem it finds, in a stable order. The checker
-//! is itself tested: `every_unsafe_change_is_caught` makes 71 named unsafe
-//! edits and requires each one to be refused with its own problem code.
+//! `check()` reads a compose file the way Docker does (the files use no YAML
+//! anchors) and returns every problem it finds, in a stable order:
+//! `lab/compose.yml` against the reviewed table `EXPECTED`, and
+//! `lab/compose.old.yml` against `EXPECTED_OLD`, never against itself. The
+//! checker is itself tested: `every_unsafe_change_is_caught` makes 71 named
+//! unsafe edits and requires each one to be refused with its own problem code,
+//! and `every_wrong_old_pin_is_caught` does the same for the old file's pins.
 
 // Test-only crate: its helper functions (not just `#[test]` ones) read files and
 // check data, and a panic there is a failed check. The workspace panic lints
@@ -18,14 +21,20 @@
     clippy::panic
 )]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{MAX_REPLY_BYTES, RECORDINGS, REPLY_CALLS, read_in_tree};
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The compose project name.
 const PROJECT: &str = "gd-lab";
+const OLD_PROJECT: &str = "gd-lab-old";
+const OLD_COMPOSE: &str = "lab/compose.old.yml";
+const VERSION_LABEL: &str = "org.guard-dog.lab.expected-version";
 /// The lab network's only subnet.
 const SUBNET: &str = "172.29.208.0/24";
 /// Total memory budget for the lab, in MiB (plan 0.8: under 4 GB).
@@ -68,6 +77,48 @@ const EXPECTED: [(&str, &str, &str, &str, &str); 5] = [
         "1000:1000",
     ),
 ];
+/// The old lab's reviewed services, in `EXPECTED`'s shape and order: four older,
+/// affected releases, each pinned by its index digest on 2026-12-09 (`lab/README.md`,
+/// "Old lab"), and strfry, which the old lab shares with the current lab and so
+/// takes from `EXPECTED`. `lab/compose.old.yml` must pin exactly these, and
+/// `lab_recordings.rs` holds the old recording to that file, so a changed image
+/// in either lab fails until it is re-recorded.
+const EXPECTED_OLD: [(&str, &str, &str, &str, &str); 5] = [
+    (
+        "bitcoind",
+        "bitcoin-core",
+        "bitcoin/bitcoin@sha256:f332e1117453886b704e8f985dc21594917e79422860effe7842f2aa45a3ac6e",
+        "28.1",
+        "101:101",
+    ),
+    (
+        "cln",
+        "core-lightning",
+        "elementsproject/lightningd@sha256:618eed33ba923cc459164bba38e8c554f97113f730a2f96e8423b18c0c515d9d",
+        "25.12.1",
+        "1000:1000",
+    ),
+    (
+        "lnd",
+        "lnd",
+        "lightninglabs/lnd@sha256:e44e6296611cb60c5d8382c69ab959281f4f9b96e2249949829d90752bc0df99",
+        "0.18.4-beta",
+        "1000:1000",
+    ),
+    (
+        "nutshell",
+        "nutshell",
+        "cashubtc/nutshell@sha256:a1a6dd26d4354e520f144622469e3ab0c92a94d32a670a4a5256dcd1537cc7d7",
+        "0.17.0",
+        "1000:1000",
+    ),
+    EXPECTED[4],
+];
+/// Reviewed differences between an old service's command and the current one:
+/// (service, current command item, old command item). Empty: the four old
+/// releases run with exactly the current commands.
+const OLD_COMMAND_DIFFERENCES: [(&str, &str, &str); 0] = [];
+type Service<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 /// The two tool services: (compose name, exact image, user, compose profile).
 /// Neither is started by `lab/up.sh` without its profile. `probe` is a pinned
 /// curl image; `scanner` is built locally from `lab/scanner/Dockerfile` and
@@ -369,7 +420,7 @@ fn is_pinned(image: &str) -> bool {
 
 /// Every problem in a compose file's text, never stopping at the first. The
 /// order is stable: top level, then services in `EXPECTED` order, then totals.
-fn check(text: &str) -> Vec<Problem> {
+fn check(text: &str, project: &str, expected: &[Service<'_>]) -> Vec<Problem> {
     let mut out = Vec::new();
     // A bare CR is a line break to YAML but not to `lines()`, so it could hide a
     // tag or a key from the checks below. Only newline and tab may be control characters.
@@ -438,17 +489,17 @@ fn check(text: &str) -> Vec<Problem> {
             ));
         }
     }
-    if doc["name"].as_str() != Some(PROJECT) {
+    if doc["name"].as_str() != Some(project) {
         out.push(problem(
             "top-level",
-            format!("name must be {PROJECT}, found {:?}", doc["name"]),
+            format!("name must be {project}, found {:?}", doc["name"]),
         ));
     }
 
     // The set of services.
     let services = &doc["services"];
     let names: BTreeSet<String> = keys(services).into_iter().collect();
-    let want: BTreeSet<String> = EXPECTED
+    let want: BTreeSet<String> = expected
         .iter()
         .map(|e| e.0.to_owned())
         .chain(TOOLS.iter().map(|t| t.0.to_owned()))
@@ -462,7 +513,7 @@ fn check(text: &str) -> Vec<Problem> {
 
     // Each reviewed service, in order.
     let mut total_mib = 0;
-    for (name, id, image, version, user) in EXPECTED {
+    for &(name, id, image, version, user) in expected {
         let svc = &services[name];
         if svc.as_hash().is_none() {
             continue;
@@ -486,7 +537,7 @@ fn check(text: &str) -> Vec<Problem> {
 
     // No two services share a fixed address.
     let mut fixed_addresses: Vec<&str> = Vec::new();
-    let all_names = EXPECTED
+    let all_names = expected
         .iter()
         .map(|e| e.0)
         .chain(TOOLS.iter().map(|t| t.0));
@@ -1433,11 +1484,160 @@ const MUTATIONS: [(&str, &str, &str); 71] = [
     ),
 ];
 
-/// The real compose file passes every check.
+/// Both real compose files pass every check.
 #[test]
 fn lab_compose_passes_every_check() {
-    let problems = check(&read("lab/compose.yml"));
+    let problems = check(&read("lab/compose.yml"), PROJECT, &EXPECTED);
     assert!(problems.is_empty(), "problems:\n{}", describe(&problems));
+    let problems = old_compose_problems(&read(OLD_COMPOSE));
+    assert!(
+        problems.is_empty(),
+        "old lab problems:\n{}",
+        describe(&problems)
+    );
+}
+
+/// Every problem in the old lab's compose file: the same checks as the current
+/// file, against the reviewed `EXPECTED_OLD` (never against the file itself).
+fn old_compose_problems(text: &str) -> Vec<Problem> {
+    check(text, OLD_PROJECT, &EXPECTED_OLD)
+}
+
+/// Wrong pins in the old file, each a well-formed pin a careless edit could
+/// make: (text to find, text to put there, the problem code that must catch it).
+const OLD_MUTATIONS: [(&str, &str, &str); 6] = [
+    (
+        "cashubtc/nutshell@sha256:a1a6dd26",
+        "cashubtc/nutshell@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "bitcoin/bitcoin@sha256:f332e111",
+        "bitcoin/bitcoin@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "lightninglabs/lnd@sha256:e44e6296",
+        "lightninglabs/lnd@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "elementsproject/lightningd@sha256:618eed33",
+        "elementsproject/lightningd@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "expected-version: \"0.17.0\"",
+        "expected-version: \"0.17.1\"",
+        "wrong-labels",
+    ),
+    (
+        "ghcr.io/hoytech/strfry@sha256:36f1886d",
+        "ghcr.io/hoytech/strfry@sha256:00000000",
+        "wrong-image",
+    ),
+];
+
+/// Every wrong pin in `lab/compose.old.yml` is refused against the reviewed
+/// old table, with its own problem code.
+#[test]
+fn every_wrong_old_pin_is_caught() {
+    let original = read(OLD_COMPOSE);
+    for (n, (from, to, code)) in OLD_MUTATIONS.iter().enumerate() {
+        let n = n + 1;
+        assert!(original.contains(from), "old mutation {n}: no {from:?}");
+        let problems = old_compose_problems(&original.replacen(from, to, 1));
+        assert!(
+            problems.iter().any(|p| p.code == *code),
+            "old mutation {n}: expected {code}, got [{}]",
+            problems
+                .iter()
+                .map(|p| p.code)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
+fn parse_compose(text: &str) -> Yaml {
+    let mut docs = YamlLoader::load_from_str(text).unwrap();
+    assert_eq!(docs.len(), 1);
+    docs.remove(0)
+}
+
+/// The old lab is the current lab with only the project name, the reviewed old
+/// images and versions (`EXPECTED_OLD`) and the reviewed command differences
+/// (`OLD_COMMAND_DIFFERENCES`, empty) changed. The old table itself keeps every
+/// service's name, id and user, gives each of the four older releases another
+/// pinned digest of the same repository, and shares strfry with the current lab.
+#[test]
+fn old_lab_differs_only_in_images_and_versions() {
+    for (i, &(name, id, image, version, user)) in EXPECTED_OLD.iter().enumerate() {
+        let (c_name, c_id, c_image, c_version, c_user) = EXPECTED[i];
+        assert_eq!((name, id, user), (c_name, c_id, c_user), "{name}");
+        assert!(is_pinned(image), "{name}: the old image is not pinned");
+        assert_eq!(
+            image.split_once('@').unwrap().0,
+            c_image.split_once('@').unwrap().0,
+            "{name}: the old image is from another repository"
+        );
+        if name == "strfry" {
+            assert_eq!((image, version), (c_image, c_version));
+        } else {
+            assert!(
+                image != c_image && version != c_version,
+                "{name}: the old lab must run an older release"
+            );
+        }
+    }
+
+    let old = parse_compose(&read(OLD_COMPOSE));
+    let mut current = parse_compose(&read("lab/compose.yml"));
+    fn replace(node: &mut Yaml, path: &[&str], new: &Yaml) {
+        if let Some((first, rest)) = path.split_first() {
+            let Yaml::Hash(map) = node else {
+                panic!("expected Compose mapping")
+            };
+            replace(
+                map.get_mut(&Yaml::String((*first).to_owned())).unwrap(),
+                rest,
+                new,
+            );
+        } else {
+            *node = new.clone();
+        }
+    }
+    replace(
+        &mut current,
+        &["name"],
+        &Yaml::String(OLD_PROJECT.to_owned()),
+    );
+    for (name, _, image, version, _) in EXPECTED_OLD {
+        replace(
+            &mut current,
+            &["services", name, "image"],
+            &Yaml::String(image.to_owned()),
+        );
+        replace(
+            &mut current,
+            &["services", name, "labels", VERSION_LABEL],
+            &Yaml::String(version.to_owned()),
+        );
+    }
+    for (name, from, to) in OLD_COMMAND_DIFFERENCES {
+        let command = current["services"][name]["command"]
+            .as_mut_vec()
+            .unwrap_or_else(|| panic!("{name} has no command list"));
+        let item = command
+            .iter_mut()
+            .find(|item| item.as_str() == Some(from))
+            .unwrap_or_else(|| panic!("{name}: no command item {from:?}"));
+        *item = Yaml::String(to.to_owned());
+    }
+    assert!(
+        old == current,
+        "old Compose differs outside project name, images and expected versions"
+    );
 }
 
 /// Each named unsafe edit is refused with its own problem code, so the
@@ -1457,7 +1657,7 @@ fn every_unsafe_change_is_caught() {
             );
             original.replacen(from, to, 1)
         };
-        let problems = check(&mutated);
+        let problems = check(&mutated, PROJECT, &EXPECTED);
         if problems.iter().any(|p| p.code == "unparseable") {
             misses.push(format!("mutation {n} ({code}): the edit no longer parses"));
         } else if !problems.iter().any(|p| p.code == *code) {
@@ -1487,6 +1687,19 @@ fn lab_readme_lists_every_pinned_image() {
             }
         }
     }
+    let section = readme.split_once("\n## Old lab\n").unwrap().1;
+    for (name, _, image, version, _) in EXPECTED_OLD {
+        assert!(
+            section.lines().any(|line| {
+                line.starts_with(&format!("| `{name}` |"))
+                    && line.contains(image)
+                    && line.contains(&format!("| {version} |"))
+                    && line.contains("linux/amd64")
+                    && line.contains("linux/arm64")
+            }),
+            "old image row missing for {name}"
+        );
+    }
     // The two images the scanner is built from, named in the Dockerfile.
     for line in read("lab/scanner/Dockerfile").lines() {
         if let Some(from) = line.strip_prefix("FROM ") {
@@ -1514,7 +1727,7 @@ fn lab_readme_lists_every_pinned_image() {
     assert!(missing.is_empty(), "lab/README.md lacks: {missing:?}");
 }
 
-/// The scripts only touch the `gd-lab` project, check every chain, and never
+/// The scripts only touch the two lab projects, check every chain, and never
 /// reach for anything dangerous.
 #[test]
 fn lab_scripts_stay_on_the_lab_project_and_regtest() {
@@ -1522,11 +1735,7 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
     let down = read("lab/down.sh");
     let mut problems = Vec::new();
     for (name, text) in [("up.sh", &up), ("down.sh", &down)] {
-        for needle in [
-            "#!/usr/bin/env bash\n",
-            "set -euo pipefail",
-            "PROJECT=gd-lab",
-        ] {
+        for needle in ["#!/usr/bin/env bash\n", "set -euo pipefail"] {
             if (needle.starts_with('#') && !text.starts_with(needle))
                 || (!needle.starts_with('#') && !text.contains(needle))
             {
@@ -1562,13 +1771,24 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
         "-stdinrpcpass",
         "trap cleanup EXIT",
         "lab_lock",
-        "lab_teardown",
+        "lab_teardown \"$PROJECT\"",
+        "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+        "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+        "-f \"$LAB_DIR/$COMPOSE\"",
+        "%{content_type}",
+        "challenge.head.toml",
     ] {
         if !up.contains(needle) {
             problems.push(format!("up.sh lacks {needle:?}"));
         }
     }
-    for needle in ["lab_lock", "lab_teardown", "trap lab_unlock EXIT"] {
+    for needle in [
+        "lab_lock",
+        "for project in gd-lab gd-lab-old",
+        "lab_teardown \"$project\"",
+        "rm -rf \"$LAB_DIR/.data\"",
+        "trap lab_unlock EXIT",
+    ] {
         if !down.contains(needle) {
             problems.push(format!("down.sh lacks {needle:?}"));
         }
@@ -1579,8 +1799,8 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
     // The shared library holds the teardown, and gets the same banned-word check.
     let lib = read("lab/lib.sh");
     for needle in [
-        "down --volumes --remove-orphans",
-        "rm -rf \"$LAB_DIR/.data\"",
+        "gd-lab | gd-lab-old",
+        "label=com.docker.compose.project=$project",
         "mkdir \"$LOCK\"",
     ] {
         if !lib.contains(needle) {
@@ -1601,9 +1821,23 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
             problems.push(format!("lib.sh contains {banned:?}"));
         }
     }
+    problems.extend(script_project_problems(&up, &down, &lib));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("up-args", "exit 1");
+        for args in [
+            &["--unknown"][..],
+            &["old"],
+            &[""],
+            &["--old", "--old"],
+            &["--old", ""],
+        ] {
+            let result = scratch.run_with("up.sh", args);
+            assert_eq!(result.status.code(), Some(2), "up.sh {args:?}");
+            assert!(!scratch.lock().exists());
+            assert!(!scratch.dir.join("lab/.data").exists());
+        }
         for rel in ["lab/up.sh", "lab/down.sh"] {
             let mode = fs::metadata(root().join(rel)).unwrap().permissions().mode();
             if mode & 0o100 == 0 {
@@ -1612,6 +1846,206 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
         }
     }
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
+}
+
+/// The reviewed argument parsing of `up.sh`: no argument is the current lab,
+/// `--old` the old lab, anything else exit 2.
+fn up_sh_arguments() -> String {
+    let description = RECORDINGS[1].2;
+    format!(
+        "  0:) ;;\n  1:--old)\n    PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml\n    DESCRIPTION=\"{description}\"\n    if [ ! -f \"$LAB_DIR/$COMPOSE\" ]; then\n      echo \"lab/up.sh: $COMPOSE is missing; the old lab needs its reviewed image pins\" >&2\n      exit 1\n    fi\n    ;;\n  *) echo \"usage: lab/up.sh [--old]\" >&2; exit 2 ;;"
+    )
+}
+
+/// The reviewed argument parsing of `down.sh`: no argument, or `--unlock`.
+const DOWN_SH_ARGUMENTS: &str = "  0:) ;;\n  1:--unlock) lab_force_unlock; exit $? ;;\n  *) echo \"usage: lab/down.sh [--unlock]\" >&2; exit 2 ;;";
+
+/// Exactly two projects, `gd-lab` and `gd-lab-old`, and `--old` is the only
+/// flag `up.sh` takes: each script's one argument `case` is exactly the
+/// reviewed block, `PROJECT` is set only on the two reviewed lines, the project
+/// names appear only on the reviewed lines below, and every `compose -p` and
+/// project filter takes `$PROJECT` or `$project` (looped over the two names,
+/// or allowlisted in `lab_teardown`), never a name of its own.
+fn script_project_problems(up: &str, down: &str, lib: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let lines_with = |text: &str, needle: &str| -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    };
+    let case = "case \"$#:${1-}\" in\n";
+    for (name, text, arms) in [
+        ("up.sh", up, up_sh_arguments()),
+        ("down.sh", down, DOWN_SH_ARGUMENTS.to_owned()),
+    ] {
+        let block = text
+            .split_once(case)
+            .and_then(|(_, rest)| rest.split_once("\nesac\n"))
+            .map(|(block, _)| block);
+        if text.matches(case).count() != 1 || block != Some(arms.as_str()) {
+            problems.push(format!(
+                "{name}: the argument case is not exactly the reviewed one"
+            ));
+        }
+    }
+    if lines_with(up, "PROJECT=")
+        != [
+            "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+            "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+        ]
+    {
+        problems
+            .push("up.sh: PROJECT is set somewhere other than the two reviewed lines".to_owned());
+    }
+    for (name, text, names) in [
+        (
+            "up.sh",
+            up,
+            &[
+                "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+                "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+                "for other in gd-lab gd-lab-old; do",
+            ][..],
+        ),
+        (
+            "down.sh",
+            down,
+            &[
+                "for project in gd-lab gd-lab-old; do",
+                "echo \"gd-lab and gd-lab-old removed: 0 containers, 0 networks, 0 volumes, lab/.data deleted\"",
+            ][..],
+        ),
+        ("lib.sh", lib, &["gd-lab | gd-lab-old) ;;"][..]),
+    ] {
+        if lines_with(text, "gd-lab") != names {
+            problems.push(format!(
+                "{name}: the lab project names appear on other lines than {names:?}"
+            ));
+        }
+        for banned in ["--project-name", "COMPOSE_PROJECT_NAME"] {
+            if text.contains(banned) {
+                problems.push(format!("{name} contains {banned:?}"));
+            }
+        }
+        for marker in ["compose -p ", "compose.project="] {
+            for (at, _) in text.match_indices(marker) {
+                let rest = text[at + marker.len()..].trim_start_matches('"');
+                let var = ["$PROJECT", "$project"]
+                    .iter()
+                    .find(|v| rest.starts_with(**v));
+                let ends = var.is_some_and(|v| {
+                    !rest[v.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if !ends {
+                    problems.push(format!(
+                        "{name}: {marker:?} takes something other than $PROJECT or $project"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// The exact project and flag checks catch each widening edit.
+#[test]
+fn every_extra_project_or_flag_is_caught() {
+    let (up, down, lib) = (read("lab/up.sh"), read("lab/down.sh"), read("lab/lib.sh"));
+    assert_eq!(
+        script_project_problems(&up, &down, &lib),
+        Vec::<String>::new()
+    );
+    let cases: [(&str, &str, &str, &str); 10] = [
+        (
+            "up.sh",
+            "  *) echo \"usage: lab/up.sh [--old]\"",
+            "  1:--keep) PROJECT=gd-lab-keep COMPOSE=compose.yml MANIFEST=manifest.toml ;;\n  *) echo \"usage: lab/up.sh [--old]\"",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "  1:--old)\n",
+            "  1:--old|1:--older)\n",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "  *) echo \"usage: lab/up.sh [--old]\"",
+            "  [1]:--x) COMPOSE=other.yml ;;\n  *) echo \"usage: lab/up.sh [--old]\"",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "# shellcheck source=lab/lib.sh\n",
+            "PROJECT=other\n# shellcheck source=lab/lib.sh\n",
+            "up.sh: PROJECT is set somewhere other",
+        ),
+        (
+            "lib.sh",
+            "gd-lab | gd-lab-old) ;;",
+            "gd-lab | gd-lab-old | gd-lab-keep) ;;",
+            "lib.sh: the lab project names",
+        ),
+        (
+            "down.sh",
+            "for project in gd-lab gd-lab-old; do",
+            "for project in gd-lab gd-lab-old gd-lab-keep; do",
+            "down.sh: the lab project names",
+        ),
+        (
+            "lib.sh",
+            "docker compose -p \"$project\" down",
+            "docker compose -p other down",
+            "lib.sh: \"compose -p \" takes something other",
+        ),
+        (
+            "up.sh",
+            "compose -p \"$PROJECT\" -f",
+            "compose -p \"$PROJECTX\" -f",
+            "up.sh: \"compose -p \" takes something other",
+        ),
+        (
+            "lib.sh",
+            "compose.project=$project\"",
+            "compose.project=other\"",
+            "lib.sh: \"compose.project=\" takes something other",
+        ),
+        (
+            "down.sh",
+            "lab_teardown \"$project\"",
+            "COMPOSE_PROJECT_NAME=x lab_teardown \"$project\"",
+            "down.sh contains \"COMPOSE_PROJECT_NAME\"",
+        ),
+    ];
+    for (n, (script, from, to, want)) in cases.iter().enumerate() {
+        let edit = |text: &str, name: &str| {
+            if name == *script {
+                assert!(
+                    text.contains(from),
+                    "case {}: {script} has no {from:?}",
+                    n + 1
+                );
+                text.replacen(from, to, 1)
+            } else {
+                text.to_owned()
+            }
+        };
+        let problems = script_project_problems(
+            &edit(&up, "up.sh"),
+            &edit(&down, "down.sh"),
+            &edit(&lib, "lib.sh"),
+        );
+        assert!(
+            problems.iter().any(|p| p.contains(want)),
+            "case {}: expected {want:?}, got {problems:?}",
+            n + 1
+        );
+    }
 }
 
 /// A scratch copy of the lab scripts with fake `docker`, `jq` and `openssl`
@@ -1753,6 +2187,92 @@ fn an_existing_lock_is_refused_until_unlock() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(fs::read_to_string(s.dir.join("precious")).unwrap(), "keep");
     assert!(lock.symlink_metadata().is_ok(), "the symlink must stay");
+}
+
+#[cfg(unix)]
+#[test]
+fn down_sh_removes_both_lab_projects() {
+    let scratch = Scratch::new("down-projects", "exit 1");
+    let bin = scratch.dir.join("bin");
+    fs::write(
+        bin.join("docker"),
+        r#"#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case "$*" in
+  'compose -p gd-lab down --volumes --remove-orphans --timeout 10')
+    rm gd-lab
+    printf 'gd-lab\n' >> removed ;;
+  'compose -p gd-lab-old down --volumes --remove-orphans --timeout 10')
+    rm gd-lab-old
+    printf 'gd-lab-old\n' >> removed ;;
+  'ps -aq --filter label=com.docker.compose.project=gd-lab')
+    if [ -f gd-lab ]; then printf 'container\n'; fi ;;
+  'ps -aq --filter label=com.docker.compose.project=gd-lab-old')
+    if [ -f gd-lab-old ]; then printf 'container\n'; fi ;;
+  'network ls -q --filter label=com.docker.compose.project=gd-lab'|\
+  'network ls -q --filter label=com.docker.compose.project=gd-lab-old'|\
+  'volume ls -q --filter label=com.docker.compose.project=gd-lab'|\
+  'volume ls -q --filter label=com.docker.compose.project=gd-lab-old') ;;
+  *) exit 42 ;;
+esac
+"#,
+    )
+    .unwrap();
+    for project in ["gd-lab", "gd-lab-old", "unrelated"] {
+        fs::write(bin.join(project), "").unwrap();
+    }
+    fs::create_dir(scratch.dir.join("lab/.data")).unwrap();
+    for _ in 0..2 {
+        let out = scratch.run("down.sh");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(bin.join("removed")).unwrap(),
+        "gd-lab\ngd-lab-old\n"
+    );
+    assert!(bin.join("unrelated").is_file());
+    assert!(!scratch.dir.join("lab/.data").exists());
+    assert!(!scratch.lock().exists());
+}
+
+/// Starting either lab while the other is stopped but not removed (its
+/// containers, network or volumes still there) is refused before anything is
+/// touched: the other lab's `lab/.data` stays.
+#[cfg(unix)]
+#[test]
+fn up_sh_refuses_while_the_other_lab_is_left_over() {
+    for (args, other) in [(&["--old"][..], "gd-lab"), (&[][..], "gd-lab-old")] {
+        let scratch = Scratch::new("left-over", "exit 1");
+        fs::write(
+            scratch.dir.join("bin/docker"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  'ps -aq --filter label=com.docker.compose.project={other}') printf 'stopped\\n' ;;\nesac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        // `--old` needs its compose file to exist; nothing here reads it.
+        fs::write(scratch.dir.join("lab/compose.old.yml"), "").unwrap();
+        let data = scratch.dir.join("lab/.data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("manifest.toml"), "kept").unwrap();
+        let out = scratch.run_with("up.sh", args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "up.sh {args:?}: {err}");
+        assert!(
+            data.join("manifest.toml").is_file(),
+            "up.sh {args:?} removed lab/.data while {other} was left over"
+        );
+        assert!(
+            err.contains(other) && err.contains("lab/down.sh"),
+            "up.sh {args:?}: {err}"
+        );
+        assert!(!scratch.lock().exists());
+    }
 }
 
 fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -2232,20 +2752,24 @@ fn reply_problems(text: &str) -> Vec<String> {
     out
 }
 
-/// No committed recorded reply holds a credential or a public address.
+/// No committed recorded reply body holds a credential or a public address.
+/// Both recordings' seven bodies are read by their fixed paths through
+/// `common::read_in_tree`, the reader `lab_recordings.rs` uses, which never
+/// follows a symlink; `lab_recordings.rs` proves nothing else is there. A
+/// failure names the file and how many problems it has, never the reply's text.
 #[test]
 fn recorded_lab_replies_hold_no_credential_or_public_address() {
-    let mut files = Vec::new();
-    walk(&root().join("fixtures/lab-recorded/replies"), &mut files);
-    assert!(
-        files.len() >= 7,
-        "expected the seven recorded replies, found {}",
-        files.len()
-    );
-    for f in files {
-        let text = fs::read_to_string(&f).unwrap();
-        let problems = reply_problems(&text);
-        assert!(problems.is_empty(), "{}: {problems:?}", f.display());
+    for (recording, _, _) in RECORDINGS {
+        for call in REPLY_CALLS {
+            let rel = format!("fixtures/{recording}/replies/{call}.json");
+            let text =
+                read_in_tree(&root(), &rel, MAX_REPLY_BYTES).unwrap_or_else(|e| panic!("{e}"));
+            let problems = reply_problems(&text).len();
+            assert!(
+                problems == 0,
+                "{rel}: {problems} problem(s): a canary, a credential-shaped run or a public address"
+            );
+        }
     }
 }
 

@@ -145,14 +145,15 @@ fn reads_recorded_replies() {
     let mut client = client(server.port, Limits::LAB);
     for (request, &(service, _, body)) in requests.iter().zip(RECORDINGS) {
         let reply = client.call(&TARGET, request).unwrap();
-        assert_eq!(reply.status, 200);
+        // What the live lab sent (each call's recorded .head.toml): clnrest answers a
+        // successful POST with 201 Created, and strfry serves NIP-11 as application/json.
+        let status = if service == "cln" { 201 } else { 200 };
+        assert_eq!(reply.status, status, "{service}");
         assert_eq!(reply.body.expose_untrusted().as_bytes(), body.as_bytes());
-        let media = if service == "strfry" {
-            "application/nostr+json"
-        } else {
+        assert_eq!(
+            reply.content_type.unwrap().expose_untrusted(),
             "application/json"
-        };
-        assert_eq!(reply.content_type.unwrap().expose_untrusted(), media);
+        );
     }
 }
 
