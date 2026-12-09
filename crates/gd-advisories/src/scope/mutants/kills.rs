@@ -28,8 +28,9 @@ use crate::scope::{
 };
 use crate::version::RcEvidence;
 
-/// Every stage mutant of Appendix K.1 (72 since Revision 17).
-const ALL: [Mutant; 72] = [
+/// Every stage mutant: Appendix K.1's 72 (Revision 17), with R33 restated at
+/// the rule level, and R69, R70 and F6 from PR #65's first review round.
+const ALL: [Mutant; 75] = [
     Mutant::R1,
     Mutant::R2,
     Mutant::R3,
@@ -98,11 +99,18 @@ const ALL: [Mutant; 72] = [
     Mutant::R66,
     Mutant::R67,
     Mutant::R68,
+    Mutant::R69,
+    Mutant::R70,
     Mutant::F1,
     Mutant::F3,
     Mutant::F4,
     Mutant::F5,
+    Mutant::F6,
 ];
+
+/// Stage switches that replace a ledger mutant found equivalent: the ledger's
+/// R33 (only the `GATE_FIELDS` clause removed) changes no answer at Revision 17.
+const RESTATED: [Mutant; 1] = [Mutant::R33];
 
 /// The allowlist rows whose cases arrive with the verdict (M8a): rows 15 to 19
 /// (chain twice, setting, seed history, exposure), counted from 0.
@@ -1579,7 +1587,84 @@ fn stage_cases() -> Vec<Case> {
             UNKNOWN,
             OUT,
         ),
+        kill(
+            Mutant::R69,
+            "external_ranges_the_evaluator_cannot_read_are_damage: the Terminal entry fixed at an empty string, lab-regtest",
+            |r| {
+                let copy = parsed(&external_copy(C52911, |j| {
+                    j["affected"].as_array_mut().unwrap().push(lit_entry(json!([
+                        {"introduced": "0"}, {"fixed": ""}
+                    ])))
+                }));
+                r.label(&base_setup(REGTEST), &judge_b_products(), &copy)
+                    .to_string()
+            },
+            UNKNOWN,
+            OUT,
+        ),
+        kill(
+            Mutant::R69,
+            "external_ranges_the_evaluator_cannot_read_are_damage: a Terminal range that closes below its opening, lab-regtest",
+            |r| {
+                let copy = parsed(&external_copy(C52911, |j| {
+                    j["affected"].as_array_mut().unwrap().push(lit_entry(json!([
+                        {"introduced": "0.15.0-alpha"}, {"fixed": "0.14.0-alpha"}
+                    ])))
+                }));
+                r.label(&base_setup(REGTEST), &judge_b_products(), &copy)
+                    .to_string()
+            },
+            UNKNOWN,
+            OUT,
+        ),
+        kill(
+            Mutant::R70,
+            "setup_wide_notes_reach_a_storage_clearance: a raw Containers note on Setup beside a recorded tmpfs",
+            |r| {
+                let s = with_all_absent_but(
+                    &["bitcoin-core"],
+                    vec![
+                        up("bitcoin-core", "32.1"),
+                        host_64(),
+                        fact(
+                            svc("bitcoin-core"),
+                            Claim::BlockStorage(Observed::Seen(FsKind::Tmpfs)),
+                            lab_src(UNIT),
+                        ),
+                        ff(
+                            Subject::Setup,
+                            Claim::BlindSpot {
+                                area: Area::Containers,
+                                what: BlindSpotKind::MethodsDisagree,
+                                hint: HintId::parse("hint").unwrap(),
+                            },
+                        ),
+                    ],
+                );
+                label_on(r, &s, C117346)
+            },
+            UNKNOWN,
+            OUT,
+        ),
+        kill(
+            Mutant::F6,
+            "unverified_versions_do_not_choose_the_fix: lnd 0.18.4, which the channel scheme can't read",
+            |r| {
+                let s = with_all_absent_but(&["lnd"], vec![up("lnd", "0.18.4")]);
+                advice_text(&r.fix(&s, &judge_b_products(), &record(BRONTIDE), &i_("lnd")))
+            },
+            "NoneVerified([0.20.0-beta])",
+            "FixedIn(0.20.0-beta)",
+        ),
     ]
+}
+
+/// A Lightning Terminal entry (`SEMVER`) with these events.
+fn lit_entry(events: Value) -> Value {
+    json!({
+        "package": {"ecosystem": "Go", "name": "github.com/lightninglabs/lightning-terminal"},
+        "ranges": [{"type": "SEMVER", "events": events}]
+    })
 }
 
 // ------------------------------------------------------------ K.2
@@ -1795,10 +1880,15 @@ fn version_mutants_each_fail_their_check() {
         .copied()
         .filter(|m| !killed.contains(m))
         .collect();
-    println!("Stage mutants killed: {}/{}", killed.len(), ALL.len());
+    println!(
+        "Stage mutants killed: {}/{} ({} of them restated: {RESTATED:?}, whose ledger form is equivalent)",
+        killed.len(),
+        ALL.len(),
+        RESTATED.len()
+    );
     assert!(failures.is_empty(), "{failures:#?}");
     assert!(survivors.is_empty(), "no case kills {survivors:?}");
-    assert_eq!(killed.len(), 72);
+    assert_eq!(killed.len(), 75);
 }
 
 #[test]

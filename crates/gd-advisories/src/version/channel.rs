@@ -18,10 +18,10 @@ use crate::MAX_VERSION_BYTES;
 use super::num::Num;
 use super::semver::{check_length, parse_num};
 use super::{GoTag, SemVer, SemVerVersion, VersionError, VersionScheme};
-use crate::osv::{Advisory, RangeKind};
+use crate::osv::{Advisory, Range, RangeKind};
 use crate::range::{
     Place, UnknownReason, VersionEvidence, evaluate_entry, evaluate_entry_with, event_boundary,
-    unknown,
+    range_problem, unknown,
 };
 
 /// A release channel, as the catalog's `channel` names it.
@@ -354,6 +354,29 @@ pub(crate) fn channel_event_boundary(
     Ok(version)
 }
 
+/// Crate-private: why the dual check can't read `range` of a channel product
+/// whatever the installed version, or `None`: the problem of either half (the
+/// channel order with `SEMVER` events strict; the literal half, strict SemVer
+/// for `SEMVER` and the Go tag adapter otherwise), the more fundamental reason
+/// first and the channel half's on a tie, as `combine` keeps an unknown side.
+/// The `External` record check uses this, never one half alone.
+pub(crate) fn channel_range_problem(
+    c: &ChannelScheme,
+    range_index: usize,
+    range: &Range,
+) -> Option<(UnknownReason, Place)> {
+    let channel = range_problem(&DualChannel(c), range_index, range);
+    let literal = if matches!(range.kind, RangeKind::Semver) {
+        range_problem(&SemVer, range_index, range)
+    } else {
+        range_problem(&GoTag, range_index, range)
+    };
+    match (channel, literal) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Combines the channel scheme's answer `a` with the SemVer answer `b`.
 fn combine(entry_index: usize, a: VersionEvidence, b: VersionEvidence) -> VersionEvidence {
     match (a, b) {
@@ -471,14 +494,15 @@ mod boundary_reader {
                     "github.com/lightninglabs/lightning-terminal" => ChannelScheme::alpha(),
                     _ => continue,
                 };
-                for range in &entry.ranges {
-                    for event in &range.events {
+                for (r, range) in entry.ranges.iter().enumerate() {
+                    for (k, event) in range.events.iter().enumerate() {
+                        // A failure names the place, never the file's text.
                         let (Event::Introduced(v)
                         | Event::Fixed(v)
                         | Event::LastAffected(v)
                         | Event::Limit(v)) = event
                         else {
-                            panic!("{stem}: an unknown event");
+                            panic!("{stem}: range {r} event {k} is unknown");
                         };
                         let raw = v.expose_untrusted().trim_ascii();
                         if raw == "0" || raw == "*" {
@@ -486,7 +510,7 @@ mod boundary_reader {
                         }
                         assert!(
                             channel_event_boundary(&scheme, &range.kind, raw).is_ok(),
-                            "{stem}: {raw}"
+                            "{stem}: range {r} event {k} does not read"
                         );
                         read += 1;
                     }
@@ -513,6 +537,74 @@ mod boundary_reader {
         assert!(
             channel_event_boundary(&ChannelScheme::alpha(), &RangeKind::Semver, "0.15.0-alpha")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_range_problem_is_the_dual_checks_own_answer() {
+        let one = |package: &str, events: &str| {
+            let json = format!(
+                r#"{{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{{"package":{{"ecosystem":"Go","name":"{package}"}},"ranges":[{{"type":"SEMVER","events":{events}}}]}}]}}"#
+            );
+            parse_advisory_from(json.as_bytes(), Source::External).unwrap()
+        };
+        let lit = "github.com/lightninglabs/lightning-terminal";
+        let lnd = "github.com/lightningnetwork/lnd";
+        let cases = [
+            // An empty boundary, read by neither half.
+            (
+                lit,
+                r#"[{"introduced":"0"},{"fixed":""}]"#,
+                UnknownReason::UnparseableBoundary,
+            ),
+            // A closing below its opening, in both orders.
+            (
+                lit,
+                r#"[{"introduced":"0.15.0-alpha"},{"fixed":"0.14.0-alpha"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+            // An opening and a closing at one release.
+            (
+                lit,
+                r#"[{"introduced":"0.14.0-alpha"},{"fixed":"0.14.0-alpha"}]"#,
+                UnknownReason::ConflictingEvents,
+            ),
+            // Well formed in the channel order only: SemVer puts `beta` below
+            // `beta.rc1`, so the literal half closes before it opens.
+            (
+                lnd,
+                r#"[{"introduced":"0.20.0-beta.rc1"},{"fixed":"0.20.0-beta"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+        ];
+        for (package, events, reason) in cases {
+            let adv = one(package, events);
+            let scheme = if package == lnd {
+                ChannelScheme::beta()
+            } else {
+                ChannelScheme::alpha()
+            };
+            let (found, place) =
+                channel_range_problem(&scheme, 0, &adv.affected[0].ranges[0]).expect(events);
+            assert_eq!(found, reason, "{events}");
+            let installed: [&str; 2] = if package == lnd {
+                ["0.19.0-beta", "0.21.0-beta"]
+            } else {
+                ["0.13.0-alpha", "0.16.0-alpha"]
+            };
+            for v in installed {
+                assert_eq!(
+                    evaluate_channel_entry(&scheme, &adv, 0, Some(v)),
+                    unknown(0, place, reason),
+                    "{events} at {v}"
+                );
+            }
+        }
+        // The same release order in both halves reads.
+        let adv = one(lnd, r#"[{"introduced":"0"},{"fixed":"0.20.0-beta"}]"#);
+        assert_eq!(
+            channel_range_problem(&ChannelScheme::beta(), 0, &adv.affected[0].ranges[0]),
+            None
         );
     }
 }

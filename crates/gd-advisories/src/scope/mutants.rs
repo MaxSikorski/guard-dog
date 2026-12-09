@@ -33,10 +33,10 @@ use gd_core::{
 };
 
 use super::*;
-use crate::osv::{Gap, Supplied};
+use crate::osv::{Event, Gap, Supplied};
 use crate::pins::{PinField, PinPlace};
-use crate::range::Place;
-use crate::version::{Candidate, SemVer, VersionError};
+use crate::range::{Place, event_boundary};
+use crate::version::{Candidate, SemVer, VersionError, channel_event_boundary};
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
@@ -110,7 +110,10 @@ enum Mutant {
     R31,
     /// The compose list speaks for devices.
     R32,
-    /// An unreadable `schema_version` reads as readable.
+    /// An unreadable `schema_version` reads as readable. A replacement: the
+    /// ledger's R33 (only the `GATE_FIELDS` clause removed) is equivalent at
+    /// Revision 17, because `gap_is_damage` and the row comparison still catch
+    /// the gap, so this switch ignores the root gap in every gap arm instead.
     R33,
     /// Fix advice reads channel events with the bare SemVer reader.
     R34,
@@ -182,6 +185,12 @@ enum Mutant {
     R67,
     /// `external_unread` is removed.
     R68,
+    /// `external_unread` reads boundary by boundary: an empty `fixed` is
+    /// skipped, and a range is never read as a whole (round 1 of PR #65).
+    R69,
+    /// A disagreement note counts only on the subject of a fact that holds a
+    /// value of the claim (round 1 of PR #65).
+    R70,
     /// The first in-range answer's own fix is the subject's fix.
     F1,
     /// A fix is verified on an uncertain record.
@@ -190,6 +199,9 @@ enum Mutant {
     F4,
     /// A fix is checked against the subject's own product's entries only.
     F5,
+    /// A witnessed version the scheme can't read still lets a fix be verified
+    /// (round 1 of PR #65).
+    F6,
 }
 
 /// One allowlist row, as the copy reads it.
@@ -500,6 +512,95 @@ fn same(row: Option<&Row>, supplied: &Supplied) -> bool {
     row.is_some_and(|r| r.value.as_deref() == supplied.as_text())
 }
 
+/// R69: `external_unread` as Revision 17 first built it, one boundary at a
+/// time: an empty `fixed` or `last_affected` is skipped as if it were a
+/// sentinel, and a range whose boundaries each read is never checked as a whole.
+fn external_unread_by_boundary(record: &Record, products: &Products) -> bool {
+    fn check<S: VersionScheme + ?Sized>(
+        scheme: &S,
+        read: &dyn Fn(&RangeKind, &str) -> bool,
+        dual: bool,
+        entry: &AffectedEntry,
+    ) -> bool {
+        for range in &entry.ranges {
+            let readable_kind = match range.kind {
+                RangeKind::Semver => dual || scheme.reads_semver_ranges(),
+                RangeKind::Ecosystem => dual || scheme.reads_ecosystem_ranges(),
+                RangeKind::Git | RangeKind::Unsupported(_) => continue,
+            };
+            if !readable_kind {
+                return true;
+            }
+            for event in &range.events {
+                let (raw, skip) = match event {
+                    Event::Introduced(v) => (v, "0"),
+                    Event::Limit(v) => (v, "*"),
+                    Event::Fixed(v) | Event::LastAffected(v) => (v, ""),
+                    Event::Unrecognised => return true,
+                };
+                // expose_untrusted: read by the evaluator's own reader, as Revision 17 did.
+                let raw = raw.expose_untrusted().trim_ascii();
+                if raw != skip && !read(&range.kind, raw) {
+                    return true;
+                }
+            }
+        }
+        entry.versions.iter().any(|v| {
+            // expose_untrusted: read by the scheme's parse.
+            let raw = v.expose_untrusted().trim_ascii();
+            scheme.parse(raw).is_err() || (dual && GoTag.parse(raw).is_err())
+        })
+    }
+    if record.source != Source::External {
+        return false;
+    }
+    record.advisory.affected.iter().any(|entry| {
+        let Ok(key) = &entry.package.key else {
+            return false;
+        };
+        products.for_package(key).iter().any(|p| match p.scheme {
+            SchemeChoice::GoTag => check(
+                &GoTag,
+                &|k, r| event_boundary(&GoTag, k, r).is_ok(),
+                false,
+                entry,
+            ),
+            SchemeChoice::BitcoinCore => {
+                let s = BitcoinCore::new(RcEvidence::Reported);
+                check(&s, &|k, r| event_boundary(&s, k, r).is_ok(), false, entry)
+            }
+            SchemeChoice::Channel(c) => {
+                let s = ChannelScheme::new(c);
+                check(
+                    &s,
+                    &|k, r| channel_event_boundary(&s, k, r).is_ok(),
+                    true,
+                    entry,
+                )
+            }
+            SchemeChoice::Calver => check(
+                &Calver,
+                &|k, r| event_boundary(&Calver, k, r).is_ok(),
+                false,
+                entry,
+            ),
+            SchemeChoice::GitDescribe => check(
+                &GitDescribe,
+                &|k, r| event_boundary(&GitDescribe, k, r).is_ok(),
+                false,
+                entry,
+            ),
+            SchemeChoice::Pep440 => check(
+                &Pep440,
+                &|k, r| event_boundary(&Pep440, k, r).is_ok(),
+                false,
+                entry,
+            ),
+            SchemeChoice::NotImplemented(_) => false,
+        })
+    })
+}
+
 /// F1: the first in-range answer's own fix, a next fixed boundary read as "fixed in".
 fn first_in_fix(answers: &[&EntryAnswer]) -> Advice {
     let first = answers.iter().find(|a| fold_of(&a.outcome) == Fold::In);
@@ -587,7 +688,7 @@ fn candidate_list<S: VersionScheme + ?Sized>(
     read: ReadBoundary<S::Version>,
     entries: &[&AffectedEntry],
     installed: Option<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let floor = installed.and_then(|i| low(scheme, i));
     let mut all: Vec<(String, S::Version)> = entries
         .iter()
@@ -601,7 +702,7 @@ fn candidate_list<S: VersionScheme + ?Sized>(
             out.push(text);
         }
     }
-    out
+    (out, floor.is_some())
 }
 
 fn smallest_last_affected<S: VersionScheme + ?Sized>(
@@ -703,7 +804,8 @@ impl Pipe {
     }
 
     /// `clearing_witnesses`, copied: R25 lets a valueless fact on the table
-    /// vouch; R48 reads only the view's own disagreement notes.
+    /// vouch; R48 reads only the view's own disagreement notes; R70 reads notes
+    /// only on the subjects of facts that hold a value of the claim.
     fn witnesses<T>(
         &self,
         claim: ClearingClaim,
@@ -722,8 +824,13 @@ impl Pipe {
             if !consulted(fact) {
                 continue;
             }
+            if !self.is(Mutant::R70) {
+                subjects.push(&fact.subject);
+            }
             let Some(r) = read(fact) else { continue };
-            subjects.push(&fact.subject);
+            if self.is(Mutant::R70) {
+                subjects.push(&fact.subject);
+            }
             match r {
                 Reading::Unknown(u) => {
                     if u.reason.records_disagreement() {
@@ -1588,7 +1695,8 @@ impl Pipe {
     }
 
     /// `record_uncertain`, copied: R33 reads an unreadable `schema_version` as
-    /// readable in every gap arm, R68 drops `external_unread`.
+    /// readable in every gap arm, R68 drops `external_unread`, R69 reads an
+    /// `External` entry boundary by boundary (Revision 17's first reading).
     fn record_uncertain(&self, record: &Record, products: &Products) -> bool {
         let advisory = &record.advisory;
         let gap_uncertain = advisory.gaps.iter().any(|g| {
@@ -1607,11 +1715,16 @@ impl Pipe {
             ) || root_gate
                 || self.gap_is_damage(record.source, g.kind)
         });
+        let unread = if self.is(Mutant::R69) {
+            external_unread_by_boundary(record, products)
+        } else {
+            external_unread(record, products)
+        };
         record.refused_file
             || gap_uncertain
             || curation_missing(record)
             || self.pins_differ(record)
-            || (!self.is(Mutant::R68) && external_unread(record, products))
+            || (!self.is(Mutant::R68) && unread)
     }
 
     /// The intake, with R54: a `null` hard list read as left out.
@@ -2211,7 +2324,8 @@ impl Pipe {
 
     /// `fix_for_subject`, copied, as an [`Advice`]: F1 takes the first in-range
     /// answer's own fix; F3 drops the guard at its one exit; F4 filters by any
-    /// version; F5 checks only the subject's own product's entries.
+    /// version; F5 checks only the subject's own product's entries; F6 lets a
+    /// version the scheme can't read count as one Guard Dog may act on.
     fn fix(
         &self,
         setup: &Setup,
@@ -2246,7 +2360,7 @@ impl Pipe {
             (Ok(_), Observed::Seen(v)) => Some(v.clone()),
             _ => None,
         });
-        let (installed, filtered) = match (hit, witnessed) {
+        let (installed, acted_on) = match (hit, witnessed) {
             (Some(v), _) | (None, Some(v)) => (Some(v), true),
             (None, None) => (
                 answers.iter().find_map(|a| a.reported.clone()),
@@ -2268,8 +2382,15 @@ impl Pipe {
             .iter()
             .filter(|e| maps_to_product(e))
             .collect();
-        let floor = filtered.then_some(installed.as_str());
-        let candidates = in_scheme!(scheme, rc, candidate_list(&own, floor)).unwrap_or_default();
+        let floor = acted_on.then_some(installed.as_str());
+        let (candidates, floored) =
+            in_scheme!(scheme, rc, candidate_list(&own, floor)).unwrap_or_default();
+        // F6: a version the scheme can't read still counts as acted on.
+        let filtered = if self.is(Mutant::F6) {
+            acted_on
+        } else {
+            floored
+        };
         let owners = [&product.id];
         let wrap = |texts: &[String]| -> Vec<FixVersion> {
             texts

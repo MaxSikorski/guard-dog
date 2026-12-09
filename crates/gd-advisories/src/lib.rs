@@ -43,6 +43,21 @@
 //! ```
 //!
 //! ```compile_fail
+//! // A witness's field can't be assigned.
+//! fn edit(mut d: gd_advisories::DecidingFact) { d.clears = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // Presence's field can't be assigned.
+//! fn edit(mut p: gd_advisories::ProductPresence) { p.proved_absent = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // A located item's field can't be assigned.
+//! fn edit(mut l: gd_advisories::Located) { l.running = true; }
+//! ```
+//!
+//! ```compile_fail
 //! // The fold is crate-private.
 //! let v = gd_advisories::combine_entries(&[]);
 //! ```

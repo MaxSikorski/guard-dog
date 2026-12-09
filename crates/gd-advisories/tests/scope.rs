@@ -1417,6 +1417,62 @@ fn recorded_facts_witness_only_their_instance() {
     assert_eq!(label(&s, &p, C117346), UNKNOWN);
 }
 
+/// PR #65 round 1 (Codex M3): the storage check consults the instance and
+/// `Setup`, so a disagreement note on `Setup` in a storage area blocks the
+/// instance's own recorded tmpfs, even with no storage fact on `Setup`.
+#[test]
+fn setup_wide_notes_reach_a_storage_clearance() {
+    let p = products();
+    let with_note = |on: Subject, area: Area| {
+        let mut f = all_absent_but(&["bitcoin-core"]);
+        f.push(run("bitcoin-core", "32.1"));
+        f.push(ff(Subject::Host, host(Observed::Seen(Arch::X86_64))));
+        f.push(fact(
+            svc("bitcoin-core"),
+            Claim::BlockStorage(Observed::Seen(FsKind::Tmpfs)),
+            lab_src(UNIT),
+        ));
+        f.push(ff(
+            on,
+            Claim::BlindSpot {
+                area,
+                what: BlindSpotKind::MethodsDisagree,
+                hint: HintId::parse("hint").unwrap(),
+            },
+        ));
+        unit(f)
+    };
+    for area in [Area::Containers, Area::Host] {
+        let s = with_note(Subject::Setup, area);
+        let a = answers(&s, &p, C117346);
+        assert!(
+            has_outcome(
+                &a,
+                &i_("bitcoin-core"),
+                &EntryOutcome::ScopeUnknown { model: false }
+            ),
+            "{area:?}: {:?}",
+            outcomes(&a)
+        );
+        assert_eq!(label(&s, &p, C117346), UNKNOWN, "{area:?}");
+    }
+    // Controls: the same note on an instance the check does not consult, or in
+    // an area storage does not read, leaves the exclusion standing.
+    for s in [
+        with_note(svc("lnd"), Area::Containers),
+        with_note(Subject::Setup, Area::Services),
+    ] {
+        let a = answers(&s, &p, C117346);
+        assert!(
+            a.iter()
+                .all(|x| is_out(x.outcome()) || x.outcome() == &EntryOutcome::ScopeExcluded),
+            "{:?}",
+            outcomes(&a)
+        );
+        assert_eq!(label(&s, &p, C117346), OUT);
+    }
+}
+
 #[test]
 fn scope_evidence_is_listed() {
     let p = products();
@@ -2147,6 +2203,45 @@ fn fix_versions_are_release_shaped() {
     }
 }
 
+/// The reviewed-text half of the one wrap (PR #65 round 1, Opus L2): a
+/// display-shaped `External` boundary that no reviewed record names for the
+/// product is never shown, even when it verifies; a reviewed one is.
+#[test]
+fn external_fix_text_is_reviewed() {
+    let p = products();
+    let mut f = all_absent_but(&["nutshell"]);
+    f.push(run("nutshell", "0.17.0"));
+    let s = unit(f);
+    let pysec = |fixed: &str| {
+        external_copy(PYSEC, |j| {
+            j["affected"][0]["ranges"][0]["events"][1] = json!({"fixed": fixed})
+        })
+    };
+    // A documentation address (RFC 5737) is a well-formed PEP 440 release.
+    let unreviewed = pysec("192.0.2.42");
+    let rec = unreviewed.parsed().unwrap();
+    assert_eq!(
+        fixed_text(&fix_for_subject(&s, &p, rec, &i_("nutshell"))),
+        Some(FixVersion::SeeAdvisory)
+    );
+    let a = version_answers(&s, &p, rec);
+    assert_eq!(
+        a[0].fix(),
+        &EntryFix::NextFixedBoundary(FixVersion::SeeAdvisory)
+    );
+    assert!(!format!("{a:?}").contains("192.0.2.42"));
+    let reviewed = pysec("0.18.0");
+    let rec = reviewed.parsed().unwrap();
+    assert_eq!(
+        fixed_text(&fix_for_subject(&s, &p, rec, &i_("nutshell"))),
+        Some(release("0.18.0"))
+    );
+    assert_eq!(
+        version_answers(&s, &p, rec)[0].fix(),
+        &EntryFix::NextFixedBoundary(release("0.18.0"))
+    );
+}
+
 #[test]
 fn fix_advice_uses_the_evaluators_reader() {
     let p = products();
@@ -2352,6 +2447,29 @@ fn unverified_versions_do_not_choose_the_fix() {
         fixed_text(&fix_for_subject(&k6, &p, &record(PYSEC), &i_("nutshell"))),
         Some(release("0.18.0"))
     );
+    // A witnessed version the product's scheme can't read has no floor, so no
+    // fix is verified from it (PR #65 round 1, Opus L1 = Codex M2): variant C's
+    // bare `0.18.4` statement, and a pinned reply with a build suffix.
+    for witnessed in [
+        run("lnd", "0.18.4"),
+        fact(
+            svc("lnd"),
+            running("lnd", "0.21.6-beta+local", Method::ServiceReply),
+            fake(SensorId::LndRest),
+        ),
+    ] {
+        let mut f = all_absent_but(&["lnd"]);
+        f.push(witnessed);
+        let s = unit(f);
+        assert_eq!(
+            reason(answers(&s, &p, BRONTIDE)[0].outcome()),
+            Some(UnknownReason::InstalledVersionUnparseable)
+        );
+        assert_eq!(
+            fix_for_subject(&s, &p, &record(BRONTIDE), &i_("lnd")),
+            FixAdvice::NoneVerified(vec![release("0.20.0-beta")])
+        );
+    }
 }
 
 #[test]
@@ -2810,13 +2928,17 @@ fn test_only_constructors_stay_in_tests() {
         .map(|m| m.as_str().unwrap().to_string())
         .collect();
     assert!(members.contains(&"crates/gd-advisories".to_string()));
+    // Each test-only name, and the one file that may define it.
     let banned = [
-        "Setup::new(",
-        "__test_only_parse_as_corpus",
-        "__test_only_new",
-        "__test_only_from_catalog",
-        "__test_only_into_vec",
-        "__test_only_parse_as_new_corpus_record",
+        ("Setup::new(", "scope.rs"),
+        ("__test_only_parse_as_corpus", "scope.rs"),
+        ("__test_only_new", "scope.rs"),
+        ("__test_only_from_catalog", "scope.rs"),
+        ("__test_only_into_vec", "scope.rs"),
+        ("__test_only_parse_as_new_corpus_record", "scope.rs"),
+        // These two return record text as a plain `String` (PR #65 round 1, Opus L4).
+        ("__test_only_supplied", "osv.rs"),
+        ("__test_only_files", "corpus.rs"),
     ];
     for member in members {
         let mut stack = vec![repo().join(&member).join("src")];
@@ -2831,14 +2953,14 @@ fn test_only_constructors_stay_in_tests() {
                     continue;
                 }
                 let text = strip_comments(&production(&std::fs::read_to_string(&p).unwrap()));
-                for name in banned {
+                for (name, home) in banned {
                     for (at, _) in text.match_indices(name) {
                         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
                         let line =
                             &text[line_start..text[at..].find('\n').map_or(text.len(), |i| at + i)];
                         let defines = line.contains("fn ") || line.contains("Self::");
-                        let in_scope = p.ends_with("scope.rs");
-                        assert!(defines && in_scope, "{}: calls {name}", p.display());
+                        let at_home = p.ends_with(home);
+                        assert!(defines && at_home, "{}: calls {name}", p.display());
                     }
                 }
             }
@@ -3445,6 +3567,80 @@ fn entry_fields_are_pinned() {
     assert_eq!(lbl(&old, &valid), OUT);
 }
 
+/// PR #65 round 1 (Opus M1 = Codex M1): an `External` range the evaluator
+/// can't read, in an entry it never evaluates (Lightning Terminal is witnessed
+/// absent), is damage even where every boundary on its own reads, or where the
+/// reader skipped an empty one.
+#[test]
+fn external_ranges_the_evaluator_cannot_read_are_damage() {
+    let p = products();
+    let regtest = setup(REGTEST, base_facts(REGTEST));
+    let with_lit = |events: Value| {
+        external_copy(C52911, |j| {
+            j["affected"].as_array_mut().unwrap().push(json!({
+                "package": {"ecosystem": "Go", "name": "github.com/lightninglabs/lightning-terminal"},
+                "ranges": [{"type": "SEMVER", "events": events}]
+            }))
+        })
+    };
+    for events in [
+        json!([{"introduced": "0"}, {"fixed": ""}]),
+        json!([{"introduced": "0"}, {"fixed": "  "}]),
+        json!([{"introduced": "0"}, {"last_affected": ""}]),
+        json!([{"introduced": "0.15.0-alpha"}, {"fixed": "0.14.0-alpha"}]),
+        json!([{"introduced": "0.14.0-alpha"}, {"fixed": "0.14.0-alpha"}]),
+        json!([{"introduced": "0"}, {"fixed": "0.15.0-alpha"}, {"limit": "0.14.0-alpha"}]),
+    ] {
+        let copy = with_lit(events.clone());
+        let rec = copy.parsed().unwrap();
+        // No intake gap names any of these: only the record check sees them.
+        assert!(
+            rec.advisory()
+                .gaps
+                .iter()
+                .all(|g| g.kind == gd_advisories::GapKind::UnreviewedExtension),
+            "{events}"
+        );
+        let a = version_answers(&regtest, &p, rec);
+        assert!(
+            a.contains_entry(&i_("bitcoin-core"), &EntryOutcome::RecordUncertain),
+            "{events}"
+        );
+        assert!(
+            a.contains_entry(&prod("lightning-terminal"), &EntryOutcome::RecordUncertain),
+            "{events}"
+        );
+        assert_eq!(pair_version(&regtest, &p, rec).label(), UNKNOWN, "{events}");
+    }
+    // The control: a range the evaluator reads keeps the pair out of range.
+    let control = with_lit(json!([{"introduced": "0"}, {"fixed": "0.15.0-alpha"}]));
+    assert_eq!(
+        pair_version(&regtest, &p, control.parsed().unwrap()).label(),
+        OUT
+    );
+    // A PEP 440 boundary "0" reads on its own, but a range closed at "0" is no
+    // range: Nutshell absent, Bitcoin Core 32.1 witnessed out of range.
+    let mut f = all_absent_but(&["bitcoin-core"]);
+    f.push(run("bitcoin-core", "32.1"));
+    let s = unit(f);
+    let cashu = |fixed: &str| {
+        external_copy(C52911, |j| {
+            j["affected"].as_array_mut().unwrap().push(json!({
+                "package": {"ecosystem": "PyPI", "name": "cashu"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]
+            }))
+        })
+    };
+    assert_eq!(
+        pair_version(&s, &p, cashu("0").parsed().unwrap()).label(),
+        UNKNOWN
+    );
+    assert_eq!(
+        pair_version(&s, &p, cashu("0.18.0").parsed().unwrap()).label(),
+        OUT
+    );
+}
+
 trait ContainsEntry {
     fn contains_entry(&self, subject: &AnswerSubject, outcome: &EntryOutcome) -> bool;
 }
@@ -3475,9 +3671,17 @@ fn no_entries_is_unknown() {
     let old = setup(OLD, base_facts(OLD));
     let empty = external_copy(C52911, |j| j["affected"] = json!([]));
     let rec = empty.parsed().expect("an empty list is read, with a gap");
+    let a = version_answers(&old, &p, rec);
     assert_eq!(
-        outcomes(&version_answers(&old, &p, rec)),
+        outcomes(&a),
         vec![(AnswerSubject::Entry, EntryOutcome::PackageUnmapped)]
+    );
+    // Every unknown asks its question, even with no entry to read it from.
+    assert_eq!(
+        a[0].question(),
+        Some(
+            "This advisory names software Guard Dog has no catalog entry for. Is it installed here?"
+        )
     );
     assert_eq!(pair_version(&old, &p, rec).label(), UNKNOWN);
 }

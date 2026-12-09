@@ -30,15 +30,15 @@ use gd_core::{
 use serde_json::{Value, json};
 
 use crate::osv::{
-    Advisory, AffectedEntry, Event, GapKind, OsvError, RangeKind, Refusal, Source,
+    Advisory, AffectedEntry, GapKind, OsvError, Range, RangeKind, Refusal, Source,
     parse_advisory_from,
 };
 use crate::package::{PackageKey, canonical_package};
 use crate::pins::{self, Row};
-use crate::range::{VersionEvidence, evaluate_entry, event_boundary};
+use crate::range::{VersionEvidence, evaluate_entry, range_problem};
 use crate::version::{
     BitcoinCore, Calver, Channel, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence,
-    VersionScheme, channel_event_boundary, evaluate_channel_entry,
+    VersionScheme, channel_range_problem, evaluate_channel_entry,
 };
 
 mod fix;
@@ -340,10 +340,11 @@ fn fact_method(fact: &Fact) -> Option<Method> {
 /// Over the `consulted` facts of `setup`: any reading that records a
 /// disagreement, any two seen values that don't `agree`, any seen value that is
 /// not the value being decided, or a check's own note that its methods
-/// disagreed (on the subject or a consulted fact's subject, in one of the
-/// claim's areas) gives `SourcesDisagree`. Otherwise the witnesses are the
-/// consulted facts that `binds`, whose own reading is the decided value, and
-/// whose source passes [`may_clear`]; none gives `NoWitness`.
+/// disagreed (on the subject or on the subject of any consulted fact, whether
+/// or not that fact holds a value of the claim, in one of the claim's areas)
+/// gives `SourcesDisagree`. Otherwise the witnesses are the consulted facts
+/// that `binds`, whose own reading is the decided value, and whose source
+/// passes [`may_clear`]; none gives `NoWitness`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clearing_witnesses<T>(
     claim: ClearingClaim,
@@ -362,8 +363,11 @@ pub(crate) fn clearing_witnesses<T>(
         if !consulted(fact) {
             continue;
         }
-        let Some(r) = read(fact) else { continue };
+        // The subjects a decision consults are where its disagreement notes
+        // live, whether or not this fact holds a value of the claim: a
+        // setup-wide note beside an instance's own value still speaks to it.
         subjects.push(&fact.subject);
+        let Some(r) = read(fact) else { continue };
         match r {
             Reading::Unknown(u) => {
                 if u.reason.records_disagreement() {
@@ -1245,83 +1249,53 @@ fn external_unread(record: &Record, products: &Products) -> bool {
     })
 }
 
-/// Whether `entry` holds something `scheme`'s own reader rejects.
+/// Whether `entry` holds something `scheme`'s own evaluator could not read,
+/// whatever the installed version: a range the evaluator answers unknown before
+/// it compares anything (the shared reader `range::range_problem`: the range
+/// kind, every boundary, and the range's shape; both halves of the dual check
+/// for a channel product), or a listed version the scheme's `parse` rejects. A
+/// `GIT` range is skipped: the evaluator never reads its events, and its
+/// `NoCommitGraph` never clears.
 fn scheme_unread(scheme: &SchemeChoice, entry: &AffectedEntry) -> bool {
-    fn check<S: VersionScheme + ?Sized>(
-        scheme: &S,
-        read: &dyn Fn(&RangeKind, &str) -> bool,
-        dual: bool,
-        entry: &AffectedEntry,
-    ) -> bool {
-        for range in &entry.ranges {
-            let readable_kind = match range.kind {
-                RangeKind::Semver => dual || scheme.reads_semver_ranges(),
-                RangeKind::Ecosystem => dual || scheme.reads_ecosystem_ranges(),
-                // The evaluator never reads a GIT range's events (it answers
-                // `NoCommitGraph`, which never clears); an unknown type is a gap.
-                RangeKind::Git | RangeKind::Unsupported(_) => continue,
-            };
-            if !readable_kind {
-                return true;
-            }
-            for event in &range.events {
-                let (raw, skip) = match event {
-                    Event::Introduced(v) => (v, "0"),
-                    Event::Limit(v) => (v, "*"),
-                    Event::Fixed(v) | Event::LastAffected(v) => (v, ""),
-                    Event::Unrecognised => return true,
-                };
-                // expose_untrusted: validated by the evaluator's own reader; never printed or stored.
-                let raw = raw.expose_untrusted().trim_ascii();
-                if raw != skip && !read(&range.kind, raw) {
-                    return true;
-                }
-            }
-        }
+    let ranges = |unread: &dyn Fn(usize, &Range) -> bool| {
+        entry
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(i, range)| !matches!(range.kind, RangeKind::Git) && unread(i, range))
+    };
+    let listed = |reads: &dyn Fn(&str) -> bool| {
         entry.versions.iter().any(|v| {
             // expose_untrusted: validated by the scheme's parse; never printed or stored.
-            let raw = v.expose_untrusted().trim_ascii();
-            scheme.parse(raw).is_err() || (dual && GoTag.parse(raw).is_err())
+            !reads(v.expose_untrusted().trim_ascii())
         })
-    }
+    };
     match scheme {
-        SchemeChoice::GoTag => check(
-            &GoTag,
-            &|k, r| event_boundary(&GoTag, k, r).is_ok(),
-            false,
-            entry,
-        ),
+        SchemeChoice::GoTag => {
+            ranges(&|i, r| range_problem(&GoTag, i, r).is_some())
+                || listed(&|v| GoTag.parse(v).is_ok())
+        }
         SchemeChoice::BitcoinCore => {
             let s = BitcoinCore::new(RcEvidence::Reported);
-            check(&s, &|k, r| event_boundary(&s, k, r).is_ok(), false, entry)
+            ranges(&|i, r| range_problem(&s, i, r).is_some()) || listed(&|v| s.parse(v).is_ok())
         }
         SchemeChoice::Channel(c) => {
             let s = ChannelScheme::new(*c);
-            check(
-                &s,
-                &|k, r| channel_event_boundary(&s, k, r).is_ok(),
-                true,
-                entry,
-            )
+            ranges(&|i, r| channel_range_problem(&s, i, r).is_some())
+                || listed(&|v| s.parse(v).is_ok() && GoTag.parse(v).is_ok())
         }
-        SchemeChoice::Calver => check(
-            &Calver,
-            &|k, r| event_boundary(&Calver, k, r).is_ok(),
-            false,
-            entry,
-        ),
-        SchemeChoice::GitDescribe => check(
-            &GitDescribe,
-            &|k, r| event_boundary(&GitDescribe, k, r).is_ok(),
-            false,
-            entry,
-        ),
-        SchemeChoice::Pep440 => check(
-            &Pep440,
-            &|k, r| event_boundary(&Pep440, k, r).is_ok(),
-            false,
-            entry,
-        ),
+        SchemeChoice::Calver => {
+            ranges(&|i, r| range_problem(&Calver, i, r).is_some())
+                || listed(&|v| Calver.parse(v).is_ok())
+        }
+        SchemeChoice::GitDescribe => {
+            ranges(&|i, r| range_problem(&GitDescribe, i, r).is_some())
+                || listed(&|v| GitDescribe.parse(v).is_ok())
+        }
+        SchemeChoice::Pep440 => {
+            ranges(&|i, r| range_problem(&Pep440, i, r).is_some())
+                || listed(&|v| Pep440.parse(v).is_ok())
+        }
         // No order: these never clear, so there is nothing to read.
         SchemeChoice::NotImplemented(_) => false,
     }
@@ -1377,9 +1351,16 @@ impl Setup {
     }
 
     fn build(id: SetupId, facts: Vec<Fact>) -> Setup {
+        // A fact that could not be written out (no such fact exists today) keeps
+        // a key of its own position, which no written fact equals, so it is
+        // never merged with another.
         let mut keyed: Vec<(String, Fact)> = facts
             .into_iter()
-            .map(|f| (serde_json::to_string(&f).unwrap_or_default(), f))
+            .enumerate()
+            .map(|(i, f)| {
+                let key = serde_json::to_string(&f).unwrap_or_else(|_| format!("\u{0}{i}"));
+                (key, f)
+            })
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.source.cmp(&b.1.source)));
         keyed.dedup_by(|b, a| a.0 == b.0 && a.1.source == b.1.source);
@@ -2172,10 +2153,12 @@ fn package_label(products: &Products, id: &CatalogId) -> String {
     }
 }
 
-/// The fixed-template question for an answer that reads as Unknown.
+/// The fixed-template question for an answer that reads as Unknown. `entry` is
+/// `None` only for the one answer of a record with no entries; only the scope
+/// question reads it.
 pub(crate) fn question_for(
     products: &Products,
-    entry: &AffectedEntry,
+    entry: Option<&AffectedEntry>,
     subject: &AnswerSubject,
     product: Option<&CatalogId>,
     outcome: &EntryOutcome,
@@ -2257,7 +2240,7 @@ pub(crate) fn question_for(
             String::from("This advisory applies only to some hardware models. Which model is it?")
         }
         EntryOutcome::ScopeUnknown { model: false } => {
-            if reviewed_scope_text(entry) {
+            if entry.is_some_and(reviewed_scope_text) {
                 format!(
                     "This advisory applies only to some builds. Is this {pname} program a 32-bit build, or are its blocks stored on FAT32?"
                 )
@@ -2417,16 +2400,16 @@ impl Draft {
 
     fn finish(self, ctx: &Ctx, advisory: &Advisory, reading: EntryReading) -> EntryAnswer {
         let entry = advisory.affected.get(self.entry);
-        let question = entry.and_then(|entry| {
-            question_for(
-                ctx.products,
-                entry,
-                &self.subject,
-                self.product.as_ref(),
-                &self.outcome,
-                self.shown_component.as_ref(),
-            )
-        });
+        // Asked with or without an entry: a record with no entries still gets
+        // its `PackageUnmapped` question.
+        let question = question_for(
+            ctx.products,
+            entry,
+            &self.subject,
+            self.product.as_ref(),
+            &self.outcome,
+            self.shown_component.as_ref(),
+        );
         let fix = match (reading, entry) {
             (EntryReading::Reviewed, Some(entry)) => fix::entry_fix(
                 ctx,
@@ -3154,6 +3137,76 @@ mod fix_reader {
                 .parse_semver_boundary("v0.20.0-beta")
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod external_reads {
+    use super::*;
+    use crate::corpus::FILES;
+
+    /// A corpus file with `edit` applied, read as an `External` record.
+    fn external(stem: &str, edit: impl FnOnce(&mut Value)) -> Record {
+        let bytes = FILES.iter().find(|(s, _)| *s == stem).unwrap().1;
+        let mut j: Value = serde_json::from_slice(bytes).unwrap();
+        edit(&mut j);
+        Record::parse(j.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn every_corpus_record_reads_as_external() {
+        // Every corpus boundary, range and listed version is one its products'
+        // own evaluators read (PR #65 round 1, Opus N2 = Codex L3): checked
+        // here directly, not through an answer that needs a clearing setup.
+        let products = Products::reviewed().unwrap();
+        for (stem, _) in FILES {
+            assert!(
+                !external_unread(&external(stem, |_| {}), &products),
+                "{stem}"
+            );
+        }
+    }
+
+    #[test]
+    fn unread_ranges_are_found_beside_a_positive() {
+        // A second Bitcoin Core range beside the reviewed one: the union would
+        // answer from the first range, so only the record check sees these.
+        let products = Products::reviewed().unwrap();
+        let with_core_range = |range: Value| {
+            external("CVE-2024-52911", |j| {
+                j["affected"][0]["ranges"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(range)
+            })
+        };
+        let ecosystem = |events: Value| json!({"type": "ECOSYSTEM", "events": events});
+        for events in [
+            json!([{"introduced": "0"}, {"fixed": ""}]),
+            json!([{"introduced": "0"}, {"last_affected": " "}]),
+            json!([{"introduced": "29.0"}, {"fixed": "28.0"}]),
+            json!([{"introduced": "28.0"}, {"fixed": "28.0"}]),
+            json!([{"introduced": "0"}, {"fixed": "30.0"}, {"limit": "29.0"}]),
+        ] {
+            let rec = with_core_range(ecosystem(events.clone()));
+            assert!(external_unread(&rec, &products), "{events}");
+            assert!(record_uncertain(&rec, &products), "{events}");
+        }
+        // SEMVER is a kind Bitcoin Core's scheme does not read.
+        let semver =
+            json!({"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "30.0.0"}]});
+        assert!(external_unread(&with_core_range(semver), &products));
+        // A range the evaluator reads is no damage, and a GIT range is never read.
+        let read = ecosystem(json!([{"introduced": "0"}, {"fixed": "30.0"}]));
+        assert!(!external_unread(&with_core_range(read), &products));
+        let git = json!({"type": "GIT", "repo": "https://github.com/bitcoin/bitcoin", "events": [{"introduced": "0"}, {"fixed": "not-a-commit"}]});
+        assert!(!external_unread(&with_core_range(git), &products));
     }
 }
 
