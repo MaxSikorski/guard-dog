@@ -1479,11 +1479,6 @@ fn score(expects: &[Expect], matcher: &dyn Fn(MatchInput<'_>) -> Option<&'static
     s
 }
 
-/// Phase 2 replaces this with the real matcher.
-fn no_matcher_yet(_: MatchInput<'_>) -> Option<&'static str> {
-    None
-}
-
 #[test]
 fn expected_matches_cover_every_setup_and_advisory() {
     let expects = load();
@@ -1573,21 +1568,9 @@ fn platform_and_device_product_pins_are_current() {
     }
 }
 
-#[test]
-fn judge_b_matcher_baseline() {
-    let expects = load();
-    let s = score(&expects, &no_matcher_yet);
-    eprintln!("Judge B, no matcher yet: {}", s.line());
-    // The recorded baseline (tests/README.md). Update both when the matcher lands.
-    assert_eq!(
-        s,
-        Score {
-            expected_alerts: 13,
-            reported: 0,
-            correct: 0
-        }
-    );
-}
+// The matcher lives in gd-advisories, which gd-core may not depend on: its
+// Judge B score is asserted in `crates/gd-advisories/tests/expected_matches.rs`
+// (`judge_b_recall_and_false_alarms`), with this file's line format.
 
 #[test]
 fn the_scoring_has_teeth() {
@@ -1607,6 +1590,26 @@ fn the_scoring_has_teeth() {
     let perfect = score(&expects, &oracle);
     assert_eq!(perfect.correct, perfect.reported);
     assert_eq!(perfect.correct, perfect.expected_alerts);
+    // The line gd-advisories' Judge B scorer prints for the matcher: the two
+    // scorers share this format and must agree (tests/README.md).
+    eprintln!("Judge B, the answer key as a matcher: {}", perfect.line());
+    assert_eq!(
+        perfect.line(),
+        "reported 13, correct 13; precision 100% (13 of 13), recall 100% (13 of 13)"
+    );
+    let nothing = score(&expects, &|_| None);
+    assert_eq!(
+        nothing,
+        Score {
+            expected_alerts: 13,
+            reported: 0,
+            correct: 0
+        }
+    );
+    assert_eq!(
+        nothing.line(),
+        "reported 0, correct 0; precision n/a (0 of 0), recall 0% (0 of 13)"
+    );
     let loud = score(&expects, &|_| Some("affected"));
     assert_eq!(
         (loud.reported, loud.correct),
