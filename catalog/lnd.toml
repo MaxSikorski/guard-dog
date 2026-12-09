@@ -31,6 +31,13 @@ what = "gRPC"
 exposure = "never-public"
 source = "lab/compose.yml"
 
+[[recognize.ports]]
+port = 8080
+proto = "tcp"
+what = "REST (lab network only)"
+exposure = "never-public"
+source = "lab/compose.yml"
+
 [[recognize.probes]]
 kind = "grpc"
 method = "lnrpc.State/GetState"
@@ -38,19 +45,48 @@ port = 10009
 field = "state"
 match = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'
 
+[[recognize.probes]]
+kind = "tls-pin"
+port = 10009
+
+[[recognize.probes]]
+kind = "tls-pin"
+port = 8080
+
+[[recognize.probes]]
+kind = "http"
+method = "GET"
+path = "/v1/state"
+port = 8080
+field = "state"
+match = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'
+
 [version]
-source = "grpc"
-endpoint_port = 10009
+source = "http"
+endpoint_port = 8080
 credential = "macaroon baked with info:read"
 regex = '^(?P<version>\d+\.\d+\.\d+-beta(?:\.rc\d+)?)$'
 scheme = "semver-beta"
 channel = "beta"
 
 [version.call]
-method = "verrpc.Versioner/GetVersion"
+method = "GET"
+path = "/v2/versioner/version"
 field = "version"
 
 [version.tls]
+cert_source = "node-tls-cert"
+server_name = "localhost"
+
+[[version.alternatives]]
+source = "grpc"
+endpoint_port = 10009
+
+[version.alternatives.call]
+method = "verrpc.Versioner/GetVersion"
+field = "version"
+
+[version.alternatives.tls]
 cert_source = "node-tls-cert"
 server_name = "localhost"
 
@@ -58,6 +94,11 @@ server_name = "localhost"
 raw = "0.21.6-beta"
 version = "0.21.6-beta"
 source = "fixtures/lab-recorded/manifest.toml"
+
+[[version.examples]]
+raw = "0.21.6-beta"
+version = "0.21.6-beta"
+source = "fixtures/lab-recorded/replies/lnd/versioner-version.json"
 
 [advisories]
 osv_packages = ["Go github.com/lightningnetwork/lnd"]
@@ -79,10 +120,10 @@ sources = [
   "https://security.lightning.engineering/",
 ]
 todo = [
-  "version.tls.server_name: LND's own certificate always lists localhost; the lab adds `lnd` with --tlsextradomain=lnd, and other platforms may add other names",
+  "version.tls.server_name: LND's own certificate always lists localhost; the lab adds `lnd` with --tlsextradomain=lnd, and other platforms may add other names; the REST sensor checks no name, as the certificate is pinned",
   "licence: the lab comment says (MIT); confirm against the upstream LICENSE file",
   "upstream.security_policy: not found in the repo records",
-  "ports: 9735 and 10009 are as set in lab/compose.yml; confirm they are upstream defaults; REST on 8080 is enabled in the lab (--restlisten in lab/compose.yml) and the two LND recordings come from it; whether 8080 is the upstream default stays unverified and it is left out of recognize.ports until a source is checked",
+  "ports: 9735, 8080 (REST) and 10009 (gRPC) are as set in lab/compose.yml; confirm they are upstream defaults",
   "units: RaspiBlitz and myNode systemd unit names",
   "signing.min_signatures: the latest release had 5 signer files; the rule is not confirmed",
   "signing.keys: fingerprints of the 11 keys in scripts/keys",
