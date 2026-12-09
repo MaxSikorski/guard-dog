@@ -2660,7 +2660,7 @@ const CLAIMS: [ClearingClaim; 14] = [
     ClearingClaim::SeedHistory,
     ClearingClaim::Exposure,
 ];
-const SENSORS: [SensorId; 10] = [
+const SENSORS: [SensorId; 11] = [
     SensorId::DockerProxy,
     SensorId::BitcoindRpc,
     SensorId::LndRest,
@@ -2671,6 +2671,7 @@ const SENSORS: [SensorId; 10] = [
     SensorId::Systemd,
     SensorId::Fixture,
     SensorId::LabManifest,
+    SensorId::EndpointProbe,
 ];
 const METHODS: [Option<Method>; 9] = [
     None,
