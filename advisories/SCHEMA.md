@@ -1,8 +1,10 @@
 # Starter-feed schema
 
 Both JSON documents have an integer `schema_version` of `1` and a nonempty
-`entries` array. The documents use closed objects. IDs are case-sensitive and
-unique within each file. The index, starter feed, and historical corpus must
+`entries` array. The documents use closed objects, and no object repeats a
+member name (a JSON reader would keep only the last one, so an earlier,
+unreviewed member could hide behind it). IDs are case-sensitive and unique
+within each file. The index, starter feed, and historical corpus must
 have the same set of IDs. Ranges and conditions come from the reviewed OSV
 record with that ID.
 
@@ -100,8 +102,18 @@ to allowlists, not just a list of bad phrases:
   BTCPay Server may have leaked, changing Alby Hub's unlock password, and the
   NUT-14 tokens the Cashu advisory is about. The list must match the feed
   exactly, so it can neither grow quietly nor go stale.
-- Exactly one step in the feed moves funds: Coldcard's sweep to your own new
-  wallet, small test first.
+- Exactly one step in the feed moves funds: Coldcard's transfer to your own
+  new wallet, small test first, signed on the Coldcard that holds the old
+  seed. The test holds it word for word and in its place (step 7). Paying
+  someone or an invoice counts as moving funds.
+- Each clause of a step opens with a word that advisory's reviewed steps
+  already open a clause with. A clause starts a step or follows `. , ; :`, a
+  bracket, "and", "or", "but", "so" or "then"; "first", "still", "also",
+  "only", "now" and "just" are skipped, and so are versions and numbers. A new
+  kind of instruction (pay an invoice, open a channel, share a connection
+  string, enter seed words) opens a clause with a new word, so it fails until
+  the reviewed list in the test is changed. The list must match the feed
+  exactly.
 - Coldcard's steps come in a fixed order: a seed of unknown origin is treated
   as affected; the old seed's backup is checked before anything on the device
   changes; then the firmware is updated; the new seed is made without

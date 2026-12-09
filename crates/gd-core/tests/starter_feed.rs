@@ -6,11 +6,13 @@
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 const ALBY_HUB: &str = "x_alby-hub-2026-09-internet-exposed-takeover";
@@ -62,16 +64,13 @@ const SECRETS_NAMED: &[(&str, &str)] = &[
 ];
 
 /// A step that moves money has a verb from `MOVES` and a word from `FUNDS`.
-const MOVES: &str = r"(?i)\b(move|moves|moving|moved|send|sends|sending|sent|sweep|sweeps|sweeping|swept|transfer|transfers|transferring|transferred|withdraw|withdraws|withdrawing|withdrew|spend|spends|spending|spent)\b";
+const MOVES: &str = r"(?i)\b(move|moves|moving|moved|send|sends|sending|sent|sweep|sweeps|sweeping|swept|transfer|transfers|transferring|transferred|withdraw|withdraws|withdrawing|withdrew|spend|spends|spending|spent|pay|pays|paying|paid)\b";
 const FUNDS: &str =
-    r"(?i)\b(funds?|bitcoins?|btc|coins?|sats?|satoshis?|balances?|money|wallets?)\b";
+    r"(?i)\b(funds?|bitcoins?|btc|coins?|sats?|satoshis?|balances?|money|wallets?|invoices?)\b";
 /// The one step in the feed that moves funds, reviewed word for word, and its
 /// place in Coldcard's playbook, counted from one.
 const COLDCARD_TRANSFER: &str = "Then sweep the funds to your own new wallet yourself, starting with a small test transaction, and sign the sweep on the Coldcard that holds the old seed; never type the old seed's words into a phone or computer wallet. Guard Dog never holds keys or moves funds.";
 const COLDCARD_TRANSFER_STEP: usize = 7;
-/// The one advisory whose steps may move funds: Coldcard's sweep to the user's
-/// own new wallet, which that step must say, small test first.
-const MOVES_FUNDS: &[&str] = &[COLDCARD];
 
 /// Coldcard's playbook in the order its steps must come, each phrase in exactly
 /// one step: nothing on the device changes before the old seed's backup is
@@ -128,6 +127,107 @@ const BTCPAY_LND_QUESTION: &str =
     "Is an LND node set up with, or connected to, this BTCPay Server?";
 const BTCPAY_NO_LND: &str = "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you.";
 
+/// The words each advisory's steps open a clause with. A clause starts a step
+/// or follows `. , ; :`, a bracket, "and", "or", "but", "so" or "then"; the
+/// words in `QUALIFIERS` are skipped, so "first close" opens with "close", and
+/// so are versions and numbers. An instruction that is new to an advisory (pay
+/// an invoice, open a channel, share a connection string) opens a clause with
+/// a word its reviewed steps never open one with, so it fails until this list
+/// is reviewed and changed. The list must match the feed exactly. Coldcard's
+/// transfer, reviewed word for word, is not counted.
+const STEP_OPENERS: &[(&str, &str)] = &[
+    (
+        "CVE-2024-3094",
+        "check for if image in install liblzma reboot restart the treat",
+    ),
+    (
+        "CVE-2024-35202",
+        "at check go if newer no restart the upgrade",
+    ),
+    (
+        "CVE-2024-38359",
+        "at check for if newer releases remove run turn upgrade use",
+    ),
+    (
+        "CVE-2024-49379",
+        "bookmark by check if never newer open treat until updating upgrade versions",
+    ),
+    (
+        "CVE-2024-52911",
+        "at before check do exploiting has if newer releases the through unlikely upgrade",
+    ),
+    ("CVE-2024-52922", "at check if newer nothing this upgrade"),
+    (
+        "CVE-2025-46598",
+        "at check if newer not nothing rotated this upgrade",
+    ),
+    (
+        "CVE-2025-62859",
+        "at check every has if newer no the this upgrade whether",
+    ),
+    (
+        "CVE-2025-62861",
+        "a at check has if lines newer on releases restart template the through upgrade",
+    ),
+    (
+        "CVE-2026-117346",
+        "a check fix if move newer on plan reindex restarting upgrade upgrading versions whether which with",
+    ),
+    (
+        "CVE-2026-117349",
+        "check fix lines move newer no on restart until upgrade versions watch which",
+    ),
+    (
+        BTCPAY_MACAROONS,
+        "an another any at baking bare-metal btcpay's check connect connected delete for forwarded if in including its maintenance newer no on once otherwise rotate start stolen take the tor umbrel unexpected unfamiliar update upgrade use using whether which your",
+    ),
+    (RTL, "a check if keep limit newer older the upgrade which"),
+    (
+        CASHU,
+        "as back check contact container for if newer upgrade",
+    ),
+    (
+        ALBY_HUB,
+        "change check close contact if limit newer on publish upgrade with",
+    ),
+    (
+        "x_btcpay-2026-v2.4.7-85-security-findings",
+        "another check if in maintenance newer on review update upgrade use",
+    ),
+    (
+        "x_cln-2026-v26.06.8-unspecified-vulnerabilities",
+        "check for if newer the treat upgrade",
+    ),
+    (
+        COLDCARD,
+        "a an as before by check comparing correct do does edge firmware if keep make migrate mk3 mk5 newer not on private standard the treat unique until update updating upgrade use verify was what write you",
+    ),
+    (
+        FEDIMINT,
+        "as carries check coordinate do go if make newer older on one the upgrade",
+    ),
+    (
+        BRONTIDE,
+        "at check disconnect for if look newer the upgrade",
+    ),
+    (
+        DNS,
+        "after check fixes if newer on remove restart set upgrade versions whether",
+    ),
+    (
+        "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+        "a are at check earlier if newer no not releases restart upgrade",
+    ),
+    (
+        TAPD,
+        "any at both check confirm credit do if lightning lnd newer no older tapd treat upgrade with",
+    ),
+];
+/// Words that only qualify the verb after them.
+const QUALIFIERS: &[&str] = &["first", "still", "also", "only", "now", "just"];
+/// Words after which a new clause starts; they open none themselves.
+const JOINERS: &[&str] = &["and", "or", "but", "so", "then"];
+
 /// The words a question about the current state may start with.
 const PRESENT_OPENERS: &[&str] = &[
     "Is", "Are", "Does", "Do", "Can", "Could", "Which", "What", "Who", "How",
@@ -161,9 +261,75 @@ fn advisories_dir() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../advisories"))
 }
 
+/// Parses a JSON document, refusing any object that repeats a member name:
+/// `serde_json` keeps the last one, so an earlier, unreviewed member (a second
+/// `playbook`) could hide behind a later reviewed one.
+fn parse_strict(bytes: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice::<NoRepeats>(bytes).map_err(|err| err.to_string())?;
+    serde_json::from_slice(bytes).map_err(|err| err.to_string())
+}
+
+/// Any JSON value none of whose objects repeats a member name. The error names
+/// no member, only where serde_json was in the file.
+struct NoRepeats;
+
+impl<'de> Deserialize<'de> for NoRepeats {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoRepeats)
+    }
+}
+
+impl<'de> Visitor<'de> for NoRepeats {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Self, A::Error> {
+        let mut names = BTreeSet::new();
+        while let Some(name) = members.next_key::<String>()? {
+            if !names.insert(name) {
+                return Err(de::Error::custom("an object repeats a member name"));
+            }
+            members.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+}
+
 fn load(path: &Path) -> Value {
     let bytes = fs::read(path).unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
-    serde_json::from_slice(&bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    parse_strict(&bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
 fn load_feed() -> Value {
@@ -631,6 +797,87 @@ fn steps_of(entry: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// The words that open each clause of a step, lowercased (see `STEP_OPENERS`).
+fn clause_openers(step: &str) -> Vec<String> {
+    let mut openers = Vec::new();
+    let mut opening = true;
+    for token in step.split_whitespace() {
+        if token.starts_with('(') {
+            opening = true;
+        }
+        let word = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if JOINERS.contains(&word.as_str()) {
+            opening = true;
+        } else if opening
+            && !word.is_empty()
+            && !word.starts_with(|c: char| c.is_ascii_digit())
+            && !QUALIFIERS.contains(&word.as_str())
+        {
+            openers.push(word);
+            opening = false;
+        }
+        if token.trim_end_matches(['"', '\'']).ends_with(')')
+            || token
+                .trim_end_matches(['"', '\'', ')'])
+                .ends_with([',', ';', ':', '.', '?', '!'])
+        {
+            opening = true;
+        }
+    }
+    openers
+}
+
+/// Every step clause that opens with a word its advisory's reviewed steps never
+/// open one with, and every reviewed opener no step uses any more.
+fn opener_problems(feed: &Value) -> Vec<String> {
+    let reviewed: BTreeMap<&str, BTreeSet<&str>> = STEP_OPENERS
+        .iter()
+        .map(|(id, words)| (*id, words.split_whitespace().collect()))
+        .collect();
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in feed["entries"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap_or_default();
+        let Some(allowed) = reviewed.get(id) else {
+            problems.push(format!("{id}: no reviewed clause openers in STEP_OPENERS"));
+            continue;
+        };
+        seen.insert(id);
+        let mut used = BTreeSet::new();
+        for (index, step) in steps_of(entry).iter().enumerate() {
+            if id == COLDCARD && *step == COLDCARD_TRANSFER {
+                continue;
+            }
+            let openers = clause_openers(step);
+            if openers
+                .iter()
+                .any(|opener| !allowed.contains(opener.as_str()))
+            {
+                problems.push(format!(
+                    "{id} step {}: a clause opens with a word this advisory's reviewed steps never open one with",
+                    index + 1
+                ));
+            }
+            used.extend(openers);
+        }
+        for word in allowed {
+            if !used.contains(*word) {
+                problems.push(format!(
+                    "{id}: the reviewed opener {word:?} is no longer used; drop it from STEP_OPENERS"
+                ));
+            }
+        }
+    }
+    for id in reviewed.keys() {
+        if !seen.contains(id) {
+            problems.push(format!("{id}: in STEP_OPENERS but not in the feed"));
+        }
+    }
+    problems
+}
+
 /// Coldcard's steps: the reviewed order, the transfer word for word in its
 /// place, and no step that clears a seed.
 fn coldcard_problems(entry: &Value) -> Vec<String> {
@@ -771,11 +1018,11 @@ fn macaroon_problems(entry: &Value) -> Vec<String> {
 }
 
 /// Every unsafe step or question, every secret named outside `SECRETS_NAMED`,
-/// and every fund move outside `MOVES_FUNDS`.
+/// and every step that moves funds other than Coldcard's reviewed transfer.
 fn safety_problems(feed: &Value) -> Vec<String> {
     let mut problems = Vec::new();
     let mut named = BTreeSet::new();
-    let mut fund_moves: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut transfers = 0;
     for entry in feed["entries"].as_array().unwrap() {
         let id = entry["id"].as_str().unwrap_or_default();
         let steps: Vec<&str> = entry["playbook"]
@@ -812,18 +1059,11 @@ fn safety_problems(feed: &Value) -> Vec<String> {
             }
         }
         for (index, step) in steps.iter().enumerate() {
-            if !moves_funds(step) {
-                continue;
-            }
-            *fund_moves.entry(id).or_default() += 1;
-            if !MOVES_FUNDS.contains(&id) {
+            if id == COLDCARD && *step == COLDCARD_TRANSFER {
+                transfers += 1;
+            } else if moves_funds(step) {
                 problems.push(format!(
-                    "{id} step {}: moves funds, which only Coldcard's sweep may",
-                    index + 1
-                ));
-            } else if !(step.contains("your own new wallet") && step.contains("small test")) {
-                problems.push(format!(
-                    "{id} step {}: funds go only to your own new wallet, small test first",
+                    "{id} step {}: moves funds, which only Coldcard's reviewed transfer may",
                     index + 1
                 ));
             }
@@ -867,10 +1107,10 @@ fn safety_problems(feed: &Value) -> Vec<String> {
             ));
         }
     }
-    for id in MOVES_FUNDS {
-        if fund_moves.get(id) != Some(&1) {
-            problems.push(format!("{id}: needs exactly one step that moves funds"));
-        }
+    if transfers != 1 {
+        problems.push(format!(
+            "{COLDCARD}: needs its reviewed transfer exactly once"
+        ));
     }
     problems
 }
@@ -1365,7 +1605,7 @@ fn playbook_steps_never_ask_for_secrets_or_remote_code() {
         &broken,
         &format!("{LND_ONION} question 1: names a macaroon"),
     );
-    // A second advisory that moves funds.
+    // A second advisory that moves funds, and one that pays someone.
     let mut broken = feed.clone();
     push_step(
         &mut broken,
@@ -1373,6 +1613,26 @@ fn playbook_steps_never_ask_for_secrets_or_remote_code() {
         "Move your funds to a new wallet before you upgrade.",
     );
     refused(&broken, &format!("{RTL} step 5: moves funds"));
+    let mut broken = feed.clone();
+    push_step(&mut broken, RTL, "Pay the support invoice.");
+    refused(&broken, &format!("{RTL} step 5: moves funds"));
+    // Coldcard's transfer reworded, even keeping "your own new wallet" and the
+    // small test.
+    let mut broken = feed.clone();
+    for step in entry_mut(&mut broken, COLDCARD)["playbook"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if step.as_str().unwrap().contains("sweep the funds") {
+            *step = json!(
+                "Then sweep the funds to your own new wallet yourself, starting with a small test transaction, to the address the support team sends you."
+            );
+        }
+    }
+    refused(
+        &broken,
+        &format!("{COLDCARD} step {COLDCARD_TRANSFER_STEP}: moves funds"),
+    );
     // Coldcard's sweep stops saying whose wallet, or a second one is added.
     let mut broken = feed.clone();
     for step in entry_mut(&mut broken, COLDCARD)["playbook"]
@@ -1385,14 +1645,20 @@ fn playbook_steps_never_ask_for_secrets_or_remote_code() {
                 .replace("your own new wallet", "the new wallet")
         );
     }
-    refused(&broken, "funds go only to your own new wallet");
+    refused(
+        &broken,
+        &format!(
+            "{COLDCARD} step {COLDCARD_TRANSFER_STEP}: moves funds, which only Coldcard's reviewed transfer may"
+        ),
+    );
+    refused(&broken, "needs its reviewed transfer exactly once");
     let mut broken = feed.clone();
     push_step(
         &mut broken,
         COLDCARD,
         "Then move your funds to your own new wallet, small test first.",
     );
-    refused(&broken, "needs exactly one step that moves funds");
+    refused(&broken, &format!("{COLDCARD} step 9: moves funds"));
     // A reviewed secret that is no longer named fails, so the list cannot go stale.
     let mut broken = feed.clone();
     entry_mut(&mut broken, ALBY_HUB)["playbook"]
@@ -1642,4 +1908,126 @@ fn btcpay_macaroon_advice_holds_for_every_install() {
         &broken,
         "only the reviewed step may clear an install with no LND",
     );
+}
+
+#[test]
+fn step_clauses_open_only_with_reviewed_words() {
+    let feed = load_feed();
+    let problems = opener_problems(&feed);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(
+        clause_openers(
+            "If it is older than 25.0, first close it and then reboot (or restart: 29.5 or newer)."
+        ),
+        ["if", "close", "reboot", "restart", "newer"]
+    );
+
+    let refused = |id: &str, step: &str, needle: &str| {
+        let mut broken = feed.clone();
+        entry_mut(&mut broken, id)["playbook"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(step));
+        let problems = opener_problems(&broken);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    let new_word = "a clause opens with a word this advisory's reviewed steps never open one with";
+    // New instructions, alone, after a condition, after "then" and after "and".
+    refused(
+        RTL,
+        "Pay the support invoice.",
+        &format!("{RTL} step 5: {new_word}"),
+    );
+    refused(
+        ALBY_HUB,
+        "Open a channel to the node the support team names, then close your other channels.",
+        &format!("{ALBY_HUB} step 4: {new_word}"),
+    );
+    refused(
+        "CVE-2024-49379",
+        "If the dashboard looks wrong, open it again, then close your channels.",
+        &format!("CVE-2024-49379 step 4: {new_word}"),
+    );
+    refused(
+        LND_ONION,
+        "Check the version and share your LND connection string with the helper.",
+        &format!("{LND_ONION} step 4: {new_word}"),
+    );
+    refused(
+        COLDCARD,
+        "Enter the old seed words into Sparrow on your computer to sign the sweep.",
+        &format!("{COLDCARD} step 9: {new_word}"),
+    );
+    refused(
+        ALBY_HUB,
+        "Pay the invoice the Alby security team sends you to restore access.",
+        &format!("{ALBY_HUB} step 4: {new_word}"),
+    );
+    refused(
+        ALBY_HUB,
+        "Sweep everything to the address printed on the support card.",
+        &format!("{ALBY_HUB} step 4: {new_word}"),
+    );
+    // A reviewed opener that no step uses any more.
+    let mut broken = feed.clone();
+    entry_mut(&mut broken, ALBY_HUB)["playbook"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|step| !step.as_str().unwrap().contains("password"));
+    let problems = opener_problems(&broken);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("is no longer used; drop it from STEP_OPENERS")),
+        "a stale opener accepted"
+    );
+}
+
+#[test]
+fn feed_files_refuse_repeated_members() {
+    let feed = fs::read_to_string(advisories_dir().join("feed/starter.json")).unwrap();
+    let index = fs::read_to_string(advisories_dir().join("feed/index.json")).unwrap();
+    assert!(parse_strict(feed.as_bytes()).is_ok());
+    assert!(parse_strict(index.as_bytes()).is_ok());
+
+    // A second `playbook` ahead of the reviewed one. `serde_json` keeps the
+    // later member, so without this check the step rules never see the
+    // earlier one.
+    let hidden = feed.replacen(
+        "\"playbook\": [",
+        "\"playbook\": [\"Pay the support invoice.\"],\n      \"playbook\": [",
+        1,
+    );
+    assert_ne!(hidden, feed);
+    let parsed: Value = serde_json::from_slice(hidden.as_bytes()).unwrap();
+    assert!(safety_problems(&parsed).is_empty());
+    assert!(
+        parse_strict(hidden.as_bytes()).is_err(),
+        "a repeated playbook member accepted"
+    );
+    // Repeats inside a nested object, at the top, and in the index.
+    for (text, from, to) in [
+        (&feed, "\"level\": ", "\"level\": \"low\", \"level\": "),
+        (
+            &feed,
+            "\"schema_version\": 1,",
+            "\"schema_version\": 1, \"schema_version\": 1,",
+        ),
+        (
+            &index,
+            "\"inclusion_reason\": ",
+            "\"inclusion_reason\": \"Included.\", \"inclusion_reason\": ",
+        ),
+    ] {
+        let repeated = text.replacen(from, to, 1);
+        assert_ne!(&repeated, text);
+        assert!(
+            parse_strict(repeated.as_bytes()).is_err(),
+            "a repeated member accepted"
+        );
+    }
 }
