@@ -4,7 +4,7 @@
   "modified": "2026-12-09T00:00:00Z",
   "published": "2026-09-21T00:00:00Z",
   "summary": "LND: a peer sending heavy message traffic can exhaust the node's memory",
-  "details": "lnd's encrypted transport layer (Brontide) allocated a fresh buffer for every message written. A connected peer that drives a lot of traffic can use this to run the node out of memory, so the operating system kills it. No channel is needed, there is no fund loss, and the node restarts cleanly once the attacker disconnects. Fixed in 0.20.0-beta (released 2025-11-20) and not backported to 0.19, which reached end of life on 2026-06-05. Disclosed 2026-09-21, tier T3; no CVE listed.",
+  "details": "lnd's encrypted transport layer (Brontide) allocated a fresh buffer for every message written. A connected peer that drives a lot of traffic can use this to run the node out of memory, so the operating system kills it. No channel is needed. Fixed in 0.20.0-beta (released 2025-11-20) and not backported to 0.19, which reached end of life on 2026-06-05. Disclosed 2026-09-21, tier T3; no CVE listed.",
   "affected": [
     {
       "package": {

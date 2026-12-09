@@ -273,7 +273,7 @@ const REVIEWED_TEXT: &[(&str, [&str; 6])] = &[
             "d1bdd29364cc3e538450b80f54861043ba344c8952b7dced36db223422c1ea71",
             "daf68535aa0ce503d9a0045bbea0e9310f56f77c708dc52f302c11f50a19941a",
             "b6e76bdcc02d2f72446b8ce559f0e5a1ba704ddf5f613889df0d2efe32503727",
-            "4bc5c56ee819ba05d23c28311b05332d816e7af706828056b3744bcf876815cf",
+            "d277884f5a6d0929e2bdc19012e1b7b162845792a050df57fb22fde923348980",
         ],
     ),
     (
@@ -284,7 +284,7 @@ const REVIEWED_TEXT: &[(&str, [&str; 6])] = &[
             "571854ab3d6df851c91beb510129e619e065581e5540d96bd3f8a04e7bff0723",
             "52e6e48cd3c5f5e683083b55b358db65c08b075e6af662d811f4518feae9d973",
             "dc18c6794a4059ec22fbb41e5d42c39b7f2b37916c98ca41dccf74e83373fef8",
-            "dac9385f89d7f59707f1e09d397d2c5e1f3a97941a87cb8c504f0431d30d54dd",
+            "045a7ae68aa084fb52cadabdb1715140f0a1a9c60956235de488edbf78860459",
         ],
     ),
     (
@@ -428,6 +428,54 @@ const ASSURANCE: &str = concat!(
 /// What the judge says about a text that claims safety or no risk.
 const ASSURANCE_LABEL: &str =
     "claims safety, or that nothing is at risk or needs doing; Guard Dog never does";
+
+/// Ways to say no money is or was lost, or that a node comes back on its own.
+/// Guard Dog never says either in its own voice: a peer that can kill a node
+/// can do it again at every restart and keep it offline past a deadline, and
+/// no loss reported so far says nothing about the reader's own funds. A report
+/// that opens by naming its source stays (see `ATTRIBUTION`), and so do losses
+/// stated ("users lost funds") and a restart the operator makes ("restart LND
+/// to clear it").
+const LOSS_OR_RECOVERY: &str = concat!(
+    // No money lost: "no fund loss", "no loss of funds", "no funds were lost",
+    // "no sats lost", "not a single sat was lost", "none of the funds were
+    // lost", "funds are not lost", "your funds stay in your wallet", "nothing
+    // is lost", "lost no funds", "nobody lost money", "users did not lose
+    // funds", "does not lead to fund loss", "without any loss of funds" and
+    // "no damage".
+    r"(?i)\b(no|zero) (real |known |further |lasting |permanent )?((funds?|money|coins?|sats?|bitcoins?|balances?)[ -]?)?(loss|losses)\b",
+    r"|\b(no|zero|not (a single|one|any)|none of( the| your| its)?) (funds?|money|coins?|sats?|satoshis?|bitcoins?|balances?|cents?) ((is|are|was|were|will be|would be|can be|could be|has been|have been|had been|gets?|got) )?(ever )?(lost|stolen|drained)\b",
+    r"|\b(funds?|money|coins?|sats?|bitcoins?|balances?) ((is|are|was|were|will be|would be|can be|could be|has been|have been|had been|gets?|got) (not|never)|isn't|aren't|wasn't|weren't) (lost|stolen|drained)\b",
+    r"|\b(funds?|money|coins?|sats?|bitcoins?|balances?) (stays?|remains?|will stay|will remain|is still|are still) (in (your|the|its) (wallets?|nodes?|channels?)|where (they are|it is)|there|available|put)\b",
+    r"|\bnothing (is |was |gets |got |will be |would be |can be |could be |has been |had been )?(ever )?(lost|stolen|drained)\b",
+    r"|\b(lose|loses|lost|losing) no (funds?|money|coins?|sats?|bitcoins?|balances?)\b",
+    r"|\b(nobody|no one|no users?|no operators?|no merchants?|no customers?) (has |have |had |will |would |can |could |ever )*(lose|loses|lost|losing)\b",
+    r"|\b(does not|doesn't|did not|didn't|do not|don't|will not|won't|would not|wouldn't|could not|couldn't|never) (ever )?(lose|loses|lost|losing)\b",
+    r"|(\bnot|n't|\bnever|\bwithout) (cause|causes|caused|causing|lead to|leads to|led to|leading to|result in|results in|resulted in|resulting in|risk|risks|risking|mean|means|meant|involve|involves|involved|involving) (any )?((funds?|money|coins?|sats?|bitcoins?|balances?)[ -]?)?(loss|losses)\b",
+    r"|\bwithout (any )?((funds?|money|coins?|sats?|bitcoins?|balances?)[ -]?)?(loss|losses|losing)\b",
+    r"|\b(no|without) (lasting |permanent |long-term |long-lasting |real |further |any )?(damage|damages)\b",
+    r"|\b(no|without) (lasting|permanent|long-term|long-lasting) (harm|effects?|impact|consequences?)\b",
+    // A node that comes back on its own: "restarts cleanly", "recovers on its
+    // own", "restarts without a hitch", "comes back once the attacker
+    // disconnects" or "after a crash", "a clean restart", "back to normal",
+    // "is back online" and "the outage is temporary".
+    r"|\b(restarts?|restarted|restarting|reboots?|rebooted|rebooting|recovers?|recovered|recovering|resumes?|resumed|resuming|reconnects?|reconnected|reconnecting|heals?|healed|healing|(comes?|came|coming) back( up| online)?|(starts?|started|runs?|ran|works?|worked) again)( again)? (cleanly|fine|ok|okay|on (its|their) own|by (itself|themselves)|automatically|unharmed|undamaged|normally|without (a |any )?(harm|damage|help|intervention|action|hitch|issues?|problems?|trouble|loss|losing))\b",
+    r"|\b(restarts?|restarted|reboots?|rebooted|recovers?|recovered|resumes?|resumed|(comes?|came) back( up| online)?|(starts?|started|runs?|ran|works?|worked) again)( cleanly)? (once|when|after|as soon as) (the |that |an? )?(attackers?|attacks?|peers?|traffic|flood|crash|crashes|outage|panic)\b",
+    r"|\b(clean|automatic) (restarts?|recovery|reboots?)\b",
+    r"|\bself-(heals?|healing|recovers?|recovering)\b",
+    r"|\bback to normal\b",
+    r"|\b(is|are|will be) back (up|online)\b",
+    r"|\b(is|are|was|were|stays?|remains?) (only |just |merely )?(temporary|transient|short-lived)\b",
+);
+/// How a report names its source: the sentence opens with one of these, and
+/// only its first clause is the source's (up to a comma, semicolon, colon or
+/// bracket). Everything else is Guard Dog's own voice, so a source named later
+/// ("..., the vendor says"), by name ("Lightning Labs says") or after an
+/// opener ("According to the vendor, ...") does not count.
+const ATTRIBUTION: &str = r"(?i)^the (project|vendor|maintainers?|release notes|advisory|cited report) (says|said|reports|reported|states|stated|describes|described|writes|wrote|notes|noted|confirms|confirmed) ";
+/// What the judge says about a text that says, in Guard Dog's own voice, that
+/// no money is lost or that a node comes back on its own.
+const LOSS_OR_RECOVERY_LABEL: &str = "says no money is or was lost, or that a node comes back on its own, without naming its source; Guard Dog never says so itself";
 
 /// Words for secrets and credentials. A step or question names one only where
 /// `SECRETS_NAMED` allows it for that advisory. Most match as the start of a
@@ -859,6 +907,8 @@ const LINK: &str = "a link (links belong in references)";
 // Each pattern is compiled once; the checks run it over every text many times.
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(REFUSED_PHRASES).unwrap());
 static ASSURES: LazyLock<Regex> = LazyLock::new(|| Regex::new(ASSURANCE).unwrap());
+static NO_LOSS: LazyLock<Regex> = LazyLock::new(|| Regex::new(LOSS_OR_RECOVERY).unwrap());
+static ATTRIBUTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(ATTRIBUTION).unwrap());
 static SECRETS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     SECRET_TERMS
         .iter()
@@ -2153,10 +2203,30 @@ fn seed_origin_problems(entry: &Value) -> Vec<String> {
     problems
 }
 
+/// Whether `text` says in Guard Dog's own voice that no money is or was lost,
+/// or that a node comes back on its own (see `LOSS_OR_RECOVERY`). In a
+/// sentence that opens with `ATTRIBUTION`, only what follows its first
+/// clause is read. Links are left out.
+fn claims_no_loss_or_recovery(text: &str) -> bool {
+    let text = LINKS.replace_all(text, " a link ");
+    sentences(&text).into_iter().any(|sentence| {
+        let own_voice = if ATTRIBUTED.is_match(sentence) {
+            sentence
+                .find([',', ';', ':', '('])
+                .map_or("", |at| &sentence[at..])
+        } else {
+            sentence
+        };
+        NO_LOSS.is_match(own_voice)
+    })
+}
+
 /// Every operator-facing text that claims safety, or that nothing is at risk
-/// or needs doing (see `ASSURANCE`): the texts `all_texts` lists, and each
-/// corpus record's details, which `REVIEWED_TEXT` pins as operator-facing
-/// too. Links are left out; only cited-source fields may carry one.
+/// or needs doing (see `ASSURANCE`), and every one that says in Guard Dog's
+/// own voice that no money is lost or that a node comes back on its own (see
+/// `LOSS_OR_RECOVERY`): the texts `all_texts` lists, and each corpus record's
+/// details, which `REVIEWED_TEXT` pins as operator-facing too. Links are left
+/// out; only cited-source fields may carry one.
 fn assurance_problems(
     feed: &Value,
     index: &Value,
@@ -2168,11 +2238,16 @@ fn assurance_problems(
             texts.push((id.as_str(), "corpus details".to_owned(), details));
         }
     }
-    texts
-        .into_iter()
-        .filter(|(_, _, text)| ASSURES.is_match(&LINKS.replace_all(text, " a link ")))
-        .map(|(id, place, _)| format!("{id} {place}: {ASSURANCE_LABEL}"))
-        .collect()
+    let mut problems = Vec::new();
+    for (id, place, text) in texts {
+        if ASSURES.is_match(&LINKS.replace_all(text, " a link ")) {
+            problems.push(format!("{id} {place}: {ASSURANCE_LABEL}"));
+        }
+        if claims_no_loss_or_recovery(text) {
+            problems.push(format!("{id} {place}: {LOSS_OR_RECOVERY_LABEL}"));
+        }
+    }
+    problems
 }
 
 /// The second line, whole: every problem with the kept list and the money
@@ -4327,6 +4402,249 @@ fn no_operator_text_claims_safety_or_that_nothing_is_at_risk() {
         assert!(
             !ASSURES.is_match(text),
             "a statement of risk refused: {case}"
+        );
+    }
+}
+
+#[test]
+fn only_a_report_says_no_money_was_lost_or_a_node_recovers() {
+    let feed = load_feed();
+    let index = load_index();
+    let corpus = corpus();
+    let problems = assurance_problems(&feed, &index, &corpus);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let refused = |problems: Vec<String>, needle: &str, case: &str| {
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {case}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    // The brontide and DNS details' old sentences, and other ways to say in
+    // Guard Dog's own voice that no money is lost or that a node comes back on
+    // its own, each added as a step. A source named after an opener, at the
+    // end, by name, or before a later clause does not make it a report.
+    let old_brontide = "No channel is needed, there is no fund loss, and the node restarts cleanly once the attacker disconnects.";
+    for (case, step) in [
+        ("the old brontide sentence", old_brontide),
+        ("no fund loss", "There is no fund loss."),
+        ("no loss of funds", "There is no loss of funds."),
+        ("no funds are lost", "No funds are lost."),
+        ("no funds were ever lost", "No funds were ever lost."),
+        ("no sats lost", "No sats lost."),
+        ("not a single sat", "Not a single sat was lost."),
+        ("none of the funds", "None of the funds were lost."),
+        ("funds not lost", "Your funds were not lost."),
+        ("funds stay put", "Your funds stay in your wallet."),
+        ("no damage", "There is no damage to the wallet."),
+        ("nothing is lost", "Nothing is lost."),
+        ("loses no funds", "The node loses no funds."),
+        ("nobody lost money", "Nobody lost money."),
+        ("users did not lose funds", "Users did not lose funds."),
+        (
+            "no fund loss follows",
+            "The crash does not lead to fund loss.",
+        ),
+        (
+            "without loss of funds",
+            "The node restarts without any loss of funds.",
+        ),
+        ("the old DNS sentence", "The node restarts cleanly."),
+        ("recovers on its own", "LND recovers on its own."),
+        ("comes back by itself", "LND comes back up by itself."),
+        ("restarts automatically", "The node restarts automatically."),
+        ("without a hitch", "LND restarts without a hitch."),
+        (
+            "restarts once the attacker leaves",
+            "The node restarts once the attacker disconnects.",
+        ),
+        ("back after a crash", "LND comes back up after a crash."),
+        ("a clean restart", "A clean restart follows."),
+        (
+            "back to normal",
+            "Once the peer disconnects, everything is back to normal.",
+        ),
+        (
+            "back online",
+            "The node is back online once the peer leaves.",
+        ),
+        ("no lasting damage", "There is no lasting damage."),
+        ("only temporary", "The outage is only temporary."),
+        (
+            "a source after an opener",
+            "According to the vendor, the node restarts cleanly.",
+        ),
+        (
+            "a source named last",
+            "The node restarts cleanly, the vendor says.",
+        ),
+        (
+            "a source by name",
+            "Lightning Labs says the node restarts cleanly.",
+        ),
+        (
+            "Guard Dog as the source",
+            "Guard Dog says the node restarts cleanly.",
+        ),
+        (
+            "a claim after the source's clause",
+            "The project says no funds were lost; the node restarts cleanly.",
+        ),
+    ] {
+        let (broken, number) = with_step(&feed, GOSSIP, step);
+        refused(
+            assurance_problems(&broken, &index, &corpus),
+            &format!("{GOSSIP} step {number}: {LOSS_OR_RECOVERY_LABEL}"),
+            case,
+        );
+    }
+    // The same in every other place an operator reads: a question, a note, an
+    // inclusion reason, and a corpus record's step, summary and details. The
+    // severity reason is brontide's own with its source taken away.
+    let mut broken = feed.clone();
+    entry_mut(&mut broken, LND_ONION)["questions"][0]["question"] =
+        json!("Does LND come back on its own after the crash?");
+    refused(
+        assurance_problems(&broken, &index, &corpus),
+        &format!("{LND_ONION} question 1: {LOSS_OR_RECOVERY_LABEL}"),
+        "a question",
+    );
+    let mut broken = feed.clone();
+    entry_mut(&mut broken, BRONTIDE)["severity"]["reason"] = json!(
+        "A connected peer can run the node out of memory and take it offline. It restarts cleanly once that peer disconnects."
+    );
+    refused(
+        assurance_problems(&broken, &index, &corpus),
+        &format!("{BRONTIDE} severity reason: {LOSS_OR_RECOVERY_LABEL}"),
+        "a severity reason",
+    );
+    let mut broken = index.clone();
+    entry_mut(&mut broken, "CVE-2025-46598")["inclusion_reason"] =
+        json!("The CPU slowdown causes no fund loss.");
+    refused(
+        assurance_problems(&feed, &broken, &corpus),
+        &format!("CVE-2025-46598 inclusion reason: {LOSS_OR_RECOVERY_LABEL}"),
+        "an inclusion reason",
+    );
+    let broken = with_corpus_step(&corpus, DNS, "If the node stops, it restarts cleanly.");
+    let number = corpus_steps(&broken[DNS]).len();
+    refused(
+        assurance_problems(&feed, &index, &broken),
+        &format!("{DNS} corpus playbook step {number}: {LOSS_OR_RECOVERY_LABEL}"),
+        "a corpus step",
+    );
+    for (field, place) in [("summary", "corpus summary"), ("details", "corpus details")] {
+        let mut broken = corpus.clone();
+        broken.get_mut(DNS).unwrap()[field] =
+            json!("LND: a malformed DNS reply can stop the node. There is no fund loss.");
+        refused(
+            assurance_problems(&feed, &index, &broken),
+            &format!("{DNS} {place}: {LOSS_OR_RECOVERY_LABEL}"),
+            place,
+        );
+    }
+    let mut broken = corpus.clone();
+    let details = broken[BRONTIDE]["details"].as_str().unwrap().to_owned();
+    broken.get_mut(BRONTIDE).unwrap()["details"] = json!(format!("{details} {old_brontide}"));
+    refused(
+        assurance_problems(&feed, &index, &broken),
+        &format!("{BRONTIDE} corpus details: {LOSS_OR_RECOVERY_LABEL}"),
+        "the old brontide details",
+    );
+    // A source does not clear the older forms.
+    let (broken, number) = with_step(&feed, GOSSIP, "The project says no funds are at risk.");
+    refused(
+        assurance_problems(&broken, &index, &corpus),
+        &format!("{GOSSIP} step {number}: {ASSURANCE_LABEL}"),
+        "an older form with a source",
+    );
+
+    let passes = |text: &str| !ASSURES.is_match(text) && !claims_no_loss_or_recovery(text);
+    // A report that opens by naming its source stays: the three the documents
+    // carry. Each one's claim with the source taken away is refused.
+    for (case, report, bare) in [
+        (
+            "the Fedimint report",
+            "The project says no federation was affected and no funds were lost.",
+            "No federation was affected and no funds were lost.",
+        ),
+        (
+            "the brontide report",
+            "The vendor says it restarts cleanly once that peer disconnects.",
+            "It restarts cleanly once that peer disconnects.",
+        ),
+        (
+            "the DNS report",
+            "The vendor describes a clean restart afterwards.",
+            "There is a clean restart afterwards.",
+        ),
+    ] {
+        assert!(passes(report), "a report refused: {case}");
+        assert!(
+            claims_no_loss_or_recovery(bare),
+            "not refused without its source: {case}"
+        );
+    }
+    // Losses stated, and restarts the operator makes, stay.
+    for (case, text) in [
+        (
+            "users lost funds",
+            "The project confirmed that attackers exploited this and that users lost funds.",
+        ),
+        (
+            "funds were stolen",
+            "Coinkite reports funds were stolen this way.",
+        ),
+        (
+            "could have lost funds",
+            "The release notes describe a way a gateway could have lost funds.",
+        ),
+        (
+            "can lose fees",
+            "Ride The Lightning operators using Eclair can lose routing fees.",
+        ),
+        (
+            "a stolen macaroon",
+            "Upgrading alone does not stop a macaroon that was already stolen from working.",
+        ),
+        (
+            "funds in the exposed wallet",
+            "Funds in LND's own on-chain wallet are part of the exposed node.",
+        ),
+        (
+            "damaged data",
+            "If the node has already shut down with damaged undo data, reindex it with a fixed version on a supported system; restarting alone does not help.",
+        ),
+        (
+            "restart to resume",
+            "If the node has crashed, restart it to resume service.",
+        ),
+        (
+            "restart to clear",
+            "If gossip stalls before you can upgrade, restart LND to clear it.",
+        ),
+        (
+            "a restart clears it",
+            "The node keeps running; a restart clears the stall, though a graceful shutdown may hang.",
+        ),
+        (
+            "until it restarts",
+            "An affected node can stop producing block templates until it restarts.",
+        ),
+        (
+            "restarting does not help",
+            "The node shuts down; restarting does not help and a reindex is needed.",
+        ),
+        (
+            "a temporary change",
+            "LND operators who use DNS peer bootstrapping need the fix or a temporary configuration change.",
+        ),
+        ("no channel needed", "No channel is needed."),
+    ] {
+        assert!(
+            passes(text),
+            "a statement of loss or an action refused: {case}"
         );
     }
 }
