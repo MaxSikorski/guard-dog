@@ -58,12 +58,12 @@
     },
     {
       "id": "CVE-2026-119757",
-      "inclusion_reason": "BTCPay deployments that use LND need immediate containment and a check for unauthorized activity.",
+      "inclusion_reason": "BTCPay deployments that use LND can have the node's macaroons stolen, and those give control of the node and its funds.",
       "source_checked": "2026-11-16"
     },
     {
       "id": "GHSA-wj92-jhwh-85j5",
-      "inclusion_reason": "Ride The Lightning operators using Eclair can incur unauthorized routing fees and changes to channel balances.",
+      "inclusion_reason": "Ride The Lightning operators using Eclair can lose routing fees and have channel balances shifted by an outsider.",
       "source_checked": "2026-11-16"
     },
     {
@@ -73,7 +73,7 @@
     },
     {
       "id": "x_alby-hub-2026-09-internet-exposed-takeover",
-      "inclusion_reason": "Self-hosted Alby Hub operators need to close internet access before upgrading an exposed management interface.",
+      "inclusion_reason": "Self-hosted Alby Hub operators whose management interface can be reached from the internet can lose the wallet's funds to a takeover.",
       "source_checked": "2026-11-16"
     },
     {
@@ -88,7 +88,7 @@
     },
     {
       "id": "x_coinkite-2026-07-coldcard-weak-seed-entropy",
-      "inclusion_reason": "Coldcard owners who use the device to secure node-related funds may need to replace a seed created on affected firmware.",
+      "inclusion_reason": "Coldcard owners who use the device to secure node-related funds may hold a seed created on affected firmware, which a firmware update does not repair.",
       "source_checked": "2026-11-16"
     },
     {
@@ -113,7 +113,7 @@
     },
     {
       "id": "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
-      "inclusion_reason": "Operators using LND invoice interceptors need to verify payment before releasing goods or credit.",
+      "inclusion_reason": "Operators using LND invoice interceptors can see a cancelled payment marked settled and release goods or credit for a payment that did not arrive.",
       "source_checked": "2026-11-16"
     }
   ]

@@ -663,12 +663,9 @@
       ],
       "playbook": [
         "Check the BTCPay Server version and whether an LND node is set up with it or connected to it.",
-        "If BTCPay Server runs a version before 2.4.2, including the 2.4.2 release candidates, and an LND node is set up with it or connected to it, take BTCPay Server offline now if you cannot upgrade right away.",
-        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory). In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead.",
-        "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, take this step while BTCPay Server is offline or once it reports 2.4.7 or newer, and never while an affected version is running. Rotate every LND macaroon now, before reconnecting anything, with your platform's or LND's own rotation procedure for its database backend; until then, treat any stolen macaroon as working.",
-        "Then connect BTCPay Server to LND again, once it reports 2.4.7 or newer, and reconnect any app that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus).",
-        "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
-        "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you."
+        "BTCPay Server before 2.4.2, including the 2.4.2 release candidates, is affected, and so is any LND node that was set up with it or connected to it while it ran one of those versions. Upgrading alone does not stop a macaroon that was already stolen from working.",
+        "This advisory involves your funds and credentials: read BTCPay Server's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory)."
       ]
     },
     {
@@ -717,9 +714,9 @@
       ],
       "playbook": [
         "Check the Ride The Lightning version and which Lightning node it connects to.",
-        "If you run 0.15.11 or older with Eclair, keep the Ride The Lightning backend off the public internet and limit it to trusted operators until you can upgrade.",
-        "Upgrade Ride The Lightning to 0.15.12 or newer, then check the node for rebalance payments you did not start.",
-        "The flaw works once the Eclair node has been loaded in Ride The Lightning since it last started, which happens whenever you use it, so a restart does not protect you."
+        "Ride The Lightning 0.15.11 and older is affected when it connects to Eclair. The flaw works whenever the Eclair node has been loaded in Ride The Lightning since it last started, which happens whenever you use it, so a restart does not protect you.",
+        "This advisory involves your funds: read Ride The Lightning's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade Ride The Lightning to 0.15.12 or newer."
       ]
     },
     {
@@ -843,11 +840,10 @@
         }
       ],
       "playbook": [
-        "If Alby Hub may be affected, first close internet access to its management interface on port 8080. With Docker, publish the port as 127.0.0.1:8080:8080 instead of 8080:8080; on a cloud server, limit the firewall rule for port 8080 to your own address.",
-        "If the management interface was exposed while running 1.7.0 through 1.18.5, treat the Hub as taken over: an app connection someone else added can keep spending without the unlock password, and closing port 8080 does not stop it. Revoke every app connection (NWC) in Alby Hub, following Alby's own instructions.",
-        "Then upgrade Alby Hub to 1.19.0 or newer.",
-        "If the Hub was taken over, change its unlock password after upgrading, following Alby's own instructions.",
-        "If the Hub was taken over, contact Alby's security team and check the wallet for payments you did not make."
+        "Check the Alby Hub version and whether its management interface can be reached from the internet, including through a proxy, tunnel or forwarded port.",
+        "Alby Hub 1.7.0 through 1.18.5 is affected when its management interface can be reached from the internet. If it was reachable while running one of those versions, the Hub may have been taken over: an app connection someone else added can keep spending without the unlock password, and neither closing port 8080 nor upgrading stops it.",
+        "This advisory involves your funds and credentials: read Alby's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade Alby Hub to 1.19.0 or newer."
       ]
     },
     {
@@ -1025,13 +1021,10 @@
         }
       ],
       "playbook": [
-        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you sign with today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
+        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you use today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
         "A seed built with at least 50 independent, private dice rolls is not at risk from this flaw alone. A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
-        "Do not change anything on the device until you have checked the old seed's backup, passphrase included, with Coinkite's own instructions.",
-        "Only then update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed.",
-        "An affected seed has to be replaced. Do not move funds or clear any seed until a new seed, made from fresh randomness on a hardware wallet with unaffected firmware and never derived from the old one, has a backup you have checked, passphrase included. Follow Coinkite's own instructions to move to a new seed.",
-        "Do not clear the old seed or destroy its backup until the funds are confirmed in the new wallet.",
-        "Do not treat the move as finished until no BTCPay Server store, exchange, mining pool or anything else can still pay to the old wallet."
+        "This advisory involves your seed: read Coinkite's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed."
       ]
     },
     {
@@ -1310,10 +1303,11 @@
         }
       ],
       "playbook": [
-        "If you rely on the tapd invoice interceptor or any other HtlcModifier client, do not release goods or credit on invoice state alone until you have upgraded: confirm the payment arrived in your balance.",
         "Check the versions: LND 0.18.4-beta and 0.18.5-beta, tapd 0.5.0 and older, and Lightning Terminal before 0.15.0-alpha are affected.",
+        "With the tapd invoice interceptor or any other HtlcModifier client in use, a cancelled payment can be marked settled, and an invoice marked settled before the upgrade may still show as settled after it.",
+        "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
         "Upgrade LND to 0.21.1-beta or newer (at least 0.19.0-beta fixes this advisory) and upgrade tapd to 0.5.1 or newer; both fixes are needed.",
-        "With Lightning Terminal, at least 0.15.0-alpha fixes this advisory, but no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory Guard Dog lists. Check which LND version your Lightning Terminal runs, and treat that LND as affected by those advisories until it is 0.21.1-beta or newer."
+        "With Lightning Terminal, at least 0.15.0-alpha fixes this advisory, but no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory Guard Dog lists. Check which LND version your Lightning Terminal runs, and treat that LND as affected by those advisories if it is older than 0.21.1-beta."
       ]
     }
   ]

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.9.2",
   "id": "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
-  "modified": "2026-11-16T00:00:00Z",
+  "modified": "2026-12-09T00:00:00Z",
   "published": "2026-09-21T00:00:00Z",
   "summary": "LND: a peer sending heavy message traffic can exhaust the node's memory",
   "details": "lnd's encrypted transport layer (Brontide) allocated a fresh buffer for every message written. A connected peer that drives a lot of traffic can use this to run the node out of memory, so the operating system kills it. No channel is needed, there is no fund loss, and the node restarts cleanly once the attacker disconnects. Fixed in 0.20.0-beta (released 2025-11-20) and not backported to 0.19, which reached end of life on 2026-06-05. Disclosed 2026-09-21, tier T3; no CVE listed.",
@@ -57,7 +57,7 @@
       "playbook": [
         "Check the LND version.",
         "If it is older than 0.20.0-beta, update to the current maintained release (0.19 gets no backport).",
-        "If LND keeps getting killed for running out of memory, look in the logs for a peer sending heavy traffic and disconnect it (lncli disconnect)."
+        "If LND keeps getting killed for running out of memory, look in the logs for the peer behind the heavy traffic and disconnect it (lncli disconnect)."
       ],
       "source_checked": "2026-11-16"
     },

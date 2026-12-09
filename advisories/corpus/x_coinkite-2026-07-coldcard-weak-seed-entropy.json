@@ -163,10 +163,10 @@
       ],
       "conditions_format": "draft format, finalized in Phase 2.2",
       "playbook": [
-        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you sign with today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
+        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you use today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
         "A seed built with at least 50 independent, private dice rolls is not at risk from this flaw alone. A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
-        "Do not change anything on the device until you have checked the old seed's backup, passphrase included, with Coinkite's own instructions. Then update the firmware to the fixed version for your model and track.",
-        "An affected seed has to be replaced. Do not move funds or clear any seed until a new seed, made from fresh randomness on a hardware wallet with unaffected firmware and never derived from the old one, has a backup you have checked, passphrase included. Follow Coinkite's own instructions to move to a new seed. Do not clear the old seed or destroy its backup until the funds are confirmed in the new wallet. Do not treat the move as finished until no BTCPay Server store, exchange, mining pool or anything else can still pay to the old wallet."
+        "This advisory involves your seed: read Coinkite's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Update the device's firmware to the fixed version for your model and track."
       ],
       "source_checked": "2026-11-16"
     },

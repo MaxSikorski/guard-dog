@@ -1,7 +1,7 @@
 {
   "schema_version": "1.9.2",
   "id": "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
-  "modified": "2026-11-16T00:00:00Z",
+  "modified": "2026-12-09T00:00:00Z",
   "published": "2026-09-21T00:00:00Z",
   "summary": "LND with Taproot Assets: an invoice can show as paid after its payment was actually sent back",
   "details": "A Lightning Terminal node running tapd with the invoice HTLC interceptor enabled could record an invoice as settled even though the payment had been cancelled back to the sender. Two faults combine: tapd treated any payment carrying custom wire records as an asset payment, and lnd cancelled the payment on the wire but still marked the invoice settled in its database. Software or an operator reading the invoice state could release goods against money that never arrived; the sender's funds were not at risk. The lnd part affects any client of the HtlcModifier RPC on lnd 0.18.4 and 0.18.5. Fixed in lnd 0.19.0-beta and tapd 0.5.1; both fixes are needed, and Lightning Terminal 0.15.0-alpha is the first release that bundles both (0.14.0-alpha bundles tapd 0.5.0 and lnd 0.18.4-beta). The advisory item is dated 2026-09-21 and rated T1; no CVE listed.",
@@ -105,8 +105,9 @@
       "conditions_format": "draft format, finalized in Phase 2.2",
       "playbook": [
         "Check whether you run Lightning Terminal or tapd with the invoice interceptor, or any program that uses lnd's HtlcModifier RPC, and the lnd and tapd versions.",
-        "Update lnd to 0.19.0-beta or later and tapd to 0.5.1 or later (both are needed); with Lightning Terminal, update to 0.15.0-alpha or later, which bundles both.",
-        "Until then, do not release goods or credit based only on invoice state; confirm the payment arrived in your balance."
+        "With the tapd invoice interceptor or any other HtlcModifier client in use, a cancelled payment can be marked settled, and an invoice marked settled before the upgrade may still show as settled after it.",
+        "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Update lnd to 0.19.0-beta or later and tapd to 0.5.1 or later (both are needed); with Lightning Terminal, update to 0.15.0-alpha or later, which bundles both."
       ],
       "source_checked": "2026-11-16"
     },
