@@ -7,7 +7,7 @@ lab/up.sh     # start from cold, fund and open a Lightning channel, print a summ
 lab/down.sh   # remove both projects' containers, networks, volumes and lab/.data
 ```
 
-You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.sh` refuses to start a second one.
+You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time: `up.sh` refuses to start while either lab has anything left, even stopped containers, a network or a volume (`lab/down.sh` removes both).
 
 ## What `up.sh` does
 
@@ -25,7 +25,7 @@ You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.
    - LND with no macaroon: `GET /v1/state` returns a state.
    - LND with the `info:read` macaroon: `GET /v2/versioner/version` returns the manifest's version, and `GET /v1/balance/blockchain` is refused with a permission error.
    - `clnrest` with the rune: `POST /v1/getinfo` returns the manifest's version, and `POST /v1/listfunds` is refused.
-   - The seven raw reply bodies are saved byte for byte in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. Each `.head.toml` records the HTTP status and the validated Content-Type. The separate `bitcoind/challenge.head.toml` also records the verified WWW-Authenticate header. `fixtures/lab-recorded/replies/` holds the current lab recording, and `fixtures/lab-old-recorded/` the old lab's (see "Old lab" below).
+   - The seven raw reply bodies are saved byte for byte in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. Each body must be one JSON object (and bitcoind's `getblockchaininfo` say `regtest`, LND's state be one the catalog knows). Each `.head.toml` records the HTTP status and the validated Content-Type. The separate `bitcoind/challenge.head.toml` also records the verified WWW-Authenticate header. `fixtures/lab-recorded/replies/` holds the current lab recording, and `fixtures/lab-old-recorded/` the old lab's (see "Old lab" below).
 7. Reads each service's version from the service itself and checks it against the version its pinned image is labelled with.
 8. Writes `lab/.data/manifest.toml` (`manifest-old.toml` with `--old`) in Judge A's format: the services and versions that are really there, plus the containers' arch, block storage and exposure, read-only from `docker inspect`.
 9. Prints a summary. If the whole start takes over 5 minutes, that counts as a failure (exit 4). If a step fails before all three chain checks pass, or you press Ctrl-C before all three chain checks pass, the lab removes itself. A later failure leaves the lab running so you can look; `lab/down.sh` cleans up. `lab/up.sh` and `lab/down.sh` share a lock (`lab/.lock`, which names the process holding it), so two can never run at once. A lock is never taken over automatically, even one left by a crash: once you have checked that no lab script is running, `lab/down.sh --unlock` removes it. Both scripts share `lab/lib.sh` for the lock and the teardown.

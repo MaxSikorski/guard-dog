@@ -125,8 +125,12 @@ lab_lock || fail "could not take the lab lock"
 LOCK_OWNED=1
 for tool in docker jq openssl xxd; do command -v "$tool" >/dev/null || fail "$tool is not installed"; done
 docker compose version >/dev/null 2>&1 || fail "docker compose (v2) is not available"
-project_containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" || fail "could not list $PROJECT containers"
-[ -z "$project_containers" ] || fail "$PROJECT has containers; run lab/down.sh first"
+# Neither lab may have anything left, even stopped: both share the lab subnet and
+# lab/.data, which step 2 replaces.
+for other in gd-lab gd-lab-old; do
+  left="$(lab_project_resources "$other")" || fail "could not list the $other containers, networks and volumes"
+  [ -z "$left" ] || fail "$other still has containers, networks or volumes; run lab/down.sh first"
+done
 running_lab="$(docker ps -q --filter label=org.guard-dog.lab.service)" || fail "could not check for another lab"
 [ -z "$running_lab" ] || fail "another Guard Dog lab container is running; only one lab at a time"
 
@@ -283,7 +287,8 @@ record() {
   [[ $svc =~ ^[a-z]+$ ]] && [[ $name =~ ^[a-z0-9-]+$ ]] || fail "unexpected reply name"
   check_recordable "$HTTP_BODY" "the $svc $name reply"
   check_content_type
-  printf '%s' "$HTTP_BODY" | jq -e . >/dev/null || fail "the $svc $name reply is not JSON"
+  # Exactly one JSON object, as the offline judge reads it (jq alone would take `{}{}`).
+  printf '%s' "$HTTP_BODY" | jq -se 'length == 1 and (.[0] | type) == "object"' >/dev/null || fail "the $svc $name reply is not one JSON object"
   mkdir -p "$REPLIES/$svc"
   printf '%s' "$HTTP_BODY" > "$REPLIES/$svc/$name.json"
   printf 'status = %s\ncontent_type = "%s"\n' "$HTTP_STATUS" "$HTTP_CTYPE" > "$REPLIES/$svc/$name.head.toml"
@@ -308,6 +313,7 @@ btc_rpc() {
 btc_rpc getnetworkinfo
 record bitcoind getnetworkinfo
 btc_rpc getblockchaininfo
+printf '%s' "$HTTP_BODY" | jq -e '.result.chain == "regtest"' >/dev/null || fail "bitcoind getblockchaininfo over HTTP is not on regtest"
 record bitcoind getblockchaininfo
 
 # The two REST certificates (certificates only), and the pins taken from them.
@@ -328,7 +334,8 @@ wrong_pin clnrest --insecure --pinnedpubkey "$LND_PIN" https://cln:3010/v1/getin
 # LND, no macaroon: the pinned certificate plus a state reply identify it.
 call --insecure --pinnedpubkey "$LND_PIN" https://lnd:8080/v1/state </dev/null
 [ "$HTTP_STATUS" = 200 ] || fail "LND's REST /v1/state answered HTTP $HTTP_STATUS, not 200"
-printf '%s' "$HTTP_BODY" | jq -e '.state | type == "string"' >/dev/null || fail "LND's /v1/state reply has no state"
+# Only the states catalog/lnd.toml identifies LND by.
+printf '%s' "$HTTP_BODY" | jq -e '.state | IN("NON_EXISTING", "LOCKED", "UNLOCKED", "RPC_ACTIVE", "SERVER_ACTIVE", "WAITING_TO_START")' >/dev/null || fail "LND's /v1/state reply has no state LND reports"
 record lnd state
 # LND, info:read macaroon: the versioner reads, the balance is refused.
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/version < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
@@ -336,7 +343,7 @@ call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v2/versioner/ve
 LND_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "LND's REST versioner reply has no version"
 LND_REST_VER="$(plain "$LND_REST_RAW")"
 LND_WANT="$(label lnd expected-version)" || fail "could not read LND's expected version"
-[ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner says '$LND_REST_VER', not the pinned image's version"
+[ "$LND_REST_VER" = "$LND_WANT" ] || fail "LND's REST versioner reports a version other than its pinned image's label"
 record lnd versioner-version
 call --insecure --pinnedpubkey "$LND_PIN" -H @- https://lnd:8080/v1/balance/blockchain < <(printf 'Grpc-Metadata-macaroon: %s\n' "$MAC_HEX")
 case $HTTP_STATUS in 403 | 500) ;; *) fail "the info:read macaroon was not refused the blockchain balance over REST (HTTP $HTTP_STATUS)" ;; esac
@@ -349,7 +356,7 @@ case $HTTP_STATUS in 200 | 201) ;; *) fail "the getinfo rune could not call clnr
 CLN_REST_RAW="$(printf '%s' "$HTTP_BODY" | jq -er .version)" || fail "clnrest getinfo reply has no version"
 CLN_REST_VER="$(plain "$CLN_REST_RAW")"
 CLN_WANT="$(label cln expected-version)" || fail "could not read Core Lightning's expected version"
-[ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest says '$CLN_REST_VER', not the pinned image's version"
+[ "${CLN_REST_VER#v}" = "$CLN_WANT" ] || fail "clnrest getinfo reports a version other than its pinned image's label"
 record cln getinfo
 call -H 'Content-Type: application/json' --data '{}' --insecure --pinnedpubkey "$CLN_PIN" -H @- https://cln:3010/v1/listfunds < <(printf 'Rune: %s\n' "$RUNE")
 case $HTTP_STATUS in 2*) fail "the getinfo rune was allowed clnrest listfunds" ;; esac
@@ -381,7 +388,8 @@ NUT_VER="${NUT_RAW#Nutshell/}"
 for pair in "bitcoind:$BTC_VER" "lnd:$LND_VER" "cln:$CLN_VER" "strfry:$STRFRY_VER" "nutshell:$NUT_VER"; do
   svc="${pair%%:*}" got="${pair#*:}"
   want="$(label "$svc" expected-version)"
-  [ "$got" = "$want" ] || fail "$svc reports version '$got' but its pinned image is labelled '$want'"
+  # Never print what the service said: name the service and the condition.
+  [ "$got" = "$want" ] || fail "$svc reports a version other than its pinned image's label"
 done
 step "versions match the pinned images"
 

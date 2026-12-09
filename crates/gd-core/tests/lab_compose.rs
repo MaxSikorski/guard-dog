@@ -1821,6 +1821,7 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
             problems.push(format!("lib.sh contains {banned:?}"));
         }
     }
+    problems.extend(script_project_problems(&up, &down, &lib));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1845,6 +1846,206 @@ fn lab_scripts_stay_on_the_lab_project_and_regtest() {
         }
     }
     assert!(problems.is_empty(), "problems:\n{}", problems.join("\n"));
+}
+
+/// The reviewed argument parsing of `up.sh`: no argument is the current lab,
+/// `--old` the old lab, anything else exit 2.
+fn up_sh_arguments() -> String {
+    let description = RECORDINGS[1].2;
+    format!(
+        "  0:) ;;\n  1:--old)\n    PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml\n    DESCRIPTION=\"{description}\"\n    if [ ! -f \"$LAB_DIR/$COMPOSE\" ]; then\n      echo \"lab/up.sh: $COMPOSE is missing; the old lab needs its reviewed image pins\" >&2\n      exit 1\n    fi\n    ;;\n  *) echo \"usage: lab/up.sh [--old]\" >&2; exit 2 ;;"
+    )
+}
+
+/// The reviewed argument parsing of `down.sh`: no argument, or `--unlock`.
+const DOWN_SH_ARGUMENTS: &str = "  0:) ;;\n  1:--unlock) lab_force_unlock; exit $? ;;\n  *) echo \"usage: lab/down.sh [--unlock]\" >&2; exit 2 ;;";
+
+/// Exactly two projects, `gd-lab` and `gd-lab-old`, and `--old` is the only
+/// flag `up.sh` takes: each script's one argument `case` is exactly the
+/// reviewed block, `PROJECT` is set only on the two reviewed lines, the project
+/// names appear only on the reviewed lines below, and every `compose -p` and
+/// project filter takes `$PROJECT` or `$project` (looped over the two names,
+/// or allowlisted in `lab_teardown`), never a name of its own.
+fn script_project_problems(up: &str, down: &str, lib: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let lines_with = |text: &str, needle: &str| -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    };
+    let case = "case \"$#:${1-}\" in\n";
+    for (name, text, arms) in [
+        ("up.sh", up, up_sh_arguments()),
+        ("down.sh", down, DOWN_SH_ARGUMENTS.to_owned()),
+    ] {
+        let block = text
+            .split_once(case)
+            .and_then(|(_, rest)| rest.split_once("\nesac\n"))
+            .map(|(block, _)| block);
+        if text.matches(case).count() != 1 || block != Some(arms.as_str()) {
+            problems.push(format!(
+                "{name}: the argument case is not exactly the reviewed one"
+            ));
+        }
+    }
+    if lines_with(up, "PROJECT=")
+        != [
+            "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+            "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+        ]
+    {
+        problems
+            .push("up.sh: PROJECT is set somewhere other than the two reviewed lines".to_owned());
+    }
+    for (name, text, names) in [
+        (
+            "up.sh",
+            up,
+            &[
+                "PROJECT=gd-lab COMPOSE=compose.yml MANIFEST=manifest.toml",
+                "PROJECT=gd-lab-old COMPOSE=compose.old.yml MANIFEST=manifest-old.toml",
+                "for other in gd-lab gd-lab-old; do",
+            ][..],
+        ),
+        (
+            "down.sh",
+            down,
+            &[
+                "for project in gd-lab gd-lab-old; do",
+                "echo \"gd-lab and gd-lab-old removed: 0 containers, 0 networks, 0 volumes, lab/.data deleted\"",
+            ][..],
+        ),
+        ("lib.sh", lib, &["gd-lab | gd-lab-old) ;;"][..]),
+    ] {
+        if lines_with(text, "gd-lab") != names {
+            problems.push(format!(
+                "{name}: the lab project names appear on other lines than {names:?}"
+            ));
+        }
+        for banned in ["--project-name", "COMPOSE_PROJECT_NAME"] {
+            if text.contains(banned) {
+                problems.push(format!("{name} contains {banned:?}"));
+            }
+        }
+        for marker in ["compose -p ", "compose.project="] {
+            for (at, _) in text.match_indices(marker) {
+                let rest = text[at + marker.len()..].trim_start_matches('"');
+                let var = ["$PROJECT", "$project"]
+                    .iter()
+                    .find(|v| rest.starts_with(**v));
+                let ends = var.is_some_and(|v| {
+                    !rest[v.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if !ends {
+                    problems.push(format!(
+                        "{name}: {marker:?} takes something other than $PROJECT or $project"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// The exact project and flag checks catch each widening edit.
+#[test]
+fn every_extra_project_or_flag_is_caught() {
+    let (up, down, lib) = (read("lab/up.sh"), read("lab/down.sh"), read("lab/lib.sh"));
+    assert_eq!(
+        script_project_problems(&up, &down, &lib),
+        Vec::<String>::new()
+    );
+    let cases: [(&str, &str, &str, &str); 10] = [
+        (
+            "up.sh",
+            "  *) echo \"usage: lab/up.sh [--old]\"",
+            "  1:--keep) PROJECT=gd-lab-keep COMPOSE=compose.yml MANIFEST=manifest.toml ;;\n  *) echo \"usage: lab/up.sh [--old]\"",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "  1:--old)\n",
+            "  1:--old|1:--older)\n",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "  *) echo \"usage: lab/up.sh [--old]\"",
+            "  [1]:--x) COMPOSE=other.yml ;;\n  *) echo \"usage: lab/up.sh [--old]\"",
+            "up.sh: the argument case is not exactly",
+        ),
+        (
+            "up.sh",
+            "# shellcheck source=lab/lib.sh\n",
+            "PROJECT=other\n# shellcheck source=lab/lib.sh\n",
+            "up.sh: PROJECT is set somewhere other",
+        ),
+        (
+            "lib.sh",
+            "gd-lab | gd-lab-old) ;;",
+            "gd-lab | gd-lab-old | gd-lab-keep) ;;",
+            "lib.sh: the lab project names",
+        ),
+        (
+            "down.sh",
+            "for project in gd-lab gd-lab-old; do",
+            "for project in gd-lab gd-lab-old gd-lab-keep; do",
+            "down.sh: the lab project names",
+        ),
+        (
+            "lib.sh",
+            "docker compose -p \"$project\" down",
+            "docker compose -p other down",
+            "lib.sh: \"compose -p \" takes something other",
+        ),
+        (
+            "up.sh",
+            "compose -p \"$PROJECT\" -f",
+            "compose -p \"$PROJECTX\" -f",
+            "up.sh: \"compose -p \" takes something other",
+        ),
+        (
+            "lib.sh",
+            "compose.project=$project\"",
+            "compose.project=other\"",
+            "lib.sh: \"compose.project=\" takes something other",
+        ),
+        (
+            "down.sh",
+            "lab_teardown \"$project\"",
+            "COMPOSE_PROJECT_NAME=x lab_teardown \"$project\"",
+            "down.sh contains \"COMPOSE_PROJECT_NAME\"",
+        ),
+    ];
+    for (n, (script, from, to, want)) in cases.iter().enumerate() {
+        let edit = |text: &str, name: &str| {
+            if name == *script {
+                assert!(
+                    text.contains(from),
+                    "case {}: {script} has no {from:?}",
+                    n + 1
+                );
+                text.replacen(from, to, 1)
+            } else {
+                text.to_owned()
+            }
+        };
+        let problems = script_project_problems(
+            &edit(&up, "up.sh"),
+            &edit(&down, "down.sh"),
+            &edit(&lib, "lib.sh"),
+        );
+        assert!(
+            problems.iter().any(|p| p.contains(want)),
+            "case {}: expected {want:?}, got {problems:?}",
+            n + 1
+        );
+    }
 }
 
 /// A scratch copy of the lab scripts with fake `docker`, `jq` and `openssl`
@@ -2037,6 +2238,41 @@ esac
     assert!(bin.join("unrelated").is_file());
     assert!(!scratch.dir.join("lab/.data").exists());
     assert!(!scratch.lock().exists());
+}
+
+/// Starting either lab while the other is stopped but not removed (its
+/// containers, network or volumes still there) is refused before anything is
+/// touched: the other lab's `lab/.data` stays.
+#[cfg(unix)]
+#[test]
+fn up_sh_refuses_while_the_other_lab_is_left_over() {
+    for (args, other) in [(&["--old"][..], "gd-lab"), (&[][..], "gd-lab-old")] {
+        let scratch = Scratch::new("left-over", "exit 1");
+        fs::write(
+            scratch.dir.join("bin/docker"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  'ps -aq --filter label=com.docker.compose.project={other}') printf 'stopped\\n' ;;\nesac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        // `--old` needs its compose file to exist; nothing here reads it.
+        fs::write(scratch.dir.join("lab/compose.old.yml"), "").unwrap();
+        let data = scratch.dir.join("lab/.data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("manifest.toml"), "kept").unwrap();
+        let out = scratch.run_with("up.sh", args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "up.sh {args:?}: {err}");
+        assert!(
+            data.join("manifest.toml").is_file(),
+            "up.sh {args:?} removed lab/.data while {other} was left over"
+        );
+        assert!(
+            err.contains(other) && err.contains("lab/down.sh"),
+            "up.sh {args:?}: {err}"
+        );
+        assert!(!scratch.lock().exists());
+    }
 }
 
 fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
