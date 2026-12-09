@@ -62,8 +62,10 @@ const MAX_PLAYBOOK_STEPS: usize = 16;
 
 type Object = Map<String, Value>;
 
-/// Why a record was refused. It never quotes outside text raw.
-#[derive(Clone, Debug)]
+/// Why a record was refused. Its `Display` and `Debug` print a fixed code
+/// only, never record text or a caller's field name; the kept outside text is
+/// read through [`OsvError::diagnostic`], for local logs.
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum OsvError {
     /// The record is over [`MAX_RECORD_BYTES`].
@@ -119,22 +121,34 @@ impl OsvError {
     }
 }
 
+impl OsvError {
+    /// The outside text this error kept (the JSON reader's message, or a
+    /// duplicated key), for local logs only. Untrusted: escape it before showing
+    /// it, and never put it in a message.
+    pub fn diagnostic(&self) -> Option<&Untrusted<String>> {
+        match self {
+            Self::NotJson(text) | Self::DuplicateKey(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// The code alone, plus a too-large record's two sizes. Never a field name: a
+/// variant's `&'static str` can be built by any caller with any text.
 impl fmt::Display for OsvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.code())?;
-        match self {
-            Self::RecordTooLarge { bytes } => {
-                write!(f, ": {bytes} bytes, limit {MAX_RECORD_BYTES}")
-            }
-            Self::NotJson(why) => write!(f, ": {}", why.escape_for_terminal()),
-            Self::DuplicateKey(key) => write!(f, ": {}", key.escape_for_terminal()),
-            Self::MissingField(field)
-            | Self::WrongType(field)
-            | Self::BadTimestamp(field)
-            | Self::TooLong(field)
-            | Self::TooMany(field) => write!(f, ": {field}"),
-            _ => Ok(()),
+        if let Self::RecordTooLarge { bytes } = self {
+            write!(f, ": {bytes} bytes, limit {MAX_RECORD_BYTES}")?;
         }
+        Ok(())
+    }
+}
+
+/// Fixed text only: `OsvError(<code>)`.
+impl fmt::Debug for OsvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OsvError({})", self.code())
     }
 }
 
@@ -364,6 +378,67 @@ pub struct Scope {
     pub model: Option<Untrusted<String>>,
 }
 
+/// How a field was supplied in a corpus file, read before `null` is erased:
+/// left out, or present with this canonical JSON text (`null` and `[]`
+/// included). Compared with the reviewed rows (`pins.rs`); never printed.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(crate) enum Supplied {
+    /// The key is not in the object.
+    #[default]
+    Absent,
+    /// The key's value, as canonical JSON.
+    Present(String),
+}
+
+impl Supplied {
+    fn of(o: &Object, key: &str) -> Self {
+        o.get(key).map_or(Self::Absent, |v| {
+            Self::Present(crate::pins::canonical_json(v))
+        })
+    }
+
+    /// As an optional canonical text, the form rows are written in.
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Absent => None,
+            Self::Present(text) => Some(text),
+        }
+    }
+}
+
+/// Never the text: it is record text.
+impl fmt::Debug for Supplied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "Absent",
+            Self::Present(_) => "Present(<hidden>)",
+        })
+    }
+}
+
+/// The supplied forms of the entry fields the matcher reads (corpus files only).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EntrySupplied {
+    pub(crate) ecosystem: Supplied,
+    pub(crate) name: Supplied,
+    pub(crate) ranges: Supplied,
+    pub(crate) versions: Supplied,
+    pub(crate) platform: Supplied,
+    pub(crate) model: Supplied,
+}
+
+/// The supplied forms of the record-level keys the matcher reads (corpus files only).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecordSupplied {
+    pub(crate) id: Supplied,
+    pub(crate) schema_version: Supplied,
+    pub(crate) withdrawn: Supplied,
+    pub(crate) vendor_severity: Supplied,
+    pub(crate) vendor_severity_tier: Supplied,
+    pub(crate) vendor_severity_counts: Supplied,
+    pub(crate) withheld_by_vendor: Supplied,
+}
+
 /// One `affected` entry.
 #[derive(Clone, Debug)]
 pub struct AffectedEntry {
@@ -382,6 +457,28 @@ pub struct AffectedEntry {
     /// The entry's `database_specific`, kept whole (range notes and so on are
     /// prose and never override the events).
     pub extensions: Untrusted<Object>,
+    /// How the matcher's fields were supplied (corpus files only; empty otherwise).
+    pub(crate) supplied: EntrySupplied,
+}
+
+impl AffectedEntry {
+    /// Test accessor: how `field` (`ecosystem`, `name`, `ranges`, `versions`,
+    /// `platform` or `model`) was supplied in a corpus file: `None` when the key
+    /// was left out, else its canonical JSON. Unknown field names give `None`.
+    #[doc(hidden)]
+    pub fn __test_only_supplied(&self, field: &str) -> Option<String> {
+        let s = &self.supplied;
+        let form = match field {
+            "ecosystem" => &s.ecosystem,
+            "name" => &s.name,
+            "ranges" => &s.ranges,
+            "versions" => &s.versions,
+            "platform" => &s.platform,
+            "model" => &s.model,
+            _ => return None,
+        };
+        form.as_text().map(str::to_string)
+    }
 }
 
 /// Guard Dog's own curation, from `database_specific.guard_dog` and its
@@ -503,8 +600,9 @@ pub enum Source {
 }
 
 /// A refused record, with what is known about it so the caller can still raise
-/// a "possibly affected" question against the right product.
-#[derive(Clone, Debug)]
+/// a "possibly affected" question against the right product. Its `Display` and
+/// `Debug` print fixed text only; the id stays on the struct for local use.
+#[derive(Clone)]
 pub struct Refusal {
     /// Why it was refused.
     pub error: OsvError,
@@ -518,12 +616,28 @@ pub struct Refusal {
     pub packages_complete: bool,
 }
 
+/// The error's code only: an id is record text (its grammar admits any word).
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.id {
-            Some(id) => write!(f, "{} ({})", self.error, id.as_str()),
-            None => self.error.fmt(f),
-        }
+        self.error.fmt(f)
+    }
+}
+
+/// Fixed text only: the code, whether an id was read, and the package count.
+impl fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Refusal {{ error: {}, id: {}, packages: {}, packages_complete: {} }}",
+            self.error.code(),
+            if self.id.is_some() {
+                "present"
+            } else {
+                "absent"
+            },
+            self.packages.len(),
+            self.packages_complete
+        )
     }
 }
 
@@ -566,6 +680,8 @@ pub struct Advisory {
     pub extensions: Untrusted<Object>,
     /// Everything kept but not understood, in a stable order.
     pub gaps: Vec<Gap>,
+    /// How the matcher's record-level keys were supplied (corpus files only).
+    pub(crate) supplied: RecordSupplied,
 }
 
 impl Advisory {
@@ -573,6 +689,32 @@ impl Advisory {
     pub fn is_withdrawn(&self) -> bool {
         self.withdrawn.is_some()
     }
+
+    /// Test accessor: how a record-level key (`id`, `schema_version`,
+    /// `withdrawn`, `vendor_severity`, `vendor_severity_tier`,
+    /// `vendor_severity_counts` or `details_withheld_by_vendor`) was supplied in
+    /// a corpus file: `None` when left out, else its canonical JSON.
+    #[doc(hidden)]
+    pub fn __test_only_supplied(&self, field: &str) -> Option<String> {
+        let s = &self.supplied;
+        let form = match field {
+            "id" => &s.id,
+            "schema_version" => &s.schema_version,
+            "withdrawn" => &s.withdrawn,
+            "vendor_severity" => &s.vendor_severity,
+            "vendor_severity_tier" => &s.vendor_severity_tier,
+            "vendor_severity_counts" => &s.vendor_severity_counts,
+            "details_withheld_by_vendor" => &s.withheld_by_vendor,
+            _ => return None,
+        };
+        form.as_text().map(str::to_string)
+    }
+}
+
+/// Reads one entry object as a corpus entry with the intake's own reader, and
+/// nothing else: how `pins.rs` builds a record's reviewed entries from its rows.
+pub(crate) fn read_corpus_entry(value: &Value, at: &str) -> Result<AffectedEntry, OsvError> {
+    Reader::new(Source::GuardDogCorpus).entry(value, at)
 }
 
 /// Reads one OSV record of unknown origin ([`Source::External`]), returning
@@ -617,7 +759,8 @@ pub fn parse_advisory_from(bytes: &[u8], source: Source) -> Result<Advisory, Ref
 fn scan_packages(top: &Object) -> (Vec<PackageKey>, bool) {
     let mut complete = true;
     let mut keys = Vec::new();
-    match present(top, "affected") {
+    // `get`, not `present`: a supplied `null` is not the omitted list.
+    match top.get("affected") {
         None => {}
         Some(Value::Array(entries)) => {
             for entry in entries {
@@ -766,6 +909,21 @@ impl<'de> Visitor<'de> for Strict<'_> {
 
 fn present<'a>(o: &'a Object, key: &str) -> Option<&'a Value> {
     o.get(key).filter(|v| !v.is_null())
+}
+
+/// The root keys a gate reads (the matcher's `GATE_FIELDS`): a `null` there is
+/// recorded as an unreadable field before `present` erases it.
+const GATE_KEYS: [&str; 2] = ["schema_version", "database_specific"];
+
+/// A hard list supplied as `null` is malformed (the schema requires an array
+/// wherever the key is given), so the record is refused; an omitted key stays
+/// the empty list.
+fn refuse_null(o: &Object, key: &str, field: &'static str) -> Result<(), OsvError> {
+    if o.get(key).is_some_and(Value::is_null) {
+        Err(OsvError::WrongType(field))
+    } else {
+        Ok(())
+    }
 }
 
 fn string<'a>(v: &'a Value, field: &'static str, max: usize) -> Result<&'a str, OsvError> {
@@ -1044,6 +1202,13 @@ impl Reader {
             }
         };
         let db = self.soft_object(top, "database_specific", "");
+        // A gate key supplied as `null` is a wrong-typed value, not an omission
+        // (the schema types both and allows `null` for neither).
+        for key in GATE_KEYS {
+            if top.get(key).is_some_and(Value::is_null) {
+                self.gap(GapKind::UnreadableField, "", Some(key), None);
+            }
+        }
 
         if schema_version.is_some_and(|v| v != "1.9.2") {
             self.gap(
@@ -1070,7 +1235,21 @@ impl Reader {
         } else {
             Curation::default()
         };
+        let supplied = if self.corpus() {
+            RecordSupplied {
+                id: Supplied::of(top, "id"),
+                schema_version: Supplied::of(top, "schema_version"),
+                withdrawn: Supplied::of(top, "withdrawn"),
+                vendor_severity: Supplied::of(&db, "vendor_severity"),
+                vendor_severity_tier: Supplied::of(&db, "vendor_severity_tier"),
+                vendor_severity_counts: Supplied::of(&db, "vendor_severity_counts"),
+                withheld_by_vendor: Supplied::of(&db, "details_withheld_by_vendor"),
+            }
+        } else {
+            RecordSupplied::default()
+        };
 
+        refuse_null(top, "affected", "affected")?;
         let entries = items(top, "affected", "affected", MAX_AFFECTED)?;
         let mut affected = Vec::with_capacity(entries.len());
         for (i, entry) in entries.iter().enumerate() {
@@ -1097,6 +1276,7 @@ impl Reader {
             curation,
             extensions: Untrusted::new(db),
             gaps: self.gaps,
+            supplied,
         })
     }
 
@@ -1261,6 +1441,8 @@ impl Reader {
             Untrusted::new(v.clone())
         });
 
+        refuse_null(e, "ranges", "affected.ranges")?;
+        refuse_null(e, "versions", "affected.versions")?;
         let range_list = items(e, "ranges", "affected.ranges", MAX_RANGES_AND_EVENTS)?;
         let mut ranges = Vec::with_capacity(range_list.len());
         for (j, range) in range_list.iter().enumerate() {
@@ -1279,6 +1461,23 @@ impl Reader {
             self.gap(GapKind::NoRangeOrVersions, at, None, None);
         }
 
+        let supplied = if self.corpus() {
+            let package = e.get("package").and_then(Value::as_object);
+            let db = e.get("database_specific").and_then(Value::as_object);
+            let of = |o: Option<&Object>, key: &str| {
+                o.map_or(Supplied::Absent, |o| Supplied::of(o, key))
+            };
+            EntrySupplied {
+                ecosystem: of(package, "ecosystem"),
+                name: of(package, "name"),
+                ranges: Supplied::of(e, "ranges"),
+                versions: Supplied::of(e, "versions"),
+                platform: of(db, "platform"),
+                model: of(db, "model"),
+            }
+        } else {
+            EntrySupplied::default()
+        };
         let db_at = format!("{at}.database_specific");
         let db = self.soft_object(e, "database_specific", at);
         let mut scope = Scope::default();
@@ -1303,6 +1502,7 @@ impl Reader {
             ecosystem_specific,
             scope,
             extensions: Untrusted::new(db),
+            supplied,
         })
     }
 

@@ -25,13 +25,15 @@
 #![allow(missing_docs)]
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Untrusted;
 
 /// Bumped on any breaking change to these types; stored with every scan.
-pub const FACT_MODEL: u32 = 1;
+/// 2: a `Live` back end names the scan that read it (`Backend::Live { scan }`).
+pub const FACT_MODEL: u32 = 2;
 
 /// At most this many pieces of evidence per fact; more are dropped.
 pub const MAX_EVIDENCE: usize = 4;
@@ -311,6 +313,23 @@ pub enum UnknownReason {
     Unidentified,
 }
 
+impl UnknownReason {
+    /// Whether this reason records that two readings disagreed. The one reader
+    /// of "a disagreement", so a new reason must be classified here first.
+    pub fn records_disagreement(self) -> bool {
+        match self {
+            UnknownReason::Conflict => true,
+            UnknownReason::NotChecked
+            | UnknownReason::NoPermission
+            | UnknownReason::NoReply
+            | UnknownReason::Unparsable
+            | UnknownReason::NotSupportedHere
+            | UnknownReason::IncompleteCoverage
+            | UnknownReason::Unidentified => false,
+        }
+    }
+}
+
 /// What a service, host or setup is, and how sure the sensor was.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -369,7 +388,80 @@ pub enum Claim {
     },
 }
 
+/// "Neither records a disagreement nor says something unidentified answered":
+/// an unknown that may sit beside a witnessed absence.
+fn quiet(unknown: &Unknown) -> bool {
+    !unknown.reason.records_disagreement() && unknown.reason != UnknownReason::Unidentified
+}
+
+/// `Seen(_)`, or an unknown that [`quiet`] allows.
+fn seen_or_quiet<T>(observed: &Observed<T>) -> bool {
+    match observed {
+        Observed::Seen(_) => true,
+        Observed::Unknown(unknown) => quiet(unknown),
+    }
+}
+
+/// Only an unknown that [`quiet`] allows: a seen value says something was read there.
+fn quiet_unknown<T>(observed: &Observed<T>) -> bool {
+    match observed {
+        Observed::Seen(_) => false,
+        Observed::Unknown(unknown) => quiet(unknown),
+    }
+}
+
 impl Claim {
+    /// Whether this fact, on an instance, may sit beside a witnessed absence of
+    /// that instance (the matcher's `COMPATIBLE_WITH_ABSENCE`). Everything else
+    /// on the instance says it answered, so it blocks the absence. Fails
+    /// closed: a new claim fails to compile here until it is classified, and
+    /// the fallback, should one be needed, is `false`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn compatible_with_absence(&self) -> bool {
+        match self {
+            Claim::Service { state, version, .. } => {
+                let state_ok = match state {
+                    Observed::Seen(_) => true,
+                    Observed::Unknown(unknown) => quiet(unknown),
+                };
+                state_ok && quiet_unknown(version)
+            }
+            Claim::Setting { value, .. } => seen_or_quiet(value),
+            Claim::Exposure { reach, .. } => match reach {
+                Observed::Seen(Reach::NotListening) => true,
+                Observed::Seen(Reach::Localhost | Reach::Lan | Reach::Tunnel | Reach::Internet) => {
+                    false
+                }
+                Observed::Unknown(unknown) => quiet(unknown),
+            },
+            Claim::Chain(chain) => quiet_unknown(chain),
+            Claim::BlockStorage(kind) => quiet_unknown(kind),
+            Claim::Package {
+                presence, version, ..
+            } => quiet_unknown(presence) && quiet_unknown(version),
+            Claim::BlindSpot { what, .. } => match what {
+                BlindSpotKind::NotChecked
+                | BlindSpotKind::NoPermission
+                | BlindSpotKind::NoReply
+                | BlindSpotKind::StoredByNewerGuardDog
+                | BlindSpotKind::HistorySetAside
+                | BlindSpotKind::WrongSubject => true,
+                BlindSpotKind::MethodsDisagree
+                | BlindSpotKind::BetterMethodUnavailable
+                | BlindSpotKind::Unparsable
+                | BlindSpotKind::TooBig => false,
+            },
+            Claim::Host {
+                os_version,
+                kernel,
+                arch,
+                ..
+            } => seen_or_quiet(os_version) && seen_or_quiet(kernel) && seen_or_quiet(arch),
+            Claim::Platform { version, .. } => seen_or_quiet(version),
+            Claim::Unrecognized { .. } => false,
+        }
+    }
+
     /// The claim's family, as a stable lower-case word (the store's `kind`).
     pub fn kind(&self) -> &'static str {
         match self {
@@ -598,6 +690,25 @@ pub enum BlindSpotKind {
     WrongSubject,
 }
 
+impl BlindSpotKind {
+    /// Whether this note records that two detection methods disagreed. The one
+    /// reader of "a disagreement note", so a new kind must be classified here first.
+    pub fn records_disagreement(self) -> bool {
+        match self {
+            BlindSpotKind::MethodsDisagree => true,
+            BlindSpotKind::NotChecked
+            | BlindSpotKind::NoPermission
+            | BlindSpotKind::NoReply
+            | BlindSpotKind::Unparsable
+            | BlindSpotKind::TooBig
+            | BlindSpotKind::StoredByNewerGuardDog
+            | BlindSpotKind::HistorySetAside
+            | BlindSpotKind::BetterMethodUnavailable
+            | BlindSpotKind::WrongSubject => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum RunsAs {
@@ -656,10 +767,72 @@ pub enum SensorId {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Backend {
-    Live,
-    Recorded { setup: SetupId },
-    Fixture { setup: SetupId },
+    /// Read by a sensor in this process, during the scan `scan`.
+    Live {
+        scan: ScanId,
+    },
+    Recorded {
+        setup: SetupId,
+    },
+    Fixture {
+        setup: SetupId,
+    },
     Fake,
+}
+
+/// Which scan read a live fact. Only [`Scan::begin`] makes a live one: the
+/// `live` mark is never written or read by serde, so an id read back from a
+/// file or another process is never equal to a live id, even byte for byte.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanId {
+    n: u64,
+    #[serde(skip)]
+    live: bool,
+}
+
+/// The process-wide scan counter. Starts at 1 and never repeats in a process.
+static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
+
+/// One scan of one setup. Not `Clone` and not `Deserialize`: a scan exists
+/// only where [`Scan::begin`] made it, and sensors borrow it while it runs.
+#[derive(Debug)]
+pub struct Scan {
+    id: ScanId,
+    setup: SetupId,
+}
+
+impl Scan {
+    /// Starts a scan of `setup`, with the next id of this process.
+    pub fn begin(setup: SetupId) -> Scan {
+        Scan {
+            id: ScanId {
+                n: NEXT_SCAN.fetch_add(1, Ordering::Relaxed),
+                live: true,
+            },
+            setup,
+        }
+    }
+
+    /// This scan's id.
+    pub fn id(&self) -> ScanId {
+        self.id.clone()
+    }
+
+    /// The one setup this scan reads.
+    pub fn setup(&self) -> &SetupId {
+        &self.setup
+    }
+
+    /// The source a sensor of this scan writes on its facts.
+    pub fn source(&self, sensor: SensorId) -> Source {
+        Source {
+            sensor,
+            backend: Backend::Live {
+                scan: self.id.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -851,10 +1024,359 @@ pub enum BackendKind {
 impl Backend {
     pub fn kind(&self) -> BackendKind {
         match self {
-            Backend::Live => BackendKind::Live,
+            Backend::Live { .. } => BackendKind::Live,
             Backend::Recorded { .. } => BackendKind::Recorded,
             Backend::Fixture { .. } => BackendKind::Fixture,
             Backend::Fake => BackendKind::Fake,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const REASONS: [UnknownReason; 8] = [
+        UnknownReason::NotChecked,
+        UnknownReason::NoPermission,
+        UnknownReason::NoReply,
+        UnknownReason::Unparsable,
+        UnknownReason::Conflict,
+        UnknownReason::NotSupportedHere,
+        UnknownReason::IncompleteCoverage,
+        UnknownReason::Unidentified,
+    ];
+
+    const KINDS: [BlindSpotKind; 10] = [
+        BlindSpotKind::NotChecked,
+        BlindSpotKind::NoPermission,
+        BlindSpotKind::NoReply,
+        BlindSpotKind::Unparsable,
+        BlindSpotKind::TooBig,
+        BlindSpotKind::StoredByNewerGuardDog,
+        BlindSpotKind::HistorySetAside,
+        BlindSpotKind::MethodsDisagree,
+        BlindSpotKind::BetterMethodUnavailable,
+        BlindSpotKind::WrongSubject,
+    ];
+
+    /// The design's "ok(u)": neither a disagreement nor an unidentified answer.
+    /// Written out by name, not through `records_disagreement`.
+    fn ok(r: UnknownReason) -> bool {
+        !matches!(r, UnknownReason::Conflict | UnknownReason::Unidentified)
+    }
+
+    fn unknown<T>(r: UnknownReason) -> Observed<T> {
+        Observed::Unknown(Unknown::new(r))
+    }
+
+    fn version() -> Observed<PlainVersion> {
+        Observed::Seen(PlainVersion::parse("1.2.3").unwrap())
+    }
+
+    fn container() -> RunsAs {
+        RunsAs::Container {
+            name: OutsideText::new("c"),
+            image: OutsideText::new("i"),
+            digest: None,
+        }
+    }
+
+    fn evidence() -> Evidence {
+        Evidence::new(CallId::parse("search").unwrap(), "searched")
+    }
+
+    #[test]
+    fn records_disagreement_table() {
+        for r in REASONS {
+            assert_eq!(
+                r.records_disagreement(),
+                r == UnknownReason::Conflict,
+                "{r:?}"
+            );
+        }
+        for k in KINDS {
+            assert_eq!(
+                k.records_disagreement(),
+                k == BlindSpotKind::MethodsDisagree,
+                "{k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_with_absence_table() {
+        let mut rows: Vec<(String, Claim, bool)> = Vec::new();
+        let states: Vec<(String, Observed<ServiceState>, bool)> = {
+            let mut v = vec![
+                (
+                    "running".to_string(),
+                    Observed::Seen(ServiceState::Running),
+                    true,
+                ),
+                (
+                    "stopped".to_string(),
+                    Observed::Seen(ServiceState::Stopped),
+                    true,
+                ),
+                (
+                    "not-found".to_string(),
+                    ServiceState::not_found(Coverage::Complete, evidence()),
+                    true,
+                ),
+            ];
+            for r in REASONS {
+                v.push((format!("state {r:?}"), unknown(r), ok(r)));
+            }
+            v
+        };
+        // Service: compatible only with a quiet unknown version and a state that
+        // is seen or a quiet unknown.
+        for (state_name, state, state_ok) in &states {
+            rows.push((
+                format!("service {state_name}, version seen"),
+                Claim::Service {
+                    state: state.clone(),
+                    version: version(),
+                    runs_as: container(),
+                    method: Method::UserEntered,
+                },
+                false,
+            ));
+            for r in REASONS {
+                rows.push((
+                    format!("service {state_name}, version {r:?}"),
+                    Claim::Service {
+                        state: state.clone(),
+                        version: unknown(r),
+                        runs_as: container(),
+                        method: Method::UserEntered,
+                    },
+                    *state_ok && ok(r),
+                ));
+            }
+        }
+        // Setting: seen, or a quiet unknown.
+        let key = SettingId::parse("option_enabled").unwrap();
+        for value in [
+            SettingValue::Enabled,
+            SettingValue::Disabled,
+            SettingValue::Named(SettingId::parse("lnd").unwrap()),
+        ] {
+            rows.push((
+                format!("setting {value:?}"),
+                Claim::Setting {
+                    key: key.clone(),
+                    value: Observed::Seen(value),
+                },
+                true,
+            ));
+        }
+        for r in REASONS {
+            rows.push((
+                format!("setting {r:?}"),
+                Claim::Setting {
+                    key: key.clone(),
+                    value: unknown(r),
+                },
+                ok(r),
+            ));
+        }
+        // Exposure: only NotListening among seen reaches.
+        for reach in [
+            Reach::NotListening,
+            Reach::Localhost,
+            Reach::Lan,
+            Reach::Tunnel,
+            Reach::Internet,
+        ] {
+            rows.push((
+                format!("exposure {reach:?}"),
+                Claim::Exposure {
+                    port: 9735,
+                    proto: Proto::Tcp,
+                    reach: Observed::Seen(reach),
+                },
+                reach == Reach::NotListening,
+            ));
+        }
+        for r in REASONS {
+            rows.push((
+                format!("exposure {r:?}"),
+                Claim::Exposure {
+                    port: 9735,
+                    proto: Proto::Tcp,
+                    reach: unknown(r),
+                },
+                ok(r),
+            ));
+        }
+        // Chain and block storage: never seen.
+        rows.push((
+            "chain seen".into(),
+            Claim::Chain(Observed::Seen(Chain::Regtest)),
+            false,
+        ));
+        rows.push((
+            "storage seen".into(),
+            Claim::BlockStorage(Observed::Seen(FsKind::Tmpfs)),
+            false,
+        ));
+        for r in REASONS {
+            rows.push((format!("chain {r:?}"), Claim::Chain(unknown(r)), ok(r)));
+            rows.push((
+                format!("storage {r:?}"),
+                Claim::BlockStorage(unknown(r)),
+                ok(r),
+            ));
+        }
+        // Package: both presence and version quiet unknowns.
+        let xz = CatalogId::parse("xz-utils").unwrap();
+        let presences: Vec<(String, Observed<Presence>, bool)> = {
+            let mut v = vec![
+                (
+                    "present".to_string(),
+                    Observed::Seen(Presence::Present),
+                    false,
+                ),
+                (
+                    "absent".to_string(),
+                    Presence::absent(Coverage::Complete, evidence()),
+                    false,
+                ),
+            ];
+            for r in REASONS {
+                v.push((format!("presence {r:?}"), unknown(r), ok(r)));
+            }
+            v
+        };
+        for (name, presence, presence_ok) in &presences {
+            rows.push((
+                format!("package {name}, version seen"),
+                Claim::Package {
+                    product: xz.clone(),
+                    presence: presence.clone(),
+                    version: version(),
+                },
+                false,
+            ));
+            for r in REASONS {
+                rows.push((
+                    format!("package {name}, version {r:?}"),
+                    Claim::Package {
+                        product: xz.clone(),
+                        presence: presence.clone(),
+                        version: unknown(r),
+                    },
+                    *presence_ok && ok(r),
+                ));
+            }
+        }
+        // Blind spots: the listed kinds only.
+        for k in KINDS {
+            let compatible = matches!(
+                k,
+                BlindSpotKind::NotChecked
+                    | BlindSpotKind::NoPermission
+                    | BlindSpotKind::NoReply
+                    | BlindSpotKind::StoredByNewerGuardDog
+                    | BlindSpotKind::HistorySetAside
+                    | BlindSpotKind::WrongSubject
+            );
+            for area in [Area::Services, Area::Host, Area::Packages] {
+                rows.push((
+                    format!("blind spot {k:?} {area:?}"),
+                    Claim::BlindSpot {
+                        area,
+                        what: k,
+                        hint: HintId::parse("hint").unwrap(),
+                    },
+                    compatible,
+                ));
+            }
+        }
+        // Host: every observed field seen or a quiet unknown.
+        let host = |os_version, kernel, arch| Claim::Host {
+            os: OutsideText::new("os"),
+            os_version,
+            kernel,
+            arch,
+        };
+        rows.push((
+            "host all seen".into(),
+            host(version(), version(), Observed::Seen(Arch::X86_64)),
+            true,
+        ));
+        for r in REASONS {
+            rows.push((
+                format!("host os_version {r:?}"),
+                host(unknown(r), version(), Observed::Seen(Arch::Aarch64)),
+                ok(r),
+            ));
+            rows.push((
+                format!("host kernel {r:?}"),
+                host(version(), unknown(r), Observed::Seen(Arch::X86)),
+                ok(r),
+            ));
+            rows.push((
+                format!("host arch {r:?}"),
+                host(version(), version(), unknown(r)),
+                ok(r),
+            ));
+        }
+        // Platform: version seen or a quiet unknown.
+        let umbrel = CatalogId::parse("umbrelos").unwrap();
+        rows.push((
+            "platform seen".into(),
+            Claim::Platform {
+                id: umbrel.clone(),
+                version: version(),
+            },
+            true,
+        ));
+        for r in REASONS {
+            rows.push((
+                format!("platform {r:?}"),
+                Claim::Platform {
+                    id: umbrel.clone(),
+                    version: unknown(r),
+                },
+                ok(r),
+            ));
+        }
+        // Unrecognized: never.
+        for candidates in [vec![], vec![umbrel.clone()]] {
+            rows.push((
+                format!("unrecognized {}", candidates.len()),
+                Claim::Unrecognized {
+                    runs_as: container(),
+                    candidates,
+                    version_label: None,
+                    source_label: None,
+                },
+                false,
+            ));
+        }
+        assert_eq!(rows.len(), 297, "the table covers every arm");
+        for (name, claim, want) in rows {
+            assert_eq!(claim.compatible_with_absence(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_live_scan_id_never_survives_serde() {
+        let setup = SetupId::parse("lab-regtest").unwrap();
+        let a = Scan::begin(setup.clone());
+        let b = Scan::begin(setup.clone());
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.setup(), &setup);
+        let source = a.source(SensorId::LndRest);
+        assert_eq!(source.backend.kind(), BackendKind::Live);
+        let text = serde_json::to_string(&source).unwrap();
+        assert!(text.contains("\"Live\":{\"scan\":{\"n\":"), "{text}");
+        let back: Source = serde_json::from_str(&text).unwrap();
+        assert_ne!(back, source, "a read-back id is never live");
+        assert_eq!(serde_json::to_string(&back).unwrap(), text);
     }
 }

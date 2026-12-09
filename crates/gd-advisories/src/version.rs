@@ -18,6 +18,7 @@ mod semver;
 pub use bitcoin::{BitcoinCore, CoreVersion, RcEvidence};
 pub use calver::{Calver, ClnVersion};
 pub use channel::{Channel, ChannelScheme, ChannelVersion, evaluate_channel_entry};
+pub(crate) use channel::{channel_event_boundary, channel_range_problem};
 pub use describe::{Commit, Described, GitDescribe, TagVersion};
 pub use pep440::{Pep440, Pep440Version};
 pub use semver::{GoTag, SemVer, SemVerVersion};

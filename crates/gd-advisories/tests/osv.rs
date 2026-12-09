@@ -15,6 +15,7 @@
     clippy::panic
 )]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1319,7 +1320,10 @@ fn refusals_after_the_id_carry_the_id_and_package_keys() {
         canonical_package("PyPI", "cashu").unwrap(),
     ];
     assert_eq!(refusal.packages, want);
-    assert!(refusal.to_string().contains("x_test-1"));
+    // The id stays on the struct for local use; `Display` prints the code only
+    // (an id is record text: its grammar admits any word).
+    assert!(!refusal.to_string().contains("x_test-1"));
+    assert_eq!(refusal.to_string(), "too_many");
     // The old entry point still gives the bare error.
     assert_eq!(
         parse_advisory(r.to_string().as_bytes()).unwrap_err().code(),
@@ -1741,4 +1745,160 @@ fn matching_gaps_are_never_dropped_by_the_gap_cap() {
     assert_eq!(count(GapKind::NoRangeOrVersions), 2);
     assert_eq!(count(GapKind::EmptyRange), 1);
     assert_eq!(count(GapKind::FixedAndLastAffected), 1);
+}
+
+// ------------------------------------------------------------ R7: the intake's gates
+
+/// Root `UnreadableField` gaps, as (name) of each.
+fn root_unreadable(adv: &Advisory) -> Vec<String> {
+    adv.gaps
+        .iter()
+        .filter(|g| g.kind == GapKind::UnreadableField && g.at.is_empty())
+        .map(|g| text(g.name.as_ref().unwrap()).to_string())
+        .collect()
+}
+
+#[test]
+fn null_gate_keys_are_gaps() {
+    for key in ["schema_version", "database_specific"] {
+        let mut r = base();
+        r[key] = Value::Null;
+        let external = parse_value(&r).unwrap();
+        assert_eq!(root_unreadable(&external), vec![key.to_string()], "{key}");
+        let corpus = parse_corpus_value(&r).unwrap();
+        assert_eq!(root_unreadable(&corpus), vec![key.to_string()], "{key}");
+    }
+    let mut r = base();
+    r["aliases"] = Value::Null;
+    assert!(root_unreadable(&parse_value(&r).unwrap()).is_empty());
+    assert!(parse_value(&base()).unwrap().gaps.is_empty());
+}
+
+#[test]
+fn null_hard_lists_are_refused() {
+    let both = |r: &Value| {
+        let external = parse_value(r).unwrap_err().code();
+        let corpus = parse_corpus_value(r).unwrap_err().error.code();
+        assert_eq!(external, corpus);
+        external
+    };
+    let mut r = base();
+    r["affected"] = Value::Null;
+    assert_eq!(both(&r), "wrong_type");
+    let refusal = parse_advisory_from(r.to_string().as_bytes(), Source::External).unwrap_err();
+    assert!(
+        !refusal.packages_complete,
+        "a null list is not the omitted list"
+    );
+    let mut r = base();
+    r["affected"][0]["versions"] = json!(["0.5"]);
+    r["affected"][0]["ranges"] = Value::Null;
+    assert_eq!(both(&r), "wrong_type");
+    let mut r = base();
+    r["affected"][0]["versions"] = Value::Null;
+    assert_eq!(both(&r), "wrong_type");
+    let mut r = base();
+    r["affected"][0]["ranges"][0]["events"] = Value::Null;
+    assert_eq!(both(&r), "missing_field");
+    let mut r = base();
+    r["aliases"] = Value::Null;
+    assert!(parse_value(&r).is_ok());
+    // Omission keeps its reading.
+    let mut r = base();
+    r["affected"][0].as_object_mut().unwrap().remove("ranges");
+    r["affected"][0]["versions"] = json!(["0.5"]);
+    assert!(parse_value(&r).is_ok());
+}
+
+fn corpus_value(name: &str) -> Value {
+    let bytes = corpus_files()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap()
+        .1;
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn supplied_forms_are_distinct() {
+    let read = |r: &Value| parse_corpus_value(r).unwrap();
+    // `versions`: omitted, `[]` and a list are three forms; `null` is refused.
+    let mut forms = BTreeSet::new();
+    for edit in [None, Some(json!([])), Some(json!(["28.0"]))] {
+        let mut r = corpus_value("CVE-2024-52911.json");
+        if let Some(e) = edit {
+            r["affected"][0]["versions"] = e;
+        }
+        forms.insert(read(&r).affected[0].__test_only_supplied("versions"));
+    }
+    assert_eq!(forms.len(), 3);
+    let mut r = corpus_value("CVE-2024-52911.json");
+    r["affected"][0]["versions"] = Value::Null;
+    assert_eq!(
+        parse_corpus_value(&r).unwrap_err().error.code(),
+        "wrong_type"
+    );
+    // An absent, a null and a present platform.
+    let mut forms = BTreeSet::new();
+    for edit in [
+        None,
+        Some(Value::Null),
+        Some(json!("64-bit systems, including Windows")),
+    ] {
+        let mut r = corpus_value("CVE-2026-117346.json");
+        let db = r["affected"][0]["database_specific"]
+            .as_object_mut()
+            .unwrap();
+        db.remove("platform");
+        if let Some(e) = edit {
+            db.insert("platform".into(), e);
+        }
+        forms.insert(read(&r).affected[0].__test_only_supplied("platform"));
+    }
+    assert_eq!(forms.len(), 3);
+    // The withheld mark: absent, null, true and "yes" are four forms.
+    let mut forms = BTreeSet::new();
+    for edit in [
+        None,
+        Some(Value::Null),
+        Some(json!(true)),
+        Some(json!("yes")),
+    ] {
+        let mut r = corpus_value("x_cln-2026-v26.06.8-unspecified-vulnerabilities.json");
+        let db = r["database_specific"].as_object_mut().unwrap();
+        db.remove("details_withheld_by_vendor");
+        if let Some(e) = edit {
+            db.insert("details_withheld_by_vendor".into(), e);
+        }
+        forms.insert(read(&r).__test_only_supplied("details_withheld_by_vendor"));
+    }
+    assert_eq!(forms.len(), 4);
+    // External records carry no supplied forms.
+    let external = parse_value(&corpus_value("CVE-2024-52911.json")).unwrap();
+    assert_eq!(external.affected[0].__test_only_supplied("ranges"), None);
+}
+
+#[test]
+fn osv_errors_print_no_record_text() {
+    let marker = "review-marker";
+    let errors = [
+        gd_advisories::OsvError::WrongType("review-marker"),
+        gd_advisories::OsvError::MissingField("review-marker"),
+        gd_advisories::OsvError::BadTimestamp("review-marker"),
+        gd_advisories::OsvError::TooLong("review-marker"),
+        gd_advisories::OsvError::TooMany("review-marker"),
+        gd_advisories::OsvError::NotJson(gd_core::Untrusted::new(marker.to_string())),
+        gd_advisories::OsvError::DuplicateKey(gd_core::Untrusted::new(marker.to_string())),
+    ];
+    for e in &errors {
+        for text in [format!("{e}"), format!("{e:?}"), format!("{e:#?}")] {
+            assert!(!text.contains(marker), "{text}");
+            assert!(text.contains(e.code()), "{text}");
+        }
+    }
+    let big = gd_advisories::OsvError::RecordTooLarge { bytes: 2_000_000 };
+    assert_eq!(
+        big.to_string(),
+        format!("record_too_large: 2000000 bytes, limit {MAX_RECORD_BYTES}")
+    );
 }
