@@ -972,14 +972,17 @@ mod tests {
     #[test]
     fn every_user_and_group_id_counts() {
         let root = refused(vec![Refusal::RunningAsRoot], vec![]);
-        for uids in [
+        for (slot, fields) in [
             "0\t1000\t1000\t1000",
             "1000\t0\t1000\t1000",
             "1000\t1000\t0\t1000",
             "1000\t1000\t1000\t0",
-        ] {
-            let fake = Fake::new().status_line("Uid:", uids);
-            assert_eq!(fake.outcome(&Paths::default()), root, "Uid: {uids}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fake = Fake::new().status_line("Uid:", fields);
+            assert_eq!(fake.outcome(&Paths::default()), root, "root in slot {slot}");
         }
         // A saved group ID of docker: in the group, and able to switch to it.
         let fake = Fake::new().status_line("Gid:", "1000\t1000\t993\t1000");
