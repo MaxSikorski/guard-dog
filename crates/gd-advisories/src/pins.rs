@@ -346,33 +346,97 @@ mod tests {
     use super::*;
     use crate::corpus::FILES;
 
+    /// One file's rows as Rust source for the table.
+    fn rows_text(stem: &str, rows: &[Row]) -> String {
+        let mut out = String::new();
+        for row in rows {
+            let place = match row.place {
+                PinPlace::Record => "R".to_string(),
+                PinPlace::Entry(e) => format!("E({e})"),
+                PinPlace::Condition(c) => format!("C({c})"),
+            };
+            let value = match &row.value {
+                None => "None".to_string(),
+                Some(v) => format!("Some({v:?})"),
+            };
+            let proto = match row.proto {
+                None => "None",
+                Some(Proto::Tcp) => "Some(Proto::Tcp)",
+                Some(Proto::Udp) => "Some(Proto::Udp)",
+            };
+            out.push_str(&format!(
+                "    pin({stem:?}, {place}, F::{:?}, {value}, {proto}),\n",
+                row.field
+            ));
+        }
+        out
+    }
+
     /// The table as Rust source, regenerated from the corpus files.
     fn regenerated() -> String {
         let mut out = String::new();
         for (stem, bytes) in FILES {
             let top: Value = serde_json::from_slice(bytes).unwrap();
-            for row in derive_rows(&top) {
-                let place = match row.place {
-                    PinPlace::Record => "R".to_string(),
-                    PinPlace::Entry(e) => format!("E({e})"),
-                    PinPlace::Condition(c) => format!("C({c})"),
-                };
-                let value = match &row.value {
-                    None => "None".to_string(),
-                    Some(v) => format!("Some({v:?})"),
-                };
-                let proto = match row.proto {
-                    None => "None",
-                    Some(Proto::Tcp) => "Some(Proto::Tcp)",
-                    Some(Proto::Udp) => "Some(Proto::Udp)",
-                };
-                out.push_str(&format!(
-                    "    pin({stem:?}, {place}, F::{:?}, {value}, {proto}),\n",
-                    row.field
-                ));
-            }
+            out.push_str(&rows_text(stem, &derive_rows(&top)));
         }
         out
+    }
+
+    /// What the pin judge prints when a file's rows differ from the table: each
+    /// differing row by file stem, place and field, never a value, so a changed
+    /// file's text never reaches a failure log.
+    fn failure_report(stem: &str, derived: &[Row], table: &[Row]) -> Option<String> {
+        let key = |r: &Row| (r.place, r.field);
+        let name = |r: &Row| format!("{stem} {:?} {:?}", r.place, r.field);
+        let mut out: Vec<String> = Vec::new();
+        for row in table {
+            match derived.iter().find(|d| key(d) == key(row)) {
+                Some(d) if d == row => {}
+                Some(_) => out.push(format!("{}: differs", name(row))),
+                None => out.push(format!("{}: missing from the file", name(row))),
+            }
+        }
+        for d in derived {
+            if !table.iter().any(|row| key(row) == key(d)) {
+                out.push(format!("{}: not in the table", name(d)));
+            }
+        }
+        if out.is_empty() && derived != table {
+            out.push(format!("{stem}: the rows are in another order"));
+        }
+        (!out.is_empty()).then(|| {
+            format!(
+                "REVIEWED_FIELDS differs from the corpus at {}. Review the file, then regenerate the table locally (GD_REGENERATE_PINS=1, --nocapture).",
+                out.join("; ")
+            )
+        })
+    }
+
+    #[test]
+    fn pin_failures_name_places_not_text() {
+        // A changed corpus file is outside text until it is reviewed: the judge
+        // names where it differs, never what it now says (PR #65 round 1, Codex M4).
+        let stem = "CVE-2024-52911";
+        let bytes = FILES.iter().find(|(s, _)| *s == stem).unwrap().1;
+        let table = reviewed_rows(stem);
+        let mut top: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(failure_report(stem, &derive_rows(&top), &table), None);
+        top["affected"][0]["package"]["name"] = Value::from("review-marker");
+        let report = failure_report(stem, &derive_rows(&top), &table).unwrap();
+        assert!(
+            !report.contains("review-marker"),
+            "the report prints the file's text"
+        );
+        assert!(report.contains(stem) && report.contains("Entry(0) Name"));
+        // A whole added entry is named by its places too.
+        let copy = top["affected"][0].clone();
+        top["affected"].as_array_mut().unwrap().push(copy);
+        let report = failure_report(stem, &derive_rows(&top), &table).unwrap();
+        assert!(
+            !report.contains("review-marker"),
+            "the report prints the file's text"
+        );
+        assert!(report.contains("Entry(1) Name"));
     }
 
     #[test]
@@ -381,15 +445,19 @@ mod tests {
         let mut ids = Vec::new();
         for (stem, bytes) in FILES {
             let top: Value = serde_json::from_slice(bytes).unwrap();
-            assert_eq!(top["id"].as_str(), Some(*stem), "stem is the id");
+            // The stem is reviewed source text; the file's own id is not printed.
+            assert!(
+                top["id"].as_str() == Some(*stem),
+                "{stem}: the file's id is not its stem"
+            );
             ids.push(*stem);
-            let rows = derive_rows(&top);
             let table = reviewed_rows(stem);
-            if rows != table {
-                panic!(
-                    "REVIEWED_FIELDS differs from the corpus for {stem}; regenerated table:\n{}",
-                    regenerated()
-                );
+            if let Some(report) = failure_report(stem, &derive_rows(&top), &table) {
+                // Regenerating the table is a local step, never CI's log.
+                if std::env::var_os("GD_REGENERATE_PINS").is_some() {
+                    eprintln!("{}", regenerated());
+                }
+                panic!("{report}");
             }
             generated.extend(table.iter().map(|r| Pin {
                 id: stem,
@@ -403,8 +471,7 @@ mod tests {
         assert_eq!(
             REVIEWED_FIELDS.len(),
             generated.len(),
-            "\n{}",
-            regenerated()
+            "a table row names no corpus file"
         );
         assert_eq!(REVIEWED_FIELDS.len(), 792);
         for pin in REVIEWED_FIELDS {
