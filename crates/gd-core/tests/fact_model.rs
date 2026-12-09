@@ -191,6 +191,15 @@ fn hostile_other_claims(text: &str) -> Vec<Claim> {
             version_label: None,
             source_label: None,
         },
+        Claim::Unrecognized {
+            candidates: vec![],
+            runs_as: RunsAs::Endpoint {
+                host: u("host"),
+                port: 8080,
+            },
+            version_label: None,
+            source_label: None,
+        },
         Claim::BlockStorage(Observed::Seen(FsKind::Other(u("fs")))),
     ]
 }
@@ -2369,5 +2378,196 @@ fn a_weaker_conflict_under_a_stronger_version_leaves_a_trace() {
                 .iter()
                 .any(|s| s.what == BlindSpotKind::MethodsDisagree)
         );
+    }
+}
+
+// ------------------------------------- endpoints and the endpoint probe (F3)
+
+/// A service as the lab scanner reaches it: a lab host name, which is outside
+/// text, and a port.
+fn endpoint(host: &str, port: u16) -> RunsAs {
+    RunsAs::Endpoint {
+        host: OutsideText::new(host),
+        port,
+    }
+}
+
+/// An endpoint the lab scanner reached but could not identify, built the way
+/// it will emit one (sensors design 2.4).
+fn probe_fact(runs_as: RunsAs, candidates: Vec<CatalogId>, backend: Backend) -> Fact {
+    Fact::new_or_blind_spot(
+        Subject::Setup,
+        Claim::Unrecognized {
+            runs_as,
+            candidates,
+            version_label: None,
+            source_label: None,
+        },
+        Source {
+            sensor: SensorId::EndpointProbe,
+            backend,
+        },
+        Timestamp(1_700_000_000),
+        vec![],
+    )
+}
+
+#[test]
+fn runs_as_endpoint_round_trips() {
+    let identified = Fact::new(
+        Subject::Service(instance("lnd")),
+        Claim::Service {
+            state: Observed::Seen(ServiceState::Running),
+            version: Observed::Seen(version("0.18.4-beta")),
+            runs_as: endpoint("lnd", 8080),
+            method: Method::ServiceReply,
+        },
+        source(SensorId::LndRest),
+        Timestamp(1_700_000_000),
+        vec![Evidence::new(
+            CallId::parse("lnd-versioner-version").unwrap(),
+            "0.18.4-beta",
+        )],
+    )
+    .unwrap();
+    let unidentified = probe_fact(endpoint("lnd", 8080), vec![cat("lnd")], Backend::Fake);
+    for (f, claim) in [(&identified, "Service"), (&unidentified, "Unrecognized")] {
+        // Written by `to_ascii_json` and read back unchanged. A `Fact` has no
+        // `==`, so the text is compared.
+        let text = to_ascii_json(f).unwrap();
+        assert!(
+            text.contains(r#""runs_as":{"Endpoint":{"host":{"untrusted":"lnd"},"port":8080}}"#),
+            "{text}"
+        );
+        let back: Fact = serde_json::from_str(&text).unwrap();
+        assert_eq!(to_ascii_json(&back).unwrap(), text);
+
+        // Refused on load: an extra or a missing key, a host outside its
+        // wrapper or over 1 KiB, and a port that is not a u16.
+        let good: Json = serde_json::from_str(&text).unwrap();
+        let at = format!("/claim/{claim}/runs_as/Endpoint");
+        let load = |edit: &dyn Fn(&mut Json)| {
+            let mut doc = good.clone();
+            edit(doc.pointer_mut(&at).unwrap());
+            serde_json::from_value::<Fact>(doc)
+        };
+        assert!(load(&|_| {}).is_ok());
+        assert!(load(&|e| e["extra"] = Json::Bool(true)).is_err());
+        for key in ["host", "port"] {
+            let gone = load(&|e| {
+                e.as_object_mut().unwrap().remove(key);
+            });
+            assert!(gone.is_err(), "{key}");
+        }
+        assert!(load(&|e| e["host"] = Json::String("lnd".to_owned())).is_err());
+        let host = |n: usize| Json::String("x".repeat(n));
+        assert!(load(&|e| e["host"]["untrusted"] = host(MAX_OUTSIDE_TEXT_BYTES)).is_ok());
+        assert!(load(&|e| e["host"]["untrusted"] = host(MAX_OUTSIDE_TEXT_BYTES + 1)).is_err());
+        assert!(load(&|e| e["port"] = serde_json::json!(65535)).is_ok());
+        for bad in [
+            serde_json::json!(65536),
+            serde_json::json!(-1),
+            serde_json::json!("8080"),
+            serde_json::json!(8080.5),
+            Json::Null,
+        ] {
+            assert!(load(&|e| e["port"] = bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    // A hostile host goes out as plain ASCII with no markup, and comes back
+    // as the same text.
+    let hostile = probe_fact(
+        endpoint("lnd\u{1b}[31m\u{202e}</script>&\u{9b}", 8080),
+        vec![cat("lnd")],
+        Backend::Fake,
+    );
+    let text = to_ascii_json(&hostile).unwrap();
+    assert!(text.bytes().all(|b| (0x20..0x7f).contains(&b)), "{text}");
+    assert!(!text.contains(['<', '>', '&']), "{text}");
+    let back: Fact = serde_json::from_str(&text).unwrap();
+    assert_eq!(to_ascii_json(&back).unwrap(), text);
+
+    // A long host is cut when the fact is built, marker included, and loads back.
+    let long = probe_fact(
+        endpoint(&"é".repeat(2000), 8080),
+        vec![cat("lnd")],
+        Backend::Fake,
+    );
+    let back: Fact = serde_json::from_str(&to_ascii_json(&long).unwrap()).unwrap();
+    match &back.claim {
+        Claim::Unrecognized {
+            runs_as: RunsAs::Endpoint { host, port: 8080 },
+            ..
+        } => {
+            assert!(host.untrusted().byte_len() <= MAX_OUTSIDE_TEXT_BYTES);
+            assert!(host.untrusted().expose_untrusted().ends_with(CUT_MARKER)); // test reads its own value
+        }
+        other => panic!("not an endpoint: {}", other.kind()),
+    }
+}
+
+#[test]
+fn endpoint_probe_is_a_sensor() {
+    let lnd = cat("lnd");
+    // Stored by its name, and declared after every older sensor, so none of
+    // them moves in the derived order.
+    assert_eq!(json(&SensorId::EndpointProbe), r#""EndpointProbe""#);
+    assert_eq!(
+        serde_json::from_str::<SensorId>(r#""EndpointProbe""#).unwrap(),
+        SensorId::EndpointProbe
+    );
+    assert!(SensorId::LabManifest < SensorId::EndpointProbe);
+
+    let probe = Source {
+        sensor: SensorId::EndpointProbe,
+        backend: Backend::Fake,
+    };
+    let f = probe_fact(endpoint("lnd", 8080), vec![lnd.clone()], Backend::Fake);
+    assert_eq!(f.subject, Subject::Setup);
+    assert_eq!(f.source, probe);
+    assert!(matches!(
+        &f.claim,
+        Claim::Unrecognized { candidates, .. } if *candidates == [lnd.clone()]
+    ));
+    // Something answered there, so the claim never sits beside a witnessed absence.
+    assert!(!f.claim.compatible_with_absence());
+    let text = to_ascii_json(&f).unwrap();
+    assert!(
+        text.contains(r#""source":{"sensor":"EndpointProbe","backend":"Fake"}"#),
+        "{text}"
+    );
+    let back: Fact = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.source, probe);
+    assert_eq!(to_ascii_json(&back).unwrap(), text);
+
+    // From a live scan (R7's `Backend::Live { scan }`) the fact builds too,
+    // and a copy read back is never this scan's own.
+    let scan = Scan::begin(SetupId::parse("lab-regtest").unwrap());
+    let live = probe_fact(
+        endpoint("lnd", 8080),
+        vec![lnd.clone()],
+        scan.source(SensorId::EndpointProbe).backend,
+    );
+    assert_eq!(live.source, scan.source(SensorId::EndpointProbe));
+    let reread: Fact = serde_json::from_str(&to_ascii_json(&live).unwrap()).unwrap();
+    assert_eq!(reread.source.sensor, SensorId::EndpointProbe);
+    assert_ne!(reread.source, live.source);
+
+    // The candidate stays visible through the view: built or read back, fake
+    // or live, alone or beside a complete search that found no lnd, in either
+    // order.
+    let not_found = lnd_state_fact(ServiceState::not_found(Coverage::Complete, witness()));
+    let mut cases = vec![vec![f.clone()], vec![back], vec![live], vec![reread]];
+    cases.extend(orders(f, not_found));
+    for facts in cases {
+        let v = setup_view(&facts);
+        assert!(v.may_be_unidentified(&lnd));
+        assert_eq!(v.unidentified().collect::<Vec<_>>(), [&lnd]);
+        assert!(!v.may_be_unidentified(&cat("strfry")));
+        assert!(is_unknown(
+            &v.state(&instance("lnd")),
+            UnknownReason::Unidentified
+        ));
     }
 }

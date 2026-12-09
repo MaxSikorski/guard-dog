@@ -724,6 +724,11 @@ pub enum RunsAs {
         path: OutsideText,
         sha256: Option<Sha256>,
     },
+    /// Seen only as a network endpoint: what runs it (container, unit, binary) was not checked.
+    Endpoint {
+        host: OutsideText,
+        port: u16,
+    },
 }
 
 /// How a version or identity was found. Declared strongest first, so the
@@ -762,6 +767,8 @@ pub enum SensorId {
     Systemd,
     Fixture,
     LabManifest,
+    /// The lab scanner's walk over its target endpoints, before any product is identified.
+    EndpointProbe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
