@@ -2,10 +2,13 @@
 //! starting Docker.
 //!
 //! Deterministic by design: no Docker, no network, no clock, nothing random.
-//! `check()` reads `lab/compose.yml` the way Docker does (the file uses no YAML
-//! anchors) and returns every problem it finds, in a stable order. The checker
-//! is itself tested: `every_unsafe_change_is_caught` makes 71 named unsafe
-//! edits and requires each one to be refused with its own problem code.
+//! `check()` reads a compose file the way Docker does (the files use no YAML
+//! anchors) and returns every problem it finds, in a stable order:
+//! `lab/compose.yml` against the reviewed table `EXPECTED`, and
+//! `lab/compose.old.yml` against `EXPECTED_OLD`, never against itself. The
+//! checker is itself tested: `every_unsafe_change_is_caught` makes 71 named
+//! unsafe edits and requires each one to be refused with its own problem code,
+//! and `every_wrong_old_pin_is_caught` does the same for the old file's pins.
 
 // Test-only crate: its helper functions (not just `#[test]` ones) read files and
 // check data, and a panic there is a failed check. The workspace panic lints
@@ -18,10 +21,13 @@
     clippy::panic
 )]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{MAX_REPLY_BYTES, RECORDINGS, REPLY_CALLS, read_in_tree};
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The compose project name.
@@ -71,13 +77,47 @@ const EXPECTED: [(&str, &str, &str, &str, &str); 5] = [
         "1000:1000",
     ),
 ];
-const EXPECTED_OLD: [&str; 5] = [
-    "28.1",
-    "25.12.1",
-    "0.18.4-beta",
-    "0.17.0",
-    "1.1.2-148-g4cd3cf6",
+/// The old lab's reviewed services, in `EXPECTED`'s shape and order: four older,
+/// affected releases, each pinned by its index digest on 2026-12-09 (`lab/README.md`,
+/// "Old lab"), and strfry, which the old lab shares with the current lab and so
+/// takes from `EXPECTED`. `lab/compose.old.yml` must pin exactly these, and
+/// `lab_recordings.rs` holds the old recording to that file, so a changed image
+/// in either lab fails until it is re-recorded.
+const EXPECTED_OLD: [(&str, &str, &str, &str, &str); 5] = [
+    (
+        "bitcoind",
+        "bitcoin-core",
+        "bitcoin/bitcoin@sha256:f332e1117453886b704e8f985dc21594917e79422860effe7842f2aa45a3ac6e",
+        "28.1",
+        "101:101",
+    ),
+    (
+        "cln",
+        "core-lightning",
+        "elementsproject/lightningd@sha256:618eed33ba923cc459164bba38e8c554f97113f730a2f96e8423b18c0c515d9d",
+        "25.12.1",
+        "1000:1000",
+    ),
+    (
+        "lnd",
+        "lnd",
+        "lightninglabs/lnd@sha256:e44e6296611cb60c5d8382c69ab959281f4f9b96e2249949829d90752bc0df99",
+        "0.18.4-beta",
+        "1000:1000",
+    ),
+    (
+        "nutshell",
+        "nutshell",
+        "cashubtc/nutshell@sha256:a1a6dd26d4354e520f144622469e3ab0c92a94d32a670a4a5256dcd1537cc7d7",
+        "0.17.0",
+        "1000:1000",
+    ),
+    EXPECTED[4],
 ];
+/// Reviewed differences between an old service's command and the current one:
+/// (service, current command item, old command item). Empty: the four old
+/// releases run with exactly the current commands.
+const OLD_COMMAND_DIFFERENCES: [(&str, &str, &str); 0] = [];
 type Service<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 /// The two tool services: (compose name, exact image, user, compose profile).
 /// Neither is started by `lab/up.sh` without its profile. `probe` is a pinned
@@ -1449,15 +1489,74 @@ const MUTATIONS: [(&str, &str, &str); 71] = [
 fn lab_compose_passes_every_check() {
     let problems = check(&read("lab/compose.yml"), PROJECT, &EXPECTED);
     assert!(problems.is_empty(), "problems:\n{}", describe(&problems));
-    let old = read(OLD_COMPOSE);
-    let parsed = parse_compose(&old);
-    let expected = old_services(&parsed);
-    let problems = check(&old, OLD_PROJECT, &expected);
+    let problems = old_compose_problems(&read(OLD_COMPOSE));
     assert!(
         problems.is_empty(),
         "old lab problems:\n{}",
         describe(&problems)
     );
+}
+
+/// Every problem in the old lab's compose file: the same checks as the current
+/// file, against the reviewed `EXPECTED_OLD` (never against the file itself).
+fn old_compose_problems(text: &str) -> Vec<Problem> {
+    check(text, OLD_PROJECT, &EXPECTED_OLD)
+}
+
+/// Wrong pins in the old file, each a well-formed pin a careless edit could
+/// make: (text to find, text to put there, the problem code that must catch it).
+const OLD_MUTATIONS: [(&str, &str, &str); 6] = [
+    (
+        "cashubtc/nutshell@sha256:a1a6dd26",
+        "cashubtc/nutshell@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "bitcoin/bitcoin@sha256:f332e111",
+        "bitcoin/bitcoin@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "lightninglabs/lnd@sha256:e44e6296",
+        "lightninglabs/lnd@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "elementsproject/lightningd@sha256:618eed33",
+        "elementsproject/lightningd@sha256:00000000",
+        "wrong-image",
+    ),
+    (
+        "expected-version: \"0.17.0\"",
+        "expected-version: \"0.17.1\"",
+        "wrong-labels",
+    ),
+    (
+        "ghcr.io/hoytech/strfry@sha256:36f1886d",
+        "ghcr.io/hoytech/strfry@sha256:00000000",
+        "wrong-image",
+    ),
+];
+
+/// Every wrong pin in `lab/compose.old.yml` is refused against the reviewed
+/// old table, with its own problem code.
+#[test]
+fn every_wrong_old_pin_is_caught() {
+    let original = read(OLD_COMPOSE);
+    for (n, (from, to, code)) in OLD_MUTATIONS.iter().enumerate() {
+        let n = n + 1;
+        assert!(original.contains(from), "old mutation {n}: no {from:?}");
+        let problems = old_compose_problems(&original.replacen(from, to, 1));
+        assert!(
+            problems.iter().any(|p| p.code == *code),
+            "old mutation {n}: expected {code}, got [{}]",
+            problems
+                .iter()
+                .map(|p| p.code)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 fn parse_compose(text: &str) -> Yaml {
@@ -1466,26 +1565,32 @@ fn parse_compose(text: &str) -> Yaml {
     docs.remove(0)
 }
 
-fn old_services(old: &Yaml) -> [Service<'_>; 5] {
-    std::array::from_fn(|i| {
-        let (name, id, current, _, user) = EXPECTED[i];
-        let image = old["services"][name]["image"].as_str().unwrap();
-        if name == "strfry" {
-            assert_eq!(image, current);
-        } else {
-            assert!(is_pinned(image), "{name} must have a pinned old image");
-            assert_eq!(
-                image.split_once('@').unwrap().0,
-                current.split_once('@').unwrap().0
-            );
-            assert_ne!(image, current, "{name} must have a distinct old image");
-        }
-        (name, id, image, EXPECTED_OLD[i], user)
-    })
-}
-
+/// The old lab is the current lab with only the project name, the reviewed old
+/// images and versions (`EXPECTED_OLD`) and the reviewed command differences
+/// (`OLD_COMMAND_DIFFERENCES`, empty) changed. The old table itself keeps every
+/// service's name, id and user, gives each of the four older releases another
+/// pinned digest of the same repository, and shares strfry with the current lab.
 #[test]
 fn old_lab_differs_only_in_images_and_versions() {
+    for (i, &(name, id, image, version, user)) in EXPECTED_OLD.iter().enumerate() {
+        let (c_name, c_id, c_image, c_version, c_user) = EXPECTED[i];
+        assert_eq!((name, id, user), (c_name, c_id, c_user), "{name}");
+        assert!(is_pinned(image), "{name}: the old image is not pinned");
+        assert_eq!(
+            image.split_once('@').unwrap().0,
+            c_image.split_once('@').unwrap().0,
+            "{name}: the old image is from another repository"
+        );
+        if name == "strfry" {
+            assert_eq!((image, version), (c_image, c_version));
+        } else {
+            assert!(
+                image != c_image && version != c_version,
+                "{name}: the old lab must run an older release"
+            );
+        }
+    }
+
     let old = parse_compose(&read(OLD_COMPOSE));
     let mut current = parse_compose(&read("lab/compose.yml"));
     fn replace(node: &mut Yaml, path: &[&str], new: &Yaml) {
@@ -1507,7 +1612,7 @@ fn old_lab_differs_only_in_images_and_versions() {
         &["name"],
         &Yaml::String(OLD_PROJECT.to_owned()),
     );
-    for (name, _, image, version, _) in old_services(&old) {
+    for (name, _, image, version, _) in EXPECTED_OLD {
         replace(
             &mut current,
             &["services", name, "image"],
@@ -1518,6 +1623,16 @@ fn old_lab_differs_only_in_images_and_versions() {
             &["services", name, "labels", VERSION_LABEL],
             &Yaml::String(version.to_owned()),
         );
+    }
+    for (name, from, to) in OLD_COMMAND_DIFFERENCES {
+        let command = current["services"][name]["command"]
+            .as_mut_vec()
+            .unwrap_or_else(|| panic!("{name} has no command list"));
+        let item = command
+            .iter_mut()
+            .find(|item| item.as_str() == Some(from))
+            .unwrap_or_else(|| panic!("{name}: no command item {from:?}"));
+        *item = Yaml::String(to.to_owned());
     }
     assert!(
         old == current,
@@ -1572,9 +1687,8 @@ fn lab_readme_lists_every_pinned_image() {
             }
         }
     }
-    let old = parse_compose(&read(OLD_COMPOSE));
     let section = readme.split_once("\n## Old lab\n").unwrap().1;
-    for (name, _, image, version, _) in old_services(&old) {
+    for (name, _, image, version, _) in EXPECTED_OLD {
         assert!(
             section.lines().any(|line| {
                 line.starts_with(&format!("| `{name}` |"))
@@ -2402,22 +2516,23 @@ fn reply_problems(text: &str) -> Vec<String> {
     out
 }
 
-/// No committed recorded reply holds a credential or a public address.
+/// No committed recorded reply body holds a credential or a public address.
+/// Both recordings' seven bodies are read by their fixed paths through
+/// `common::read_in_tree`, the reader `lab_recordings.rs` uses, which never
+/// follows a symlink; `lab_recordings.rs` proves nothing else is there. A
+/// failure names the file and how many problems it has, never the reply's text.
 #[test]
 fn recorded_lab_replies_hold_no_credential_or_public_address() {
-    for recording in ["lab-recorded", "lab-old-recorded"] {
-        let replies = root().join("fixtures").join(recording).join("replies");
-        let mut files = Vec::new();
-        walk(&replies, &mut files);
-        let bodies: Vec<_> = files
-            .into_iter()
-            .filter(|f| f.extension().is_some_and(|ext| ext == "json"))
-            .collect();
-        assert_eq!(bodies.len(), 7, "{recording} must have seven JSON bodies");
-        for body in bodies {
-            let text = fs::read_to_string(&body).unwrap();
-            let problems = reply_problems(&text);
-            assert!(problems.is_empty(), "{}: {problems:?}", body.display());
+    for (recording, _, _) in RECORDINGS {
+        for call in REPLY_CALLS {
+            let rel = format!("fixtures/{recording}/replies/{call}.json");
+            let text =
+                read_in_tree(&root(), &rel, MAX_REPLY_BYTES).unwrap_or_else(|e| panic!("{e}"));
+            let problems = reply_problems(&text).len();
+            assert!(
+                problems == 0,
+                "{rel}: {problems} problem(s): a canary, a credential-shaped run or a public address"
+            );
         }
     }
 }
