@@ -21,6 +21,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const ALBY_HUB: &str = "x_alby-hub-2026-09-internet-exposed-takeover";
 const COLDCARD: &str = "x_coinkite-2026-07-coldcard-weak-seed-entropy";
@@ -33,6 +34,282 @@ const BRONTIDE: &str = "x_lightning-labs-2026-lnd-brontide-write-allocation-oom"
 const DNS: &str = "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic";
 const GOSSIP: &str = "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall";
 const TAPD: &str = "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled";
+
+// The first line: every operator-facing text, reviewed by hash.
+
+/// The parts of an advisory's operator-facing text that `REVIEWED_TEXT` pins,
+/// in its column order (see `text_parts`).
+const PARTS: [&str; 6] = [
+    "feed playbook",
+    "feed questions",
+    "feed notes",
+    "index entry",
+    "corpus playbook",
+    "corpus summary and details",
+];
+
+/// The sha256 of each advisory's operator-facing text, part by part (see
+/// `PARTS`): the feed entry's playbook, its questions, and everything else in
+/// it (severity, reasons, notes, targets, references, provenance); the index
+/// entry; and the corpus record's own playbook, summary and details. A change
+/// to any word fails until this table is updated in the same commit, so every
+/// wording change is in front of a reviewer. The failure names the advisory
+/// and the part, and gives the new hash to copy in once the new text is read.
+const REVIEWED_TEXT: &[(&str, [&str; 6])] = &[
+    (
+        "CVE-2024-3094",
+        [
+            "76d01d7a94aba96965f559f542f7b3d733d1c12f4d081026dded5b8d46abb369",
+            "fe293d12437256efd16cd03f6c46692ed11c7206cf8c0f4b6a0b59a36d4fcccc",
+            "36d894670c8f1dc4c38bbe86fe15630a3d9a2f48475d91489e5675422e7c338d",
+            "03eeb55f86eac389b6869ab466d8393d05f1dbf811f6f2a4882eb41d086467f3",
+            "1efebf9bad95dd1d225ad13c87f8b544d60fc2d64b3d5762e0113d3b87ba7b35",
+            "8e147983c328b52134e916fd3719643c78c58b5ac19e33dc06cf30da65e88363",
+        ],
+    ),
+    (
+        "CVE-2024-35202",
+        [
+            "5aae8e35c54308e82d4b3d9cbbf5e09e9d7e01e2198ca7de27d553c72d41af0b",
+            "b98c5c71ab2766025e0d48ae0ef5331dad3a02cdec254e4710978a7dbb0b9b47",
+            "a888f97c5b77b9a1687da8c8d4fd0dd7e847c14b77ab065b5189b99c1013e756",
+            "d1c73d4914ed210281e08a4e222d7a0c3decfc823af8dee74d7e9740a738b3a6",
+            "cad3f72d5bd87fb6ac4056670de9f5b3774f14c11fae9245705d2bbab3d458a9",
+            "6515c22c1ce08c5d376bd6a4c6beae4e843f69681b1b565f62991d7f7c00a340",
+        ],
+    ),
+    (
+        "CVE-2024-38359",
+        [
+            "0896467a76f8733a803a244bfa0b6fded91c3edfde3654f1d4c91b924b62fc95",
+            "29cc38b12ff4445416b1df6ff6fdcf5906adf80f1992b4f2b063e92912079523",
+            "c92f832ed617388ca31a578d01245a179c8186a46c386ed9c9804c2bd87c0aec",
+            "080c343b10e156a30c21e47ff217a017eedd22dfe3e90a6407d63cd6ea40c270",
+            "1cf8060d7ea9fed3aeb90de2a216e6606e2b6db9376d2b03409ee7e1b568eac2",
+            "5955e5cfc6424d2bd5388ee587abd85c533ac46070eaa2696c60a6186ffc804c",
+        ],
+    ),
+    (
+        "CVE-2024-49379",
+        [
+            "21423afd03ec048c1bb3c68e525c1ad97c319415b626f106f76bfc0920029463",
+            "2e2fc33428e56ec54af5be3de47bd1b98a6c0c7ff67d22bb601aedfba444cba9",
+            "ebb76c2eb55a833c6b688dccf2a5b7bbc71284bb36cc76efef6918356c4e5961",
+            "326f7ae40948a0a3548b0b8fb793961bd61f60cd3e2f53312f059e33048bb383",
+            "1eeca7813c09b7defb2fb5f85e969bf89438a62bd7c3453ee25f74964324cb93",
+            "3a68ea4e411cae4f6dd7ae1b07a4c90c7d4f37ea4788565380dd93c626acfdb6",
+        ],
+    ),
+    (
+        "CVE-2024-52911",
+        [
+            "f289d456d4f832c43626dbd7b41c33d8fa06c0c2d2413ad2e02737c555d25719",
+            "3b767d5da61bee1970943b6f007ad01eb77088ee043a0095cdf094d97b84b47f",
+            "200dd1507eb5ed303b08684e37c5cdb8f6af5c72f247a9f30f2eea4c43657cc1",
+            "1afcbd3d38532882b745ade54372f91c345a2a9a220b84aaa6a45e846b156cf0",
+            "564e4d5eda5a47769c43ee89d7de7912148a0763909760c57a7d5c67478e002e",
+            "c47fc01dd299ba830e2b149e1ce67dbeed16152bc09d311d5d670d9335156f07",
+        ],
+    ),
+    (
+        "CVE-2024-52922",
+        [
+            "00abac69ea652af76edb304fddf7ce840ddc08f21314c445cbd93e4c038b10fa",
+            "b98c5c71ab2766025e0d48ae0ef5331dad3a02cdec254e4710978a7dbb0b9b47",
+            "43d93018350423e8af9aba77da2c4d9d4a5e28ed7d79ce91afaf19da81a11328",
+            "cfe4ff327b75178f8f79e7603e9a1ab562ffa1adf64862cebe63a85fb1237aff",
+            "66cbb441f8e0f0e60f7025fd0eec5793728bdc807d6e53be251ce50bd30f49a0",
+            "c0b9f26e452cd6b5c518e3a033890dddfcabe0b790961f27b392c23e050d54ba",
+        ],
+    ),
+    (
+        "CVE-2025-46598",
+        [
+            "a4c707deecbbc2029491ede5e9690942470802863593c75aba2af4234d828c68",
+            "b98c5c71ab2766025e0d48ae0ef5331dad3a02cdec254e4710978a7dbb0b9b47",
+            "dc141fa3da28418596e907ddeee4441d9ea32939727c45c3620e98dbe7097178",
+            "1105a768a6eb258fd5c0e27081079f5af845491cf455c8b55185496cf1aa6beb",
+            "a1732e73938a8bca48ca417c86ea540330c799c3a4991e027fa011e75639e711",
+            "d1a2351176945290b09481f3c22b4d72489427df46c0297b22d0f047fe8dff30",
+        ],
+    ),
+    (
+        "CVE-2025-62859",
+        [
+            "a3ddd088fbdf57144448c35516ab38d9ba602ed2c44beeb03aa9f3893612c0f7",
+            "ce13c66c5b40a30eb5d2ec11460236740b6aabad96d555b2d517c1df33064f7d",
+            "a69e78dc54ddb6e9758b91cb9d3cb3db2cdea4a5f1a2ceb2467a832d4c60ce7d",
+            "e629c05c7a246007124a7d6f908bfcd7bf2ec56e6e01da9401bd7fa66889ae23",
+            "dc0c4fdbc9d013e048c80ad4864e3a8c2e5b9500fecf45b0fe7b47782403a11b",
+            "b7f4302ab527b32e0708c140d38a4d35e5de18f320e6b1e1b253a6fc1fb9092d",
+        ],
+    ),
+    (
+        "CVE-2025-62861",
+        [
+            "07e06b5a02a0a7654b6f26e8dff36760ab2e938adacf64c46d67235a67eb86d2",
+            "2732cccf4e5c55ffd32a890f15011cf944d51d16f7be05dd96d199770a99054a",
+            "3fcc7aa1127b59c6e16e7147bfcfad04687e6ba410738a3ff201c876758037b0",
+            "2d96515a5451fb7b2496ae10b32d47812b9226648f18643b143dae00d45f0300",
+            "8ad15818fd601cc1285ff6d028d210a0fb9730f35c31edd5168f103725f679c0",
+            "3bd0d2346f01cc41d9f7ef2c39e447bb8a2aabf6e56d1535ee37ce35f4071a8b",
+        ],
+    ),
+    (
+        "CVE-2026-117346",
+        [
+            "fb88db5622e08d9225f4c75ff2d01937c23f96f1bb09297374370974f58ab48e",
+            "4fb53b441d8e4386711dd1cb96bf42b741f5aab90b57c4224b8e6e3f7b295ca5",
+            "7fc8dfddb94939a9290e253a031940b4e0672139f9f76f87b966d6c2aef2db10",
+            "873adf69bf21f41e152830ee8178900533a180fc044582f637ab61acb1591576",
+            "ce0e0fce95b8683ce47d486ec3321c549d5c2449f16b9bba34cf52b51cf9c7c3",
+            "6b0a4047299befc9611e17c895b2103f771c02281e6d88d8c56852dbd2ca97d2",
+        ],
+    ),
+    (
+        "CVE-2026-117349",
+        [
+            "ebc944522f6cd84482d2d04bd97dc164699205796bad809158dddb36267bccd9",
+            "371da06586bdd62ea108d58d8d1b057da98490308ba64c8bc9d91e30accf2adc",
+            "5e8a83ac083948276a53a1a42e0ba11ea1fa9b122aa3aaa31c1b795ea3f6a9e6",
+            "b2a6b46b300b279ed540251fa79942f491af118309d1fc3c8f0e93bdb99d07cb",
+            "07e4e0109ec6c008ea24a030179ea838d80f22f4234892efd9cd31b997320385",
+            "3aa6f03678a51ad0b972dc7955cb1759ace1342c6b0aab7709a092e76b6a47b2",
+        ],
+    ),
+    (
+        "CVE-2026-119757",
+        [
+            "f7ab271dd58ba36794d9c0275ded3681fc53cdd0af176cfb57f8f8bfeade8506",
+            "cc03a5787bf2bae58168553ee031a56ea7a2f0710966ef397d61bc168eec19b2",
+            "4817e32a1d6c3eb97dc7eecc7d2bdb2d7830b54c43c8ea38978d5f5d0ec442a2",
+            "d4a1cb9a1dbf149a16e13f7f004b306050111a5aeff0c2857852472b0670e097",
+            "19e78db893c7421de13c8253c64179b55d520163b26c447396bf99841b2f56e4",
+            "218bef8e6e7c29aa7cba17ed5102706d960244e92425de1e4c159e7634f1eced",
+        ],
+    ),
+    (
+        "GHSA-wj92-jhwh-85j5",
+        [
+            "5cbe650df831423d8d550044c1dd925bf329e0105943800e957d51e447290fdf",
+            "d4565a2adfbf02042e3986fd1da6c2cbcd0e09c9a699d451af57f165a545c055",
+            "06cf21a3c2303e1633ccfb637103c1905ab415f64ba75beb7473b87b1605a36d",
+            "0c096e5efb6384b4a89c7e6bff5aac95576be8cb099dd4e5da9644b2d3a62ddf",
+            "666c311333c09f0faffba2da862634e85b39200c669d02ceb13b9f72da74930b",
+            "a6ef2cd6420ed13e26206a6f5ffd8960102c29fe520e34cdc81eac27550f3772",
+        ],
+    ),
+    (
+        "PYSEC-2025-89",
+        [
+            "f718ed2f056ea05efc7b7a17d1cc0fb04071f4a1c1b41d91ff0f3027e0619514",
+            "dc12451520e92b548241cb09c5b25cfba737764d4a9eacbba66c50a834b91640",
+            "77ca1cb2a55360b84f361403b6f8cad7ca075c0b20afc0fb86fb0e493ec5f53e",
+            "bcdcbb2073d31cfa4c1df33f95173d6389d0654f5e28bb9ecc098f1fd2098020",
+            "6a6b4e2f752cf5679e917ab80b534b4c07c09be55adeb817f85f683affba21c7",
+            "a8ccf403400637f2b513398de0dd9293a1832414a89071be201cbc42b263cdc7",
+        ],
+    ),
+    (
+        "x_alby-hub-2026-09-internet-exposed-takeover",
+        [
+            "6d7a46589574ba20cb0d1a551788c643719d58487c32e9314585b29dc93251b7",
+            "292006af2b2efe57d1e4d4747679da6f462e3f424dc0d364bd493c8149aceab7",
+            "16bb05997fd0e66e721d5bc7c56d571e382d18836b3748f83cb19f6739a56ea4",
+            "755ac9f0b87fbb4a2a1d2bdae8520f75aefd67ccb37c8a35e5b361767f6f0c0e",
+            "a8501f88a038d842012344577cc5eaaa3dd8e0cc8b51354ce055310f1bba18ae",
+            "18b9a996aa7ccb71bc0a1a6696b0af514c407a31a8b6f8ea88a8f6784b8a1ebc",
+        ],
+    ),
+    (
+        "x_btcpay-2026-v2.4.7-85-security-findings",
+        [
+            "f926b7518640e2b7dad8e7e2b8711394bba472c981381a0cdbf3909ba29e24ce",
+            "5e2ac30077c1d6c852d56427c16c0626e5805e9a25433dc69f420e10f2709605",
+            "f838ab9598e91600cd846e605ff0cd9107a23dfb7ba204bd5b262a116b5af611",
+            "7529d3cfc1e6b948a77b8dcfc1d23756fc2881c5c3eeac01b77168b1c489008a",
+            "d9e60136d266fc443f41c1ab9bdefbfa5fa4a1890886f80714a1b7a69ca53f59",
+            "b99b637b113725f29c9ad79878e0d62a16c9ab85017af4b1c4960923336f28b0",
+        ],
+    ),
+    (
+        "x_cln-2026-v26.06.8-unspecified-vulnerabilities",
+        [
+            "f8f641e85067bdb94aea11c3ff3921ff0ffb71340324838b5553d3a559c5f895",
+            "3a7a3fa688ac9bf94825fe76d6cc564d58f18923741a4797cbbd7a72a22a4b12",
+            "92e3486819671d442cc14cd6ba900ba21dc5b8198d0fd339b7ef63d684bbbcc4",
+            "c80a4c055b182aa45b22fd7d84c69a001175eb0f6f2254cfb4109914e42559c2",
+            "d823a4a597861f8508d3abc782cb8a271cd406f2f2261221a584a2790ff9c5da",
+            "2207fe1a5010c89bc72ea63160240f3769551bc8d50c39c0f8f0863716bbdd4c",
+        ],
+    ),
+    (
+        "x_coinkite-2026-07-coldcard-weak-seed-entropy",
+        [
+            "b4cfb3554f708df8efb5b577d1d65614f96a4c4fd45f5403ad4e5918d72f4715",
+            "f2b5450329c3bc82fd74a918154d50146e04894f9793699e29795b332fe45d61",
+            "feb0434a26ba42bbe5d66fd4d60186cb59a13616e65cf675bf1d226bd41124b4",
+            "031266c7c5a687067226a3f8191ba052e7d8fe945404f50f8fe44719264c8f27",
+            "a1c71263bb1624e45a455a33b6a3764b1c33bcefda8e320564149ec3299013c0",
+            "f85a279c0079ec0ae68d27917f9852a3e1cefa1632177cd4d17b62cc0c6438db",
+        ],
+    ),
+    (
+        "x_fedimint-2026-v0.11.2-security-fixes",
+        [
+            "edc798cce0ec0fc7e303f5c5fa3eb2cfacad9db6caab78388f37707eb7084cae",
+            "06bb55218774846cfde4cb984d7536f80c48eb15b78d6e935c8590a4338f4b4c",
+            "6ccee61d95fe029b599832a829eeddf32ae4338ff88ed909ab0c612c2d5774f0",
+            "21cc4d740491d199b9235b7ef37fc5378a527304372fe27a58111a3d7446ff5a",
+            "2d3649cb7641b698a13eb084c8fa010b048413cf730aaf9575c72b7fc84e5976",
+            "148c4035896ecaa725edc1f1fb6c8c4bd3e6891064062489c9f0c80864cb699a",
+        ],
+    ),
+    (
+        "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+        [
+            "744b89ba2c66ff7603352c8858220269cc38e98acbab209ef0f50b8ecda6ebac",
+            "29cc38b12ff4445416b1df6ff6fdcf5906adf80f1992b4f2b063e92912079523",
+            "d1bdd29364cc3e538450b80f54861043ba344c8952b7dced36db223422c1ea71",
+            "daf68535aa0ce503d9a0045bbea0e9310f56f77c708dc52f302c11f50a19941a",
+            "b6e76bdcc02d2f72446b8ce559f0e5a1ba704ddf5f613889df0d2efe32503727",
+            "4bc5c56ee819ba05d23c28311b05332d816e7af706828056b3744bcf876815cf",
+        ],
+    ),
+    (
+        "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic",
+        [
+            "b648a2f5c4b2fe198167050fae3519f3182c32c23fb25a9734008041439084a5",
+            "a18e0fe1d92fadd4dfb592fefe39c4035cf06f36e09aa21acdcf655c7d359658",
+            "571854ab3d6df851c91beb510129e619e065581e5540d96bd3f8a04e7bff0723",
+            "52e6e48cd3c5f5e683083b55b358db65c08b075e6af662d811f4518feae9d973",
+            "dc18c6794a4059ec22fbb41e5d42c39b7f2b37916c98ca41dccf74e83373fef8",
+            "3ce043986a23c05dcb7e493cff805cdf6960c97152b13ed7bae4e1cd18b9a6c2",
+        ],
+    ),
+    (
+        "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+        [
+            "4b7e9b2c82f5f3bd5cf5a44379c4cd506a76bdb5960c2efe6f0954ed4938d89b",
+            "29cc38b12ff4445416b1df6ff6fdcf5906adf80f1992b4f2b063e92912079523",
+            "f01bf81dc76557eb91f07f1424d8669ceaf7bb6a1347f6f5fc570ec47c5e9bdd",
+            "271a43a4e950f8eea9530e1e1ce2ee7723f006c7d06470f22939a524463a78d8",
+            "520eac49bc71db4e2eb91b289b962c467b602864dcd46a4ac220ba75d32abda4",
+            "91bad9ed4d11b3c47a3350f26633bbd183c97e0edeed5e43e6a30d0715463385",
+        ],
+    ),
+    (
+        "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
+        [
+            "da5e981eecd3c4217e92b9389043fbaf744275b92839f221bbab40582a001344",
+            "4fc41bb31b37ebe54fd639299cc6ca183a52946e98055839730febf5022be6ab",
+            "23566e0c08a9a291b28a531a25139e3f803bdd73e1a478c2c410da243fef3856",
+            "45e98846fc2a49f5d6a59a2a54de3d6ee2b7bb661dee1d2d9f7717ab218c6778",
+            "7f73ce036a48a646aa299581e5bad4ae762d25cda2d47f9c796a5169af1351be",
+            "0fbce6e54bfaf597a59f59f27979c926daee5faf77057ea51c2f37eeae111fb8",
+        ],
+    ),
+];
 
 // Money, seeds, passphrases, invoices and credentials.
 
@@ -1803,6 +2080,122 @@ fn safety_problems(feed: &Value) -> Vec<String> {
     safety_problems_with(feed, &load_index(), &corpus())
 }
 
+/// `value` as text with object members in name order, so a hash does not
+/// depend on how a file lists them. Strings are written as JSON strings.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(members) => {
+            let mut names: Vec<&String> = members.keys().collect();
+            names.sort();
+            let members: Vec<String> = names
+                .into_iter()
+                .map(|name| {
+                    format!(
+                        "{}:{}",
+                        Value::String(name.clone()),
+                        canonical(&members[name])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Advisory `id`'s operator-facing text, part by part in `PARTS` order, each
+/// in its canonical form. A part a document lacks reads as `null`.
+fn text_parts(
+    id: &str,
+    feed: &Value,
+    index: &Value,
+    corpus: &BTreeMap<String, Value>,
+) -> [String; 6] {
+    let entry = first_by_id(feed).get(id).copied();
+    let row = first_by_id(index).get(id).copied();
+    let record = corpus.get(id);
+    let without = |value: Option<&Value>, names: &[&str]| {
+        value.map_or(Value::Null, |value| {
+            let mut rest = value.clone();
+            if let Some(members) = rest.as_object_mut() {
+                for name in names {
+                    members.remove(*name);
+                }
+            }
+            rest
+        })
+    };
+    let member =
+        |value: Option<&Value>, name: &str| value.map_or(Value::Null, |value| value[name].clone());
+    [
+        member(entry, "playbook"),
+        member(entry, "questions"),
+        without(entry, &["id", "playbook", "questions"]),
+        without(row, &["id"]),
+        record.map_or(Value::Null, |record| {
+            record["database_specific"]["guard_dog"]["playbook"].clone()
+        }),
+        record.map_or(
+            Value::Null,
+            |record| json!({"summary": record["summary"], "details": record["details"]}),
+        ),
+    ]
+    .map(|part| canonical(&part))
+}
+
+/// Every part of an advisory's operator-facing text whose hash differs from
+/// its reviewed row in `table`, with the new hash; every advisory with no row;
+/// every row given twice; and every row for an advisory no document has.
+fn reviewed_text_problems(
+    feed: &Value,
+    index: &Value,
+    corpus: &BTreeMap<String, Value>,
+    table: &[(&str, [&str; 6])],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut ids: BTreeSet<&str> = first_by_id(feed).keys().copied().collect();
+    ids.extend(first_by_id(index).keys().copied());
+    ids.extend(corpus.keys().map(String::as_str));
+    let mut rows = BTreeMap::new();
+    for (id, hashes) in table {
+        if rows.insert(*id, hashes).is_some() {
+            problems.push(format!("{id}: listed twice in REVIEWED_TEXT"));
+        }
+        if !ids.contains(id) {
+            problems.push(format!("{id}: in REVIEWED_TEXT but in no document"));
+        }
+    }
+    for id in ids {
+        let hashes = text_parts(id, feed, index, corpus).map(|part| sha256_hex(&part));
+        let Some(reviewed) = rows.get(id) else {
+            problems.push(format!(
+                "{id}: no row in REVIEWED_TEXT; once its text is reviewed, add (\"{id}\", [\"{}\"])",
+                hashes.join("\", \"")
+            ));
+            continue;
+        };
+        for ((part, hash), reviewed) in PARTS.iter().zip(&hashes).zip(reviewed.iter()) {
+            if hash != reviewed {
+                problems.push(format!(
+                    "{id}: the {part} changed (sha256 {hash}); review the new wording, then update REVIEWED_TEXT in the same commit"
+                ));
+            }
+        }
+    }
+    problems
+}
+
 #[test]
 fn starter_feed_covers_the_reviewed_source_index() {
     let index = load_index();
@@ -3457,5 +3850,144 @@ fn each_document_keeps_its_own_vendor_sentence() {
         problems.iter().any(|problem| problem.contains(&needle)),
         "not refused: the corpus playbook lost a sentence the feed still has\ngot:\n{}",
         problems.join("\n")
+    );
+}
+
+/// A change to one feed entry.
+type EntryChange = fn(&mut Value);
+
+#[test]
+fn every_operator_text_is_pinned_by_hash() {
+    let feed = load_feed();
+    let index = load_index();
+    let corpus = corpus();
+    let problems = reviewed_text_problems(&feed, &index, &corpus, REVIEWED_TEXT);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // A known text gives its known sha256, and member order does not matter.
+    assert_eq!(
+        sha256_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        canonical(&json!({"b": 1, "a": [2, "x\""]})),
+        r#"{"a":[2,"x\""],"b":1}"#
+    );
+
+    let refused = |feed: &Value, index: &Value, corpus: &BTreeMap<String, Value>, needle: &str| {
+        let problems = reviewed_text_problems(feed, index, corpus, REVIEWED_TEXT);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    // One changed word in each part, the steps' order swapped, and a target
+    // renamed are refused, naming the advisory and the part.
+    let changes: [(&str, EntryChange); 5] = [
+        ("feed playbook", |entry| {
+            entry["playbook"][0] = json!("Check the LND version, for example with lncli version.");
+        }),
+        ("feed playbook", |entry| {
+            entry["playbook"].as_array_mut().unwrap().swap(1, 2);
+        }),
+        ("feed questions", |entry| {
+            entry["questions"][0]["question"] = json!("Which LND release is running?");
+        }),
+        ("feed notes", |entry| {
+            entry["severity"]["reason"] = json!("A remote sender can take LND offline.");
+        }),
+        ("feed notes", |entry| {
+            entry["targets"][0]["product"] = json!("lnd");
+        }),
+    ];
+    for (part, change) in changes {
+        let mut broken = feed.clone();
+        change(entry_mut(&mut broken, LND_ONION));
+        refused(
+            &broken,
+            &index,
+            &corpus,
+            &format!("{LND_ONION}: the {part} changed"),
+        );
+    }
+    let mut broken = index.clone();
+    entry_mut(&mut broken, LND_ONION)["inclusion_reason"] =
+        json!("LND operators need an update path for remote traffic.");
+    refused(
+        &feed,
+        &broken,
+        &corpus,
+        &format!("{LND_ONION}: the index entry changed"),
+    );
+    let broken = with_corpus_step(&corpus, LND_ONION, "Check the version again.");
+    refused(
+        &feed,
+        &index,
+        &broken,
+        &format!("{LND_ONION}: the corpus playbook changed"),
+    );
+    for field in ["summary", "details"] {
+        let mut broken = corpus.clone();
+        broken.get_mut(LND_ONION).unwrap()[field] =
+            json!("LND: a crafted onion packet can crash the node.");
+        refused(
+            &feed,
+            &index,
+            &broken,
+            &format!("{LND_ONION}: the corpus summary and details changed"),
+        );
+    }
+    // Round 4's unreviewed payment sentence, and a sentence dropped from the
+    // Alby Hub corpus playbook only.
+    let mut broken = feed.clone();
+    let first = &mut entry_mut(&mut broken, BTCPAY_MACAROONS)["playbook"][0];
+    *first = json!(format!(
+        "{} Use Lightning to cover the test fee.",
+        first.as_str().unwrap()
+    ));
+    refused(
+        &broken,
+        &index,
+        &corpus,
+        &format!("{BTCPAY_MACAROONS}: the feed playbook changed"),
+    );
+    let vendor = vendor_sentence_of(ALBY_HUB).unwrap();
+    let mut broken = corpus.clone();
+    broken.get_mut(ALBY_HUB).unwrap()["database_specific"]["guard_dog"]["playbook"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|step| step != vendor.as_str());
+    refused(
+        &feed,
+        &index,
+        &broken,
+        &format!("{ALBY_HUB}: the corpus playbook changed"),
+    );
+    // A row dropped, a row for an advisory no document has, and a row given
+    // twice.
+    let check = |table: &[(&str, [&str; 6])], needle: &str| {
+        let problems = reviewed_text_problems(&feed, &index, &corpus, table);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    let (first_id, _) = REVIEWED_TEXT[0];
+    check(
+        &REVIEWED_TEXT[1..],
+        &format!("{first_id}: no row in REVIEWED_TEXT"),
+    );
+    let mut table = REVIEWED_TEXT.to_vec();
+    table.push(("x_unreviewed-2026-extra", REVIEWED_TEXT[0].1));
+    check(
+        &table,
+        "x_unreviewed-2026-extra: in REVIEWED_TEXT but in no document",
+    );
+    let mut table = REVIEWED_TEXT.to_vec();
+    table.push(REVIEWED_TEXT[0]);
+    check(
+        &table,
+        &format!("{first_id}: listed twice in REVIEWED_TEXT"),
     );
 }
