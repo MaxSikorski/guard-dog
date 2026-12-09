@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use gd_core::Untrusted;
 use gd_core::catalog::{
     self, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS, Pattern,
-    READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source, Unreadable,
-    VersionMatch, normalise_image,
+    Probe, ProbeKind, READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source,
+    TLS_PIN_MARKER, Unreadable, VersionMatch, normalise_image,
 };
 use regex::Regex;
 use toml::{Table, Value};
@@ -397,14 +397,52 @@ struct Recorded {
 }
 
 /// What each recorded call in the manifest is, as the loaded entry's `[version.call]`
-/// spells it: (manifest text, form, descriptor).
+/// spells it: (manifest text, form, descriptor). The lab records LND's and Core
+/// Lightning's version replies over their pinned REST APIs (`lab/up.sh`, the
+/// identification step); the manifest names the command line that cross-checked the same
+/// version (`lncli version`, `lightning-cli getinfo`).
 const RECORDED_CALLS: [(&str, &str, &str); 5] = [
     ("bitcoin-cli getnetworkinfo", "rpc", "getnetworkinfo"),
-    ("lightning-cli getinfo", "cli", "lightning-cli getinfo"),
-    ("lncli version", "grpc", "verrpc.Versioner/GetVersion"),
+    ("lightning-cli getinfo", "http", "POST /v1/getinfo"),
+    ("lncli version", "http", "GET /v2/versioner/version"),
     ("NUT-06 GET /v1/info", "http", "GET /v1/info"),
     ("NIP-11 GET /", "http", "GET /"),
 ];
+
+/// The 401 challenge `lab/up.sh` requires from bitcoind's unauthenticated call before it
+/// records anything (`lab_compose.rs` keeps that check in the script). The header itself is
+/// not recorded yet, so the judge uses the value the script demands.
+const LAB_CHALLENGE: &str = r#"Basic realm="jsonrpc""#;
+
+/// The reply the lab proves for a gate probe that reads no body: the pin marker for a
+/// `tls-pin` probe (`lab/up.sh` makes every REST call under the node's pinned key and
+/// checks that a wrong pin is refused) and the 401 challenge for an `rpc-challenge` probe.
+/// `None` for a probe whose reply is a field of a body.
+fn lab_gate_reply(probe: &Probe) -> Option<Untrusted<String>> {
+    match probe.kind() {
+        ProbeKind::TlsPin => Some(u(TLS_PIN_MARKER)),
+        ProbeKind::RpcChallenge => Some(u(LAB_CHALLENGE)),
+        _ => None,
+    }
+}
+
+/// The replies a one-request entry takes apart from its document, as the lab proves them:
+/// one per `rpc-challenge` or `tls-pin` identity probe, in file order.
+fn apart(e: &Entry) -> Vec<Untrusted<String>> {
+    e.identity_probes()
+        .into_iter()
+        .filter_map(lab_gate_reply)
+        .collect()
+}
+
+/// One reply per identity probe of `e`: the lab's gate reply for a `tls-pin` or
+/// `rpc-challenge` probe, and `reply` for every other probe.
+fn probe_replies(e: &Entry, reply: &str) -> Vec<Untrusted<String>> {
+    e.identity_probes()
+        .into_iter()
+        .map(|p| lab_gate_reply(p).unwrap_or_else(|| u(reply)))
+        .collect()
+}
 
 /// Reads the `# <svc> reported "<raw>" (...)` comments and the `[[service]]`
 /// block that follows each one from the lab's recorded manifest.
@@ -516,19 +554,26 @@ fn check_recordings_with_documents(
                         "recording {n} ({id}): the recorded probe reply does not identify the entry"
                     )
                 };
-                let (_, file, envelope) = RECORDED_PROBES
-                    .iter()
-                    .find(|(owner, _, _)| *owner == id)
-                    .ok_or_else(missing)?;
+                // A probe that reads a body reads the recorded probe file; a gate that reads
+                // none (the pin, the 401 challenge) gets the reply the lab proves for it.
+                let probe_file = RECORDED_PROBES.iter().find(|(owner, _, _)| *owner == id);
                 let key = ep();
-                if (file, envelope) == (vfile, venvelope) {
-                    let (identity, version) = e.identify_and_read_reply(&key, &u(&document));
+                if probe_file
+                    .is_some_and(|(_, file, envelope)| (file, envelope) == (vfile, venvelope))
+                {
+                    let (identity, version) =
+                        e.identify_and_read_reply(&key, &apart(&e), &u(&document));
                     version.filter(|_| identity.is_read()).ok_or_else(missing)?
                 } else {
                     let replies = e
                         .identity_probes()
-                        .iter()
-                        .map(|probe| recorded_reply(file, envelope, probe.field()))
+                        .into_iter()
+                        .map(|probe| {
+                            lab_gate_reply(probe).or_else(|| {
+                                let (_, file, envelope) = probe_file?;
+                                recorded_reply(file, envelope, probe.field())
+                            })
+                        })
                         .collect::<Option<Vec<_>>>()
                         .ok_or_else(missing)?;
                     let proof = e
@@ -1202,12 +1247,12 @@ fn the_recordings_judge_asks_the_loaded_entry() {
         "regex".into(),
         Value::String(r"^v(?P<version>26\.06\.8)$".into()),
     );
-    // The entry's own example must still load, so it moves with the regex.
-    let ex = v["examples"].as_array_mut().unwrap()[0]
-        .as_table_mut()
-        .unwrap();
-    ex.insert("raw".into(), Value::String("v26.06.8".into()));
-    ex.insert("version".into(), Value::String("26.06.8".into()));
+    // The entry's own examples must still load, so they move with the regex.
+    for ex in v["examples"].as_array_mut().unwrap() {
+        let ex = ex.as_table_mut().unwrap();
+        ex.insert("raw".into(), Value::String("v26.06.8".into()));
+        ex.insert("version".into(), Value::String("26.06.8".into()));
+    }
     let n = rec.iter().position(|r| r.service == "cln").unwrap();
     let Err(e) = check_recordings(&changed, &rec) else {
         panic!("judge accepted a reply the loaded entry refuses");
@@ -1296,7 +1341,7 @@ fn version_regexes_read_other_forms_of_the_same_product() {
     .enumerate()
     {
         assert!(
-            core.identify_and_read_reply(&key, &core_document(raw))
+            core.identify_and_read_reply(&key, &apart(core), &core_document(raw))
                 .1
                 .as_ref()
                 .and_then(VersionMatch::read)
@@ -1304,12 +1349,8 @@ fn version_regexes_read_other_forms_of_the_same_product() {
             "bitcoin-core: wrong read for case {n}"
         );
     }
-    let cln = all.get("core-lightning").unwrap();
-    let key = ck();
-    let ReplyMatch::Read(cln) = cln.identify_image(&key, &u("elementsproject/lightningd:v26.06.9"))
-    else {
-        panic!("core-lightning: lab image did not identify the product");
-    };
+    let cln = identified(all.get("core-lightning").unwrap(), "");
+    let key = ep();
     for (n, (raw, want)) in [
         ("v26.06.9", Some("26.06.9")),
         ("v24.11", Some("24.11")),
@@ -1550,7 +1591,7 @@ fn broken_entries_are_refused() {
     let summary = "The reference Bitcoin full node and wallet.";
     let argv = "argv = [\"lightning-cli\", \"getinfo\"]";
     let regex = r"regex = '^/Satoshi:(?P<version>0\.\d+\.\d+|[1-9]\d*\.\d+)(?:\.0)?/$'";
-    let cred = "credential = \"rpcauth user with rpcwhitelist=<user>:getnetworkinfo\"";
+    let cred = "credential = \"rpcauth user with rpcwhitelist=<user>:getnetworkinfo,getblockchaininfo and rpcwhitelistdefault=0\"";
     let feed = "release_feed = \"https://github.com/bitcoin/bitcoin/releases.atom\"";
 
     // ids
@@ -2638,9 +2679,11 @@ fn entries_on_port_finds_entries_sorted_by_id() {
     assert!(cat.entries_on_port(65535).is_empty());
 }
 
-/// The identity probe reply of each network-source entry that matches it.
-const IDENTITY_REPLIES: [(&str, &str); 4] = [
+/// The identity probe reply of each network-source entry that matches it (a gate that
+/// reads no body gets the lab's gate reply, so Core Lightning's pin needs none here).
+const IDENTITY_REPLIES: [(&str, &str); 5] = [
     ("bitcoin-core", "/Satoshi:32.1.0/"),
+    ("core-lightning", ""),
     ("lnd", "SERVER_ACTIVE"),
     ("nutshell", "Nutshell/0.21.0"),
     ("strfry", "git+https://github.com/hoytech/strfry.git"),
@@ -2686,7 +2729,7 @@ fn round_29_one_request_entries_read_one_document() {
     let core = cat.get("bitcoin-core").expect("case 1: entry");
     let nut = cat.get("nutshell").expect("case 2: entry");
     let software_only = u(&serde_json::json!({ "software": STRFRY_SOFTWARE }).to_string());
-    let (identity, version) = fry.identify_and_read_reply(&key, &software_only);
+    let (identity, version) = fry.identify_and_read_reply(&key, &apart(fry), &software_only);
     let proof = identity.read().expect("case 0: identity");
     assert!(
         version == Some(VersionMatch::Unreadable(Unreadable::MissingEvidence)),
@@ -2698,7 +2741,7 @@ fn round_29_one_request_entries_read_one_document() {
         "case 0: detached version"
     );
     let (identity, version) =
-        fry.identify_and_read_reply(&key, &strfry_document("other-relay", "1.1.2"));
+        fry.identify_and_read_reply(&key, &apart(fry), &strfry_document("other-relay", "1.1.2"));
     assert!(matches!(identity, ReplyMatch::NoMatch), "case 1: identity");
     assert!(version.is_none(), "case 1: version");
 
@@ -2710,7 +2753,7 @@ fn round_29_one_request_entries_read_one_document() {
     .into_iter()
     .enumerate()
     {
-        let (identity, version) = entry.identify_and_read_reply(&key, &document);
+        let (identity, version) = entry.identify_and_read_reply(&key, &apart(entry), &document);
         let proof = identity
             .read()
             .unwrap_or_else(|| panic!("case {i}: identity"));
@@ -2765,7 +2808,7 @@ fn round_29_one_request_entries_read_one_document() {
     .into_iter()
     .enumerate()
     {
-        let (identity, version) = entry.identify_and_read_reply(&key, &document);
+        let (identity, version) = entry.identify_and_read_reply(&key, &apart(entry), &document);
         assert!(
             matches!(identity, ReplyMatch::Unreadable(Unreadable::MissingEvidence)),
             "case {i}: document identity"
@@ -2788,7 +2831,7 @@ fn round_30_repeated_members_are_not_evidence() {
     .enumerate()
     {
         let document = u(&format!(r#"{{"software":"{STRFRY_SOFTWARE}",{members}}}"#));
-        let (identity, version) = fry.identify_and_read_reply(&key, &document);
+        let (identity, version) = fry.identify_and_read_reply(&key, &apart(fry), &document);
         assert!(
             matches!(
                 identity,
@@ -2837,7 +2880,7 @@ fn round_31_failed_rpc_replies_are_not_evidence() {
     let original =
         parse_json(&document, "bitcoin-core").unwrap_or_else(|_| panic!("case 0: document"));
 
-    let (identity, version) = core.identify_and_read_reply(&key, &u(&document));
+    let (identity, version) = core.identify_and_read_reply(&key, &apart(core), &u(&document));
     assert!(identity.is_read(), "case 4: identity");
     assert!(
         version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
@@ -2859,7 +2902,7 @@ fn round_31_failed_rpc_replies_are_not_evidence() {
         copy.to_string()
     });
     for (i, copy) in cases.iter().enumerate() {
-        let (identity, version) = core.identify_and_read_reply(&key, &u(copy));
+        let (identity, version) = core.identify_and_read_reply(&key, &apart(core), &u(copy));
         assert!(
             matches!(
                 identity,
@@ -2967,9 +3010,10 @@ fn endpoint_keys_keep_ipv6_zone_ids_exact() {
     );
 }
 
-/// The proof of identity for an entry, from its probe reply; panics when it is not `Read`.
+/// The proof of identity for an entry, from its probe reply and the lab's gate replies;
+/// panics when it is not `Read`.
 fn identified<'e>(e: &'e Entry, reply: &str) -> Identified<'e> {
-    match e.identify_endpoint(&ep(), &[u(reply)]) {
+    match e.identify_endpoint(&ep(), &probe_replies(e, reply)) {
         ReplyMatch::Read(i) => i,
         other => panic!("{}: not identified: {other:?}", e.id()),
     }
@@ -2982,14 +3026,21 @@ fn identity_comes_before_the_version() {
     let fry = cat.get("strfry").unwrap();
     assert!(
         matches!(
-            fry.identify_and_read_reply(&ep(), &strfry_document("other-relay", "1.1.2"))
-                .0,
+            fry.identify_and_read_reply(
+                &ep(),
+                &apart(fry),
+                &strfry_document("other-relay", "1.1.2")
+            )
+            .0,
             ReplyMatch::NoMatch
         ),
         "case 0: identity"
     );
-    let (identity, read) =
-        fry.identify_and_read_reply(&ep(), &strfry_document(STRFRY_SOFTWARE, "1.1.2"));
+    let (identity, read) = fry.identify_and_read_reply(
+        &ep(),
+        &apart(fry),
+        &strfry_document(STRFRY_SOFTWARE, "1.1.2"),
+    );
     let id = identity.read().expect("case 0: identity");
     assert!(
         read.as_ref().and_then(VersionMatch::read) == Some("1.1.2"),
@@ -2999,7 +3050,7 @@ fn identity_comes_before_the_version() {
     assert_eq!(id.by(), IdentifiedBy::Probes);
     // The wrong number of replies, or none, is missing evidence.
     let lnd = cat.get("lnd").unwrap();
-    let extra_replies = [u("a"), u("b")];
+    let extra_replies = [u(TLS_PIN_MARKER), u("SERVER_ACTIVE"), u("SERVER_ACTIVE")];
     for (i, replies) in [&[][..], &extra_replies[..]].into_iter().enumerate() {
         assert!(
             matches!(
@@ -3013,7 +3064,7 @@ fn identity_comes_before_the_version() {
     // Bitcoin Core: the identity probe refuses Knots and anything partial.
     let core = cat.get("bitcoin-core").unwrap();
     let (identity, version) =
-        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:32.1.0/"));
+        core.identify_and_read_reply(&ep(), &apart(core), &core_document("/Satoshi:32.1.0/"));
     assert!(identity.is_read(), "case 0: identity");
     assert!(
         version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
@@ -3029,7 +3080,8 @@ fn identity_comes_before_the_version() {
     {
         assert!(
             matches!(
-                core.identify_and_read_reply(&ep(), &core_document(raw)).0,
+                core.identify_and_read_reply(&ep(), &apart(core), &core_document(raw))
+                    .0,
                 ReplyMatch::NoMatch
             ),
             "bitcoin-core: reply {n} was identified"
@@ -3052,14 +3104,24 @@ fn identity_comes_before_the_version() {
             == VersionMatch::Unreadable(Unreadable::MissingEvidence),
         "case 1: version"
     );
+    // Core Lightning's version is read over pinned clnrest: its image names the product,
+    // but only the pinned endpoint's proof reads the version.
     let cln = cat.get("core-lightning").unwrap();
     let cln_image = match cln.identify_image(&ck(), &u("elementsproject/lightningd:v26.06.9")) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
     assert!(
-        cln_image.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
-        "case 0: version"
+        cln_image.read_version(&ck(), &u("v26.06.9"))
+            == VersionMatch::Unreadable(Unreadable::MissingEvidence),
+        "case 2: version"
+    );
+    assert!(
+        identified(cln, "")
+            .read_version(&ep(), &u("v26.06.9"))
+            .read()
+            == Some("26.06.9"),
+        "case 3: version"
     );
     assert!(matches!(
         cln.identify_endpoint(&ep(), &[]),
@@ -3197,7 +3259,7 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
     // A release candidate is identified by Bitcoin Core's probe, and its version is unread.
     let core = cat.get("bitcoin-core").unwrap();
     let (identity, version) =
-        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:0.21.0rc1/"));
+        core.identify_and_read_reply(&ep(), &apart(core), &core_document("/Satoshi:0.21.0rc1/"));
     assert!(identity.is_read(), "case 0: identity");
     assert!(
         version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
@@ -3222,9 +3284,9 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
         let long = format!("{}{}", "1".repeat(MAX_REPLY), ".0.0");
         let key = ep();
         let (identity, version) = match e.id() {
-            "bitcoin-core" => e.identify_and_read_reply(&key, &core_document(&long)),
-            "nutshell" => e.identify_and_read_reply(&key, &nutshell_document(&long)),
-            "strfry" => e.identify_and_read_reply(&key, &strfry_document(reply, &long)),
+            "bitcoin-core" => e.identify_and_read_reply(&key, &apart(e), &core_document(&long)),
+            "nutshell" => e.identify_and_read_reply(&key, &apart(e), &nutshell_document(&long)),
+            "strfry" => e.identify_and_read_reply(&key, &apart(e), &strfry_document(reply, &long)),
             _ => {
                 let proof = identified(e, reply);
                 let version = proof.read_version(&key, &u(&long));
@@ -3255,11 +3317,18 @@ fn an_identified_product_with_an_unreadable_version_is_kept() {
 fn a_network_source_needs_an_identity_probe() {
     // Codex catalog r2 HIGH 1: no identity check on the endpoint, no network source.
     let lnd = text_of("lnd");
-    let block = "[[recognize.probes]]\nkind = \"grpc\"\nmethod = \"lnrpc.State/GetState\"\nport = 10009\nfield = \"state\"\nmatch = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'\n\n";
+    let rest = "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 8080\n\n[[recognize.probes]]\nkind = \"http\"\nmethod = \"GET\"\npath = \"/v1/state\"\nport = 8080\nfield = \"state\"\nmatch = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'\n\n";
     refused(
         "lnd",
-        &replaced(&lnd, block, ""),
-        "a network source needs a recognize.probes item",
+        &replaced(&lnd, rest, ""),
+        "version: a network source needs a recognize.probes item",
+    );
+    // A version alternative is held to the same rule on its own endpoint.
+    let grpc = "[[recognize.probes]]\nkind = \"grpc\"\nmethod = \"lnrpc.State/GetState\"\nport = 10009\nfield = \"state\"\nmatch = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'\n\n";
+    refused(
+        "lnd",
+        &replaced(&lnd, grpc, ""),
+        "version.alternatives[0]: a network source needs a recognize.probes item on version.alternatives[0].endpoint_port",
     );
     // A probe on another port is not the identity of this endpoint.
     let nutshell = text_of("nutshell");
@@ -3285,9 +3354,9 @@ fn version_call_exposes_what_the_scanner_needs() {
     let cat = catalog::embedded().unwrap();
     let lnd = cat.get("lnd").unwrap();
     let v = lnd.version_call();
-    assert_eq!(v.source(), catalog::Source::Grpc);
+    assert_eq!(v.source(), catalog::Source::Http);
     assert!(
-        v.endpoint_port() == Some(10009),
+        v.endpoint_port() == Some(8080),
         "lnd: version.call.port differs"
     );
     assert!(
@@ -3296,8 +3365,10 @@ fn version_call_exposes_what_the_scanner_needs() {
     );
     assert!(
         v.call().call().map(catalog::Call::kind)
-            == Some(&catalog::CallKind::Grpc {
-                method: "verrpc.Versioner/GetVersion".into()
+            == Some(&catalog::CallKind::Http {
+                method: catalog::HttpMethod::Get,
+                path: "/v2/versioner/version".into(),
+                accept: None
             }),
         "lnd: version.call kind or method differs"
     );
@@ -3311,6 +3382,7 @@ fn version_call_exposes_what_the_scanner_needs() {
     assert!(
         fry.call().call().map(catalog::Call::kind)
             == Some(&catalog::CallKind::Http {
+                method: catalog::HttpMethod::Get,
                 path: "/".into(),
                 accept: Some("application/nostr+json".into())
             }),
@@ -4328,8 +4400,14 @@ fn errors_never_quote_untrusted_values() {
     check(err, "bundles[0] has a secret shape: control byte");
     let argv = "argv = [\"lightning-cli\", \"getinfo\"]";
     for (to, label) in [
-        ("[\"QZXMARK/x\", \"getinfo\"]", "version.call.argv[0]"),
-        ("[\"lightning-cli\", \"QZXMARK;x\"]", "version.call.argv[1]"),
+        (
+            "[\"QZXMARK/x\", \"getinfo\"]",
+            "version.alternatives[0].call.argv[0]",
+        ),
+        (
+            "[\"lightning-cli\", \"QZXMARK;x\"]",
+            "version.alternatives[0].call.argv[1]",
+        ),
         ("[\"lightning-cli\", \"qzxmark\"]", "READ_ONLY_CALLS"),
     ] {
         check(
@@ -4509,10 +4587,10 @@ fn reply_field(document: &str, envelope: &str, field: &str) -> Option<Untrusted<
 
 #[test]
 fn probes_read_the_recorded_replies() {
-    // Opus catalog r2 LOW 3, Codex r4 LOW 1: each entry's identity probe and version regex
+    // Opus catalog r2 LOW 3, Codex r4 LOW 1: each entry's identity probes and version regex
     // read the lab's own recorded replies, taking the field names from the loaded entry. The
-    // lnd file is the REST `GET /v1/state` reply; its `state` is the same as gRPC `GetState`'s,
-    // which the probe calls today (K1 moves the probe to REST).
+    // lnd file is the REST `GET /v1/state` reply its REST probe reads; a gate that reads no
+    // body (the pin, the 401 challenge) gets the reply the lab proves for it.
     let cat = catalog::embedded().unwrap();
     let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
     for (id, probe_file, envelope) in RECORDED_PROBES {
@@ -4525,21 +4603,29 @@ fn probes_read_the_recorded_replies() {
         };
         let e = cat.get(id).unwrap();
         let missing = format!("{id}: the recorded reply has no field named by the catalog");
-        let probe_field = e.identity_probes()[0].field();
         let key = ep();
         let version_field = e.version_call().call().field();
         let version = if probe_file == version_file {
             let document = recorded_document_at(&root(), probe_file)
                 .unwrap_or_else(|_| panic!("case 0: recorded reply"));
-            let (identity, version) = e.identify_and_read_reply(&key, &Untrusted::new(document));
+            let (identity, version) =
+                e.identify_and_read_reply(&key, &apart(e), &Untrusted::new(document));
             assert!(identity.is_read(), "case 0: identity");
             version.as_ref().and_then(VersionMatch::read) == Some(expected)
         } else {
-            let probe_reply = recorded_reply(probe_file, envelope, probe_field).expect(&missing);
+            let replies: Vec<_> = e
+                .identity_probes()
+                .into_iter()
+                .map(|p| {
+                    lab_gate_reply(p)
+                        .or_else(|| recorded_reply(probe_file, envelope, p.field()))
+                        .expect(&missing)
+                })
+                .collect();
             let version_reply =
                 recorded_reply(version_file, envelope, version_field).expect(&missing);
             let proof = e
-                .identify_endpoint(&key, &[probe_reply])
+                .identify_endpoint(&key, &replies)
                 .read()
                 .unwrap_or_else(|| {
                     panic!("{id}: the recorded probe reply did not identify the product")
@@ -4556,18 +4642,34 @@ fn probes_read_the_recorded_replies() {
             "{id}: the manifest version differs from the expected one"
         );
     }
+    // Core Lightning has no probe file: its pinned handshake identifies it, and the
+    // recorded clnrest reply gives the version.
+    let cln = cat.get("core-lightning").unwrap();
+    let version_reply = recorded_reply("cln/getinfo.json", "", cln.version_call().call().field())
+        .expect("core-lightning: the recorded reply has no field named by the catalog");
+    assert!(
+        identified(cln, "")
+            .read_version(&ep(), &version_reply)
+            .read()
+            == Some("26.06.9"),
+        "core-lightning: the recorded version reply did not give the expected version"
+    );
     // A catalog field the recorded reply does not have fails the lookup.
-    let changed = replaced(&text_of("lnd"), "field = \"state\"", "field = \"status\"");
+    let changed = replaced(
+        &text_of("lnd"),
+        "path = \"/v1/state\"\nport = 8080\nfield = \"state\"",
+        "path = \"/v1/state\"\nport = 8080\nfield = \"status\"",
+    );
     let lnd_changed = catalog::load("lnd", &changed).unwrap();
     assert!(
-        lnd_changed.identity_probes()[0].field() == "status",
-        "lnd: recognize.probes[0].field differs"
+        lnd_changed.identity_probes()[1].field() == "status",
+        "lnd: the REST state probe's field differs"
     );
     assert!(
         recorded_reply(
             "lnd/state.json",
             "",
-            lnd_changed.identity_probes()[0].field()
+            lnd_changed.identity_probes()[1].field()
         )
         .is_none()
     );
@@ -4580,7 +4682,7 @@ fn probes_read_the_recorded_replies() {
     )
     .unwrap();
     assert!(matches!(
-        lnd.identify_endpoint(&ep(), &[fry_software]),
+        lnd.identify_endpoint(&ep(), &[u(TLS_PIN_MARKER), fry_software]),
         ReplyMatch::NoMatch
     ));
 }
@@ -4662,8 +4764,11 @@ fn identity_matches_the_product_marker_only() {
     // with the product kept, not "not this product".
     let cat = catalog::embedded().unwrap();
     let core = cat.get("bitcoin-core").unwrap();
-    let (identity, version) =
-        core.identify_and_read_reply(&ep(), &core_document("/Satoshi:28.1.0(mynode)/"));
+    let (identity, version) = core.identify_and_read_reply(
+        &ep(),
+        &apart(core),
+        &core_document("/Satoshi:28.1.0(mynode)/"),
+    );
     assert!(identity.is_read(), "case 0: identity");
     assert!(
         version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
@@ -4675,7 +4780,7 @@ fn identity_matches_the_product_marker_only() {
     {
         assert!(
             matches!(
-                core.identify_and_read_reply(&ep(), &core_document(ok)).0,
+                core.identify_and_read_reply(&ep(), &apart(core), &core_document(ok)).0,
                 ReplyMatch::Read(proof) if proof.entry().id() == "bitcoin-core"
             ),
             "bitcoin-core: reply {n} was not identified"
@@ -4693,22 +4798,26 @@ fn identity_matches_the_product_marker_only() {
     {
         assert!(
             matches!(
-                core.identify_and_read_reply(&ep(), &core_document(raw)).0,
+                core.identify_and_read_reply(&ep(), &apart(core), &core_document(raw))
+                    .0,
                 ReplyMatch::NoMatch
             ),
             "bitcoin-core: look-alike {n} was identified"
         );
     }
     let nut = cat.get("nutshell").unwrap();
-    let (identity, version) =
-        nut.identify_and_read_reply(&ep(), &nutshell_document("Nutshell/0.21.0-rc1"));
+    let (identity, version) = nut.identify_and_read_reply(
+        &ep(),
+        &apart(nut),
+        &nutshell_document("Nutshell/0.21.0-rc1"),
+    );
     assert!(identity.is_read(), "case 0: identity");
     assert!(
         version == Some(VersionMatch::Unreadable(Unreadable::NotAVersion)),
         "case 0: version"
     );
     let (identity, version) =
-        nut.identify_and_read_reply(&ep(), &nutshell_document("Nutshell/0.21.0"));
+        nut.identify_and_read_reply(&ep(), &apart(nut), &nutshell_document("Nutshell/0.21.0"));
     assert!(identity.is_read(), "case 1: identity");
     assert!(
         version.as_ref().and_then(VersionMatch::read) == Some("0.21.0"),
@@ -4725,7 +4834,7 @@ fn identity_matches_the_product_marker_only() {
     {
         assert!(
             matches!(
-                nut.identify_and_read_reply(&ep(), &nutshell_document(raw))
+                nut.identify_and_read_reply(&ep(), &apart(nut), &nutshell_document(raw))
                     .0,
                 ReplyMatch::NoMatch
             ),
@@ -4752,7 +4861,7 @@ fn round_21_only_core_release_numbers_identify_bitcoin_core() {
     {
         assert!(
             matches!(
-                core.identify_and_read_reply(&ep(), &core_document(reply)).0,
+                core.identify_and_read_reply(&ep(), &apart(core), &core_document(reply)).0,
                 ReplyMatch::Read(proof) if proof.entry().id() == "bitcoin-core"
             ),
             "accepted case {i}"
@@ -4771,7 +4880,8 @@ fn round_21_only_core_release_numbers_identify_bitcoin_core() {
     {
         assert!(
             matches!(
-                core.identify_and_read_reply(&ep(), &core_document(reply)).0,
+                core.identify_and_read_reply(&ep(), &apart(core), &core_document(reply))
+                    .0,
                 ReplyMatch::NoMatch
             ),
             "refused case {i}"
@@ -4790,12 +4900,13 @@ fn identity_is_bound_to_one_observation() {
     let b = key(11, 10009);
     assert!(a != b, "case 0: peer");
     assert!(a != key(10, 10010), "case 1: peer port");
-    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[u("SERVER_ACTIVE")]) else {
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &probe_replies(lnd, "SERVER_ACTIVE"))
+    else {
         panic!("case 0: identity proof");
     };
     assert!(
         matches!(
-            lnd.identify_endpoint(&b, &[u("other-service")]),
+            lnd.identify_endpoint(&b, &probe_replies(lnd, "other-service")),
             ReplyMatch::NoMatch
         ),
         "case 1: identity"
@@ -4812,23 +4923,26 @@ fn identity_is_bound_to_one_observation() {
     // The key shows nothing of its contents.
     assert_eq!(format!("{a:?}"), "EndpointKey(..)");
     // An image proof is bound to the container it was taken from, never to the image name.
+    // No shipped entry reads its version by image any more, so a made-up image-label entry
+    // stands in.
+    let img = catalog::load("svc-image", &synthetic("svc-image")).unwrap();
     let cln = cat.get("core-lightning").unwrap();
     let cont = |runtime: &str, id: &str| {
         EndpointKey::for_container(runtime, TEST_CONNECTION, &u(TEST_DAEMON), &u(id)).unwrap()
     };
     let ka = cont("docker", "aaaa1111");
     let kb = cont("docker", "bbbb2222");
-    let by_image = match cln.identify_image(&ka, &u("elementsproject/lightningd:v26.06.9")) {
+    let by_image = match img.identify_image(&ka, &u("docker.io/o/svc-image:2.1.0")) {
         ReplyMatch::Read(i) => i,
         other => panic!("{other:?}"),
     };
     assert!(
-        by_image.read_version(&ka, &u("v26.06.9")).read() == Some("26.06.9"),
+        by_image.read_version(&ka, &u("2.1.0")).read() == Some("2.1.0"),
         "case 0: version"
     );
     // A second container of the same image (another tag) is not this proof's container.
     assert!(
-        cln.identify_image(&kb, &u("elementsproject/lightningd:v26.06.8"))
+        img.identify_image(&kb, &u("docker.io/o/svc-image:2.1.1"))
             .is_read()
     );
     for (i, other) in [
@@ -4840,7 +4954,7 @@ fn identity_is_bound_to_one_observation() {
     .enumerate()
     {
         assert!(
-            by_image.read_version(other, &u("v26.06.9"))
+            by_image.read_version(other, &u("2.1.0"))
                 == VersionMatch::Unreadable(Unreadable::MissingEvidence),
             "case {i}: version"
         );
@@ -4852,7 +4966,7 @@ fn identity_is_bound_to_one_observation() {
         ReplyMatch::Unreadable(Unreadable::MissingEvidence)
     ));
     assert!(matches!(
-        lnd.identify_endpoint(&ka, &[u("SERVER_ACTIVE")]),
+        lnd.identify_endpoint(&ka, &probe_replies(lnd, "SERVER_ACTIVE")),
         ReplyMatch::Unreadable(Unreadable::MissingEvidence)
     ));
     // A container key needs a runtime slug and a well-formed id.
@@ -4887,12 +5001,24 @@ fn identity_is_bound_to_one_observation() {
     );
 }
 
+/// LND's identity replies from the lab recording: the pin marker and the recorded REST
+/// `state`.
+fn lnd_recorded_identity(lnd: &Entry) -> Vec<Untrusted<String>> {
+    lnd.identity_probes()
+        .into_iter()
+        .map(|p| {
+            lab_gate_reply(p)
+                .or_else(|| recorded_reply("lnd/state.json", "", p.field()))
+                .expect("case 0: probe reply")
+        })
+        .collect()
+}
+
 #[test]
 fn round_26_network_keys_differ_by_connected_peer() {
     let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
     let lnd = cat.get("lnd").expect("case 0: entry");
-    let probe = recorded_reply("lnd/state.json", "", lnd.identity_probes()[0].field())
-        .expect("case 0: probe reply");
+    let probe = lnd_recorded_identity(lnd);
     let version = recorded_reply(
         "lnd/versioner-version.json",
         "",
@@ -4901,7 +5027,7 @@ fn round_26_network_keys_differ_by_connected_peer() {
     .expect("case 0: version reply");
     let a = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "relay.test");
     let b = EndpointKey::new(SocketAddr::from(([192, 0, 2, 11], 10009)), "relay.test");
-    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[probe]) else {
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &probe) else {
         panic!("case 0: identity proof");
     };
     assert!(
@@ -4914,8 +5040,7 @@ fn round_26_network_keys_differ_by_connected_peer() {
 fn round_27_network_keys_bind_the_requested_authority() {
     let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
     let lnd = cat.get("lnd").expect("case 0: entry");
-    let probe = recorded_reply("lnd/state.json", "", lnd.identity_probes()[0].field())
-        .expect("case 0: probe reply");
+    let probe = lnd_recorded_identity(lnd);
     let version = recorded_reply(
         "lnd/versioner-version.json",
         "",
@@ -4924,7 +5049,7 @@ fn round_27_network_keys_bind_the_requested_authority() {
     .expect("case 0: version reply");
     let a = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "a.test");
     let b = EndpointKey::new(SocketAddr::from(([192, 0, 2, 10], 10009)), "b.test");
-    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &[probe]) else {
+    let ReplyMatch::Read(proof) = lnd.identify_endpoint(&a, &probe) else {
         panic!("case 0: identity proof");
     };
     assert!(
@@ -4949,22 +5074,20 @@ fn round_27_network_keys_bind_the_requested_authority() {
 
 #[test]
 fn round_24_container_proofs_do_not_cross_daemons() {
-    let cat = catalog::embedded().unwrap_or_else(|_| panic!("case 0: catalog"));
-    let cln = cat
-        .get("core-lightning")
-        .unwrap_or_else(|| panic!("case 0: entry"));
+    // No shipped entry reads its version by image any more: a made-up image-label entry.
+    let img = catalog::load("svc-image", &synthetic("svc-image"))
+        .unwrap_or_else(|_| panic!("case 0: entry"));
     let key =
         |daemon: &str| EndpointKey::for_container("docker", TEST_CONNECTION, &u(daemon), &u("c1"));
     let a = key("fake-daemon:aaaa").unwrap_or_else(|| panic!("case 0: daemon key"));
     let b = key("fake-daemon:bbbb").unwrap_or_else(|| panic!("case 1: daemon key"));
     assert!(a != b, "case 0: key comparison");
-    let ReplyMatch::Read(proof) = cln.identify_image(&a, &u("elementsproject/lightningd:v26.06.9"))
-    else {
+    let ReplyMatch::Read(proof) = img.identify_image(&a, &u("docker.io/o/svc-image:2.1.0")) else {
         panic!("case 0: image proof");
     };
-    let reply = u("v26.06.9");
+    let reply = u("2.1.0");
     assert!(
-        proof.read_version(&a, &reply).read() == Some("26.06.9"),
+        proof.read_version(&a, &reply).read() == Some("2.1.0"),
         "case 0: version read"
     );
     assert!(
@@ -5640,11 +5763,8 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
         r"regex = '^v?(?P<version>26\.06\.9|[78]\.19\.0)$'",
     );
     let e = catalog::load("core-lightning", &text).unwrap();
-    let k = ck();
-    let proof = match e.identify_image(&k, &u("elementsproject/lightningd:v26.06.9")) {
-        ReplyMatch::Read(i) => i,
-        other => panic!("{other:?}"),
-    };
+    let k = ep();
+    let proof = identified(&e, "");
     for (i, bare) in ["7.19.0", "8.19.0", "26.06.9"].into_iter().enumerate() {
         assert!(
             proof.read_version(&k, &u(bare)) == VersionMatch::Unreadable(Unreadable::NotAVersion),
@@ -5662,11 +5782,7 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
     );
     // The shipped entry reads its prefixed form and refuses the bare one.
     let cat = catalog::embedded().unwrap();
-    let shipped = cat.get("core-lightning").unwrap();
-    let proof = match shipped.identify_image(&k, &u("elementsproject/lightningd:v26.06.9")) {
-        ReplyMatch::Read(i) => i,
-        other => panic!("{other:?}"),
-    };
+    let proof = identified(cat.get("core-lightning").unwrap(), "");
     assert!(
         proof.read_version(&k, &u("v26.06.9")).read() == Some("26.06.9"),
         "case 0: version"
@@ -5677,8 +5793,11 @@ fn a_bare_plain_reply_needs_a_permitted_major() {
     );
     // strfry is in PLAIN_VERSION_OK: its bare version is read.
     let fry = cat.get("strfry").expect("case 0: entry");
-    let (identity, read) =
-        fry.identify_and_read_reply(&ep(), &strfry_document(STRFRY_SOFTWARE, "1.1.2"));
+    let (identity, read) = fry.identify_and_read_reply(
+        &ep(),
+        &apart(fry),
+        &strfry_document(STRFRY_SOFTWARE, "1.1.2"),
+    );
     assert!(identity.is_read(), "case 0: identity");
     assert!(
         read.as_ref().and_then(VersionMatch::read) == Some("1.1.2"),
@@ -6180,17 +6299,14 @@ fn a_partial_capture_cannot_make_a_bare_reply_readable() {
         r"regex = '^(?:v|7\.)(?P<version>26\.06\.9)$'",
     );
     let e = catalog::load("core-lightning", &text).unwrap();
-    let proof = match e.identify_image(&ck(), &u("elementsproject/lightningd:v26.06.9")) {
-        ReplyMatch::Read(i) => i,
-        _ => panic!("the image did not identify Core Lightning"),
-    };
+    let proof = identified(&e, "");
     assert!(
-        proof.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
+        proof.read_version(&ep(), &u("v26.06.9")).read() == Some("26.06.9"),
         "case 0: version"
     );
     assert!(
         !matches!(
-            proof.read_version(&ck(), &u("7.26.06.9")),
+            proof.read_version(&ep(), &u("7.26.06.9")),
             VersionMatch::Read(_)
         ),
         "a bare reply with an unpermitted major was read"
@@ -6213,22 +6329,19 @@ fn a_digits_only_reply_cannot_skip_the_permitted_majors() {
         r"regex = '^v?(?P<version>26\.06\.9|7)$'",
     );
     let entry = catalog::load("core-lightning", &text).unwrap();
-    let proof = match entry.identify_image(&ck(), &u("elementsproject/lightningd:v26.06.9")) {
-        ReplyMatch::Read(proof) => proof,
-        _ => panic!("the image did not identify Core Lightning"),
-    };
+    let proof = identified(&entry, "");
     for bare in ["7", "26.06.9"] {
         assert!(
-            !matches!(proof.read_version(&ck(), &u(bare)), VersionMatch::Read(_)),
+            !matches!(proof.read_version(&ep(), &u(bare)), VersionMatch::Read(_)),
             "a bare reply was read: {bare}"
         );
     }
     assert!(
-        proof.read_version(&ck(), &u("v26.06.9")).read() == Some("26.06.9"),
+        proof.read_version(&ep(), &u("v26.06.9")).read() == Some("26.06.9"),
         "case 0: version"
     );
     assert!(
-        proof.read_version(&ck(), &u("v7")).read() == Some("7"),
+        proof.read_version(&ep(), &u("v7")).read() == Some("7"),
         "case 1: version"
     );
 }
@@ -6254,12 +6367,12 @@ fn catalog_examples_use_the_final_version_pattern() {
         ),
     );
     let Err(e) = catalog::load("core-lightning", &text) else {
-        panic!("core-lightning: version.examples[1] was accepted");
+        panic!("core-lightning: version.examples[2] was accepted");
     };
     assert!(
         e.to_string()
-            .starts_with("core-lightning: version.examples[1].raw: the regex does not read it"),
-        "core-lightning: version.examples[1] failed for the wrong reason"
+            .starts_with("core-lightning: version.examples[2].raw: the regex does not read it"),
+        "core-lightning: version.examples[2] failed for the wrong reason"
     );
 }
 
@@ -7089,5 +7202,540 @@ fn the_negative_judge_compares_recorded_identity_values() {
     assert!(
         !e.contains("SERVER_ACTIVE"),
         "the refusal printed a recorded reply"
+    );
+}
+
+// ---------- K1: identity gates before credentials, REST version reads ----------
+
+/// Bitcoin Core's challenge probe, as `catalog/bitcoin-core.toml` writes it.
+const CORE_CHALLENGE: &str = "[[recognize.probes]]\nkind = \"rpc-challenge\"\nmethod = \"getnetworkinfo\"\nfield = \"www-authenticate\"\nmatch = '^Basic realm=\"jsonrpc\"$'\n\n";
+
+/// LND's pin probe, as `catalog/lnd.toml` writes it.
+const LND_PIN: &str = "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 8080\n\n";
+
+/// LND's `[version.tls]`, as `catalog/lnd.toml` writes it.
+const LND_TLS: &str =
+    "[version.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n\n";
+
+/// LND's gRPC version alternative, as `catalog/lnd.toml` writes it.
+const LND_ALTERNATIVE: &str = "[[version.alternatives]]\nsource = \"grpc\"\nendpoint_port = 10009\n\n[version.alternatives.call]\nmethod = \"verrpc.Versioner/GetVersion\"\nfield = \"version\"\n\n[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n\n";
+
+/// The identity rules' messages, exactly: they name the rule and nothing from the entry.
+const RULE_1: &str = "identity rule 1: credentialed entry has no credential-free identity probe on its version endpoint";
+const RULE_2: &str = "identity rule 2: a credential over http needs a pinned certificate (a tls-pin identity probe and version.tls)";
+const RULE_3: &str = "identity rule 3: tls-pin needs version.tls on the version endpoint";
+const ON_ENDPOINT: &str = "version: a network source needs a recognize.probes item on version.endpoint_port, the identity check for the endpoint the version is read from";
+
+/// The (form, descriptor) of a call, if there is one.
+fn descriptor(call: Option<&catalog::Call>) -> Option<(&'static str, String)> {
+    call.map(catalog::Call::descriptor)
+}
+
+#[test]
+fn rest_sources_for_lnd_and_cln() {
+    let cat = catalog::embedded().unwrap();
+    let kinds = |probes: Vec<&Probe>| probes.into_iter().map(Probe::kind).collect::<Vec<_>>();
+    let call = |form: &'static str, d: &str| Some((form, d.to_string()));
+
+    // LND: the version over REST on 8080 under the pinned certificate, gated by the pin
+    // and the state reply; gRPC on 10009 stays as the reviewed alternative.
+    let lnd = cat.get("lnd").unwrap();
+    let v = lnd.version_call();
+    assert_eq!(v.source(), Source::Http);
+    assert_eq!(v.endpoint_port(), Some(8080));
+    assert_eq!(
+        descriptor(v.call().call()),
+        call("http", "GET /v2/versioner/version")
+    );
+    assert!(v.tls().is_some(), "lnd: version.tls");
+    let gates = lnd.gate_probes();
+    assert_eq!(kinds(gates.clone()), [ProbeKind::TlsPin, ProbeKind::Http]);
+    assert_eq!(descriptor(gates[1].call()), call("http", "GET /v1/state"));
+    assert_eq!(gates[1].port(), Some(8080));
+    assert_eq!(
+        kinds(lnd.identity_probes()),
+        [ProbeKind::TlsPin, ProbeKind::Http]
+    );
+    let [alternative] = v.alternatives() else {
+        panic!("lnd: one alternative");
+    };
+    assert_eq!(alternative.source(), Source::Grpc);
+    assert_eq!(alternative.endpoint_port(), Some(10009));
+    assert_eq!(
+        descriptor(alternative.call().call()),
+        call("grpc", "verrpc.Versioner/GetVersion")
+    );
+    assert_eq!(alternative.call().field(), "version");
+    assert!(alternative.tls().is_some(), "lnd: alternative tls");
+
+    // Core Lightning: clnrest's POST getinfo on 3010; the pinned handshake is its only gate.
+    let cln = cat.get("core-lightning").unwrap();
+    let v = cln.version_call();
+    assert_eq!(v.source(), Source::Http);
+    assert_eq!(v.endpoint_port(), Some(3010));
+    assert_eq!(
+        descriptor(v.call().call()),
+        call("http", "POST /v1/getinfo")
+    );
+    assert!(v.tls().is_some(), "core-lightning: version.tls");
+    assert_eq!(kinds(cln.gate_probes()), [ProbeKind::TlsPin]);
+    let [alternative] = v.alternatives() else {
+        panic!("core-lightning: one alternative");
+    };
+    assert_eq!(alternative.source(), Source::Cli);
+    assert_eq!(alternative.endpoint_port(), None);
+    assert_eq!(
+        descriptor(alternative.call().call()),
+        call("cli", "lightning-cli getinfo")
+    );
+    assert!(
+        alternative.tls().is_none(),
+        "core-lightning: alternative tls"
+    );
+
+    // Bitcoin Core: the unauthenticated challenge gates the credentialed subversion probe.
+    let core = cat.get("bitcoin-core").unwrap();
+    assert_eq!(core.version_call().endpoint_port(), Some(18443));
+    assert_eq!(kinds(core.gate_probes()), [ProbeKind::RpcChallenge]);
+    let identity = core.identity_probes();
+    assert_eq!(
+        kinds(identity.clone()),
+        [ProbeKind::RpcChallenge, ProbeKind::Rpc]
+    );
+    assert_eq!(identity[0].field(), "www-authenticate");
+    assert_eq!(
+        descriptor(identity[0].call()),
+        call("rpc", "getnetworkinfo")
+    );
+    assert!(!identity[0].needs_credential() && identity[1].needs_credential());
+    assert!(core.version_call().alternatives().is_empty());
+
+    // A pin probe makes no call and reads only the marker.
+    let pin = cln.gate_probes()[0];
+    assert!(pin.call().is_none() && pin.field() == "tls" && !pin.needs_credential());
+    assert_eq!(pin.matches(&u(TLS_PIN_MARKER)), ReplyMatch::Read(()));
+    for (i, other) in ["", "PINNED", "pinned ", "unpinned", "true"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            pin.matches(&u(other)),
+            ReplyMatch::NoMatch,
+            "case {i}: pin reply"
+        );
+    }
+
+    // The gates take part in identity: no marker, no proof; Bitcoin Core's 401 challenge
+    // is checked with its one document, and the count of replies taken apart is exact.
+    assert!(matches!(
+        lnd.identify_endpoint(&ep(), &[u("unpinned"), u("SERVER_ACTIVE")]),
+        ReplyMatch::NoMatch
+    ));
+    assert!(
+        identified(lnd, "SERVER_ACTIVE")
+            .read_version(&ep(), &u("0.21.6-beta"))
+            .read()
+            == Some("0.21.6-beta"),
+        "lnd: version"
+    );
+    assert!(matches!(
+        cln.identify_endpoint(&ep(), &[u("unpinned")]),
+        ReplyMatch::NoMatch
+    ));
+    let document = core_document("/Satoshi:32.1.0/");
+    let (identity, version) = core.identify_and_read_reply(&ep(), &[u(LAB_CHALLENGE)], &document);
+    assert!(
+        identity.is_read() && version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
+        "case 0: challenge"
+    );
+    for (i, challenge) in [r#"Basic realm="other""#, r#"Bearer realm="jsonrpc""#, ""]
+        .into_iter()
+        .enumerate()
+    {
+        let (identity, version) = core.identify_and_read_reply(&ep(), &[u(challenge)], &document);
+        assert!(
+            matches!(identity, ReplyMatch::NoMatch) && version.is_none(),
+            "case {i}: challenge"
+        );
+    }
+    for (i, apart) in [vec![], vec![u(LAB_CHALLENGE), u(LAB_CHALLENGE)]]
+        .into_iter()
+        .enumerate()
+    {
+        let (identity, version) = core.identify_and_read_reply(&ep(), &apart, &document);
+        assert!(
+            matches!(
+                identity,
+                ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+            ) && version.is_none(),
+            "case {i}: challenge count"
+        );
+    }
+}
+
+#[test]
+fn identity_gate_before_credentials() {
+    let core = text_of("bitcoin-core");
+    let lnd = text_of("lnd");
+    let cln = text_of("core-lightning");
+    let fry = text_of("strfry");
+    for (stem, text) in [
+        ("bitcoin-core", &core),
+        ("lnd", &lnd),
+        ("core-lightning", &cln),
+        ("strfry", &fry),
+    ] {
+        validate(stem, text).unwrap();
+    }
+    // Each mutation is refused; the whole message is the entry and the rule.
+    let refused_by = |stem: &str, text: &str, rule: &str| {
+        let e = load_error(stem, text);
+        assert!(
+            e == format!("{stem}: {rule}"),
+            "{stem}: wrong refusal (wanted `{rule}`)"
+        );
+    };
+    // Rule 1: Bitcoin Core without its challenge would get the login before anything said
+    // it is Bitcoin Core.
+    refused_by("bitcoin-core", &replaced(&core, CORE_CHALLENGE, ""), RULE_1);
+    // Rule 2: LND without its pin would get the macaroon over an unpinned connection.
+    refused_by("lnd", &replaced(&lnd, LND_PIN, ""), RULE_2);
+    // Rule 3: a pin needs the certificate and sits on the version endpoint.
+    refused_by("lnd", &replaced(&lnd, LND_TLS, ""), RULE_3);
+    refused_by(
+        "lnd",
+        &replaced(
+            &lnd,
+            LND_PIN,
+            "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 10009\n\n",
+        ),
+        RULE_3,
+    );
+    refused_by(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "[version.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n",
+            "",
+        ),
+        RULE_3,
+    );
+    // Core Lightning's pin on the peer port leaves its version endpoint with no identity check.
+    refused_by(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "kind = \"tls-pin\"\nport = 3010",
+            "kind = \"tls-pin\"\nport = 9735",
+        ),
+        ON_ENDPOINT,
+    );
+    // The gate probes' own shapes: the challenge reads only the 401 header and takes no
+    // path; the pin takes only its kind and port.
+    refused_by(
+        "bitcoin-core",
+        &replaced(
+            &core,
+            "field = \"www-authenticate\"",
+            "field = \"subversion\"",
+        ),
+        "recognize.probes.field of an rpc-challenge probe must be www-authenticate",
+    );
+    for extra in ["path = \"/\"", "accept = \"application/json\""] {
+        refused_by(
+            "bitcoin-core",
+            &replaced(
+                &core,
+                "kind = \"rpc-challenge\"\n",
+                &format!("kind = \"rpc-challenge\"\n{extra}\n"),
+            ),
+            "recognize.probes: an rpc-challenge probe takes only kind, method, field, match and port",
+        );
+    }
+    refused_by(
+        "bitcoin-core",
+        &replaced(
+            &core,
+            "method = \"getnetworkinfo\"\nfield = \"www-authenticate\"",
+            "method = \"stop\"\nfield = \"www-authenticate\"",
+        ),
+        "recognize.probes: the rpc call is not in READ_ONLY_CALLS",
+    );
+    for extra in [
+        "match = '^pinned$'",
+        "field = \"tls\"",
+        "method = \"GET\"",
+        "path = \"/\"",
+    ] {
+        refused_by(
+            "lnd",
+            &replaced(
+                &lnd,
+                LND_PIN,
+                &format!("[[recognize.probes]]\nkind = \"tls-pin\"\nport = 8080\n{extra}\n\n"),
+            ),
+            "recognize.probes: a tls-pin probe takes only kind and port",
+        );
+    }
+    // strfry with a credential and an rpc probe in place of its NIP-11 one: no gate.
+    let token = replaced(&fry, "credential = \"none\"", "credential = \"token\"");
+    let rpc_probe = replaced(
+        &token,
+        "kind = \"nip11\"\nmethod = \"GET\"\npath = \"/\"\naccept = \"application/nostr+json\"\nport = 7777",
+        "kind = \"rpc\"\nmethod = \"getnetworkinfo\"\nport = 7777",
+    );
+    refused_by("strfry", &rpc_probe, RULE_1);
+    // Fail-safe reading: NIP-11 is an HTTP GET too, so a credential there needs the pin as
+    // well, and NIP-11 takes no `[version.tls]`: a credentialed nip11 source never loads.
+    refused_by("strfry", &token, RULE_2);
+    // No TLS bypass on the new REST sources either.
+    refused(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "server_name = \"localhost\"",
+            "server_name = \"localhost\"\nskip_verify = true",
+        ),
+        "an unknown key in version.tls",
+    );
+    refused(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "cert_source = \"node-tls-cert\"",
+            "cert_source = \"system-roots\"",
+        ),
+        "version.tls.cert_source must be one of",
+    );
+    refused(
+        "strfry",
+        &replaced(
+            &fry,
+            "[[version.examples]]",
+            "[version.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n\n[[version.examples]]",
+        ),
+        "version.tls is only for grpc and http sources",
+    );
+}
+
+#[test]
+fn post_only_for_clnrest_getinfo() {
+    let nut = text_of("nutshell");
+    let cln = text_of("core-lightning");
+    // The one POST on the list is clnrest's getinfo, and Core Lightning's call is it.
+    let posts: Vec<&(&str, &str)> = READ_ONLY_CALLS
+        .iter()
+        .filter(|(_, d)| d.starts_with("POST "))
+        .collect();
+    assert_eq!(posts, [&("http", "POST /v1/getinfo")]);
+    let cat = catalog::embedded().unwrap();
+    let cln_call = cat
+        .get("core-lightning")
+        .unwrap()
+        .version_call()
+        .call()
+        .call();
+    assert_eq!(
+        descriptor(cln_call),
+        Some(("http", "POST /v1/getinfo".to_string()))
+    );
+    assert!(matches!(
+        cln_call.map(catalog::Call::kind),
+        Some(catalog::CallKind::Http {
+            method: catalog::HttpMethod::Post,
+            accept: None,
+            ..
+        })
+    ));
+    // POST anywhere else is refused.
+    refused(
+        "nutshell",
+        &replaced(
+            &nut,
+            "[version.call]\nmethod = \"GET\"",
+            "[version.call]\nmethod = \"POST\"",
+        ),
+        "version.call.method POST is only for a call READ_ONLY_CALLS lists with it",
+    );
+    // The method is exact: case and value.
+    for (i, method) in ["post", "PUT", "Post", "DELETE", ""]
+        .into_iter()
+        .enumerate()
+    {
+        let e = load_error(
+            "core-lightning",
+            &replaced(&cln, "method = \"POST\"", &format!("method = \"{method}\"")),
+        );
+        assert!(
+            e.contains("version.call.method must be one of"),
+            "case {i}: method"
+        );
+    }
+    // The listed call is the POST; a GET of the same path is not listed.
+    refused(
+        "core-lightning",
+        &replaced(&cln, "method = \"POST\"", "method = \"GET\""),
+        "version.call: the http call is not in READ_ONLY_CALLS",
+    );
+    // A probe never posts, not even the listed call.
+    refused(
+        "nutshell",
+        &replaced(
+            &nut,
+            "[[recognize.probes]]\nkind = \"http\"\nmethod = \"GET\"",
+            "[[recognize.probes]]\nkind = \"http\"\nmethod = \"POST\"",
+        ),
+        "recognize.probes.method must be GET: a probe never posts",
+    );
+    refused(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 3010\n",
+            "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 3010\n\n[[recognize.probes]]\nkind = \"http\"\nmethod = \"POST\"\npath = \"/v1/getinfo\"\nport = 3010\nfield = \"version\"\nmatch = '^v.+$'\n",
+        ),
+        "recognize.probes.method must be GET: a probe never posts",
+    );
+}
+
+#[test]
+fn version_alternatives_are_checked() {
+    let lnd = text_of("lnd");
+    let cln = text_of("core-lightning");
+    validate("lnd", &lnd).unwrap();
+    validate("core-lightning", &cln).unwrap();
+    // At most two.
+    validate(
+        "lnd",
+        &replaced(&lnd, LND_ALTERNATIVE, &LND_ALTERNATIVE.repeat(2)),
+    )
+    .unwrap();
+    refused(
+        "lnd",
+        &replaced(&lnd, LND_ALTERNATIVE, &LND_ALTERNATIVE.repeat(3)),
+        "version.alternatives has more than 2 items",
+    );
+    // A closed schema: the primary's credential, regex, scheme and examples are not
+    // repeated, and call keys sit in the call table.
+    for key in [
+        "credential = \"none\"",
+        "regex = '^(?P<version>x)$'",
+        "scheme = \"semver\"",
+        "accept = \"application/json\"",
+        "skip_verify = true",
+    ] {
+        refused(
+            "lnd",
+            &replaced(
+                &lnd,
+                "[[version.alternatives]]\nsource = \"grpc\"\n",
+                &format!("[[version.alternatives]]\nsource = \"grpc\"\n{key}\n"),
+            ),
+            "an unknown key in version.alternatives[0]",
+        );
+    }
+    // A grpc alternative needs its TLS, with no way to skip verification.
+    let tls = "[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n";
+    refused(
+        "lnd",
+        &replaced(&lnd, tls, ""),
+        "version.alternatives[0].tls must be a table",
+    );
+    refused(
+        "lnd",
+        &replaced(&lnd, tls, &format!("{tls}skip_verify = true\n")),
+        "an unknown key in version.alternatives[0].tls",
+    );
+    refused(
+        "lnd",
+        &replaced(
+            &lnd,
+            "[version.alternatives.tls]\ncert_source = \"node-tls-cert\"",
+            "[version.alternatives.tls]\ncert_source = \"system-roots\"",
+        ),
+        "version.alternatives[0].tls.cert_source must be one of",
+    );
+    refused(
+        "lnd",
+        &replaced(
+            &lnd,
+            &format!("{tls}\n[[version.examples]]"),
+            "[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"evil.example\"\n\n[[version.examples]]",
+        ),
+        "version.alternatives[0].tls.server_name must not name",
+    );
+    // Its call is on READ_ONLY_CALLS, with the keys of its own source.
+    refused(
+        "lnd",
+        &replaced(
+            &lnd,
+            "method = \"verrpc.Versioner/GetVersion\"",
+            "method = \"lnrpc.Lightning/StopDaemon\"",
+        ),
+        "version.alternatives[0].call: the grpc call is not in READ_ONLY_CALLS",
+    );
+    refused(
+        "lnd",
+        &replaced(
+            &lnd,
+            "method = \"verrpc.Versioner/GetVersion\"\n",
+            "method = \"verrpc.Versioner/GetVersion\"\npath = \"/\"\n",
+        ),
+        "version.alternatives[0].call.path is not allowed for a grpc call",
+    );
+    // A command line is a bare program from recognize.binaries, never a shell, never root.
+    let argv = "argv = [\"lightning-cli\", \"getinfo\"]";
+    refused(
+        "core-lightning",
+        &replaced(&cln, argv, "argv = [\"lncli\", \"getinfo\"]"),
+        "version.alternatives[0].call.argv[0] is not in recognize.binaries",
+    );
+    refused(
+        "core-lightning",
+        &replaced(&cln, argv, "argv = [\"sh\", \"-c\", \"lightning-cli\"]"),
+        "version.alternatives[0].call.argv[0] must never run a shell or interpreter",
+    );
+    refused(
+        "core-lightning",
+        &replaced(
+            &cln,
+            "run_as = \"service-user-in-container\"",
+            "run_as = \"root\"",
+        ),
+        "version.alternatives[0].call.run_as must be one of",
+    );
+    // Its endpoint port is one of recognize.ports, and only a network alternative has one;
+    // TLS is only for grpc and http.
+    refused(
+        "lnd",
+        &replaced(
+            &lnd,
+            "source = \"grpc\"\nendpoint_port = 10009",
+            "source = \"grpc\"\nendpoint_port = 10010",
+        ),
+        "version.alternatives[0].endpoint_port must be one of recognize.ports",
+    );
+    let cli = "[[version.alternatives]]\nsource = \"cli\"\n";
+    refused(
+        "core-lightning",
+        &replaced(&cln, cli, &format!("{cli}endpoint_port = 3010\n")),
+        "version.alternatives[0].endpoint_port is only for network sources",
+    );
+    refused(
+        "core-lightning",
+        &replaced(
+            &cln,
+            cli,
+            &format!(
+                "{cli}\n[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n"
+            ),
+        ),
+        "version.alternatives[0].tls is only for grpc and http sources",
+    );
+    // An unknown source, and no call table.
+    refused(
+        "core-lightning",
+        &replaced(&cln, cli, "[[version.alternatives]]\nsource = \"ssh\"\n"),
+        "version.alternatives[0].source must be one of",
     );
 }
