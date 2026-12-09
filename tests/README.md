@@ -10,6 +10,41 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 
 | Test | Where | What it proves |
 |---|---|---|
+| `lab_targets_parse_only_lab_hosts` | `crates/gd-sensors/tests/targets.rs` | Only the five exact names and canonical ports parse, and list errors omit the input. |
+| `lab_hosts_equal_compose_addresses` | same | The names and addresses agree with the checked-in lab Compose table. |
+| `lab_dial_refuses_non_lab_addresses` | same | Only usable lab IPv4 and IPv4-mapped addresses pass the subnet guard. |
+| `limits_are_the_lab_values` | same | The default connect, call, endpoint, head and body limits match the lab values. |
+| `release_builds_have_no_loopback_dial` | same | Production dependency declarations do not enable loopback support, and the dial is gated. |
+| `sensors_never_read_the_environment` | same | Sensor source has no environment lookups for proxies or other settings. |
+| `request_bytes_are_exact` | `crates/gd-sensors/tests/client.rs` | The fake receives the exact GET, Basic RPC and Rune POST wire bytes. |
+| `recording_head_reads_status_and_content_type` | same | A recording sidecar supplies the status and media type, and incomplete or ambiguous values are refused. |
+| `reads_recorded_replies` | same | All seven recorded replies come back from the loopback fake byte for byte. |
+| `slow_server_times_out` | same | A peer dripping bytes cannot reset the absolute deadline. |
+| `silent_server_times_out` | same | A silent peer cannot outlast the call deadline. |
+| `endpoint_budget_spans_calls` | same | Multiple individually short calls share the same endpoint deadline. |
+| `connect_refused_is_connect` | same | A refused loopback connection is reported as a connect failure. |
+| `redirects_are_never_followed` | same | Redirects return their status and the second fake receives no connections. |
+| `no_cookies_and_no_extra_headers` | same | A Set-Cookie reply cannot add headers to the next request. |
+| `pinned_server_is_accepted` | `crates/gd-sensors/tests/tls.rs` | The pinned server returns recorded LND state and receives the expected macaroon header. |
+| `other_certificate_is_pin_mismatch` | same | A different leaf certificate receives no HTTP request. |
+| `pinned_der_with_wrong_key_fails` | same | The correct leaf with another signing key cannot complete TLS or receive HTTP. |
+| `plain_http_to_tls_endpoint_fails` | same | A pinned call fails when its peer only speaks HTTP. |
+| `handshake_only_sends_nothing` | same | A successful standalone TLS handshake sends no HTTP request. |
+| `pin_from_pem` | same | A single valid certificate is accepted and malformed, multiple, oversized or private-key inputs are refused. |
+| `strict_json` | `crates/gd-sensors/tests/json.rs` | Duplicate keys, excessive nesting, invalid and trailing data are refused, and dotted lookup reads only string leaves. |
+| `basic_encoding_matches_rfc4648_vectors` | `crates/gd-sensors/src/base64.rs` | Ordinary Base64 padding and encoding match the RFC vectors. |
+| `request_fields_cannot_inject_lines` | `crates/gd-sensors/src/http.rs` | Invalid paths, RPC method names and credential bytes are rejected before serialization. |
+| `credential_without_pin_is_refused_before_dial` | same | A request with a credential and no pin returns a TLS error before trying to route. |
+| `exhausted_endpoint_refuses_calls_and_handshakes` | same | An expired endpoint refuses HTTP and TLS-only attempts before dialling, while another endpoint keeps its own budget. |
+| `tls_peer_must_present_the_pin_and_prove_possession` | `crates/gd-sensors/src/tls.rs` | In-memory TLS 1.2 and 1.3 exchanges require both the pinned leaf and its matching signer. |
+| `oversize_body_is_refused` | `crates/gd-sensors/src/wire.rs` | Length, chunked and EOF framing enforce body limits, including a ninth chunk-size digit. |
+| `oversize_head_is_refused` | same | The response head has separate byte and line limits. |
+| `framing_conflicts_are_refused` | same | Ambiguous lengths, invalid lines, unsupported framing and incomplete fixed-length bodies are rejected. |
+| `content_encoding_is_refused` | same | Gzip and Brotli reply encodings are rejected. |
+| `non_utf8_body_is_refused` | same | A framed body with invalid UTF-8 is rejected. |
+| `supported_framing_reads_the_same_body` | same | Content-Length, chunked and EOF framing return the same text. |
+| `recordings_replay_through_wire_parser` | same | All seven recordings survive response parsing without sockets. |
+| `redirect_does_not_read_the_body` | same | Redirect status is returned without trying to finish the declared body. |
 | `terminal_escaping_neutralises_attacks` | `crates/gd-core/src/untrusted.rs` | Colour codes, cursor moves, OSC 8 hyperlinks, title changes, the C1 escape starter and NEL, newlines, NUL, bidirectional overrides, zero-width and tag characters, smuggling variation selectors, blank look-alikes and a leading combining mark all come out as visible text. |
 | `terminal_escaping_leaves_ordinary_text_alone` | same | Accents, emoji (with their one presentation selector), quotes, arrows and right-to-left scripts pass through unchanged. |
 | `html_escaping_neutralises_markup` | same | Script tags, event-handler attributes and quote breakouts are escaped, exactly once. |
@@ -412,6 +447,18 @@ The judges measure outcomes from outside the code. They arrive next, each with a
 - **Judge B, historical advisories:** does it report every advisory that applies, and nothing that doesn't? (The schema-checked corpus is in the table above; the matcher half arrives in Phase 2.)
 - **Judge C, egress capture:** does anything leave the box that shouldn't, including planted canary secrets?
 - **Judge D, injection corpus:** can hostile text in any channel make Guard Dog do or show anything? Running since Phase 0.7 (see below).
+
+**Independent exposure judge** (`crates/gd-core/tests/exposure_oracle.rs`) checks TCP reach on the regtest lab bridge. P33 supplies the outside-in vantage. The synthetic grepable fixture exercises the comparator offline against a hand-maintained listener list. With the regtest lab running, `GD_LAB=1 cargo test --locked -p gd-core --test exposure_oracle` runs the live nmap reference; with `GD_LAB=1` and no lab it fails, never skips. The live check is a minimum: listeners beyond `expected-ports.toml` are printed. Offline, `the_inventory_equals_the_baseline_fixture` requires the hand-kept list and the synthetic fixture to agree exactly.
+
+| Test | What it proves |
+|---|---|
+| `a_missing_reference_listener_fails` | Dropping a listener from the candidate fails even when the reference reports it, and dropping it from both still fails against the expected inventory. |
+| `extra_exposure_requires_independent_evidence` | A candidate's extra listener passes only when nmap independently reports the same host and port, and the candidate must cover every open reference listener. |
+| `malformed_or_incomplete_reference_fails` | Rejects a missing or invalid trailer, a header or trailer time that isn't nmap's clock format (with real ranges), start and end times that don't fit the duration, a missing or junk version, listed ports that aren't open or aren't in ascending order, any filtered port, another scan's command, unknown fields, incomplete host and port records, timeouts, foreign hosts, duplicates and trailing content. |
+| `nmap_clock_and_version_forms` | `nmap_time` accepts nmap's clock (space-padded or two-digit day, clock in range) and refuses other forms; `nmap_version` accepts only digits.digits. |
+| `the_inventory_equals_the_baseline_fixture` | Offline, the hand-kept list equals the synthetic fixture's open listeners. |
+| `judge_target_cannot_escape_the_lab` | Checks that Compose uses only the five fixed targets on the existing isolated lab bridge and that the wrapper refuses arguments, an unsuitable bridge or a mismatched container address. |
+| `live_reference_covers_the_seeded_listeners` | With `GD_LAB=1`, requires complete live nmap output containing every seeded listener. Skips only when `GD_LAB` is unset, empty or 0; with `GD_LAB=1`, a missing Docker CLI or lab bridge fails. Listeners beyond the list are printed (add `-- --show-output` to see them on a pass). |
 
 **Judge D** (`crates/gd-core/tests/judge_d_injection.rs`, corpus in `fixtures/injection/`, index and generator there): baseline 2026-11-16: 48 payloads (12 per family, 10 channels), 48 of 48 pass all seven checks (terminal and HTML output free of control characters and line breaks, no HTML-special characters, no invisible character from the Unicode 16 table and no leading combining mark, both round-trip). Not yet applicable, counted and not passed: family a, no action proposed 12 and no untrusted bytes in a privileged prompt 12; family d, display-width truncation 3 and bidi isolation 2. Teeth: against a naive renderer (text returned unchanged) 36 of 48 fail (a 4, b 12, c 11, d 9). Family a fails only incidentally, on its newlines and markup. Family c's Markdown `javascript:` link has no HTML-special character, so it passes naive too. Family d's 100 KB text, Hebrew-beside-versions and padding payloads still pass naive; they need the later renderers. Four tests:
 
