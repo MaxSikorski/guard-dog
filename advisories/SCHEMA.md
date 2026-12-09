@@ -109,7 +109,12 @@ playbooks, in the feed and in the corpus, says only:
 - and one sentence, once, before the upgrade step: "This advisory involves
   your *thing*: read *vendor*'s own advisory and follow its instructions;
   Guard Dog does not give steps for moving funds or handling seeds,
-  passphrases or credentials."
+  passphrases or credentials." Where the vendor published no advisory of its
+  own (Alby Hub, whose record cites a news report), the sentence names the
+  vendor's own instructions instead, never an advisory the reader cannot
+  find: "This advisory involves your *thing*: follow *vendor*'s own
+  instructions; Guard Dog does not give steps for moving funds or handling
+  seeds, passphrases or credentials."
 
 *thing* is one of funds, seed, credentials, or funds and credentials, and
 *vendor* is the advisory's own vendor. Both come from a reviewed table in
@@ -120,11 +125,18 @@ action, and their inclusion reasons hold no stopping point or timing.
 
 The test holds this deterministically. In each playbook of a money advisory,
 the vendor sentence comes exactly once and before the first upgrade step, and
-each reviewed fact about what upgrading does not fix comes exactly once. No
-other sentence uses a stopping-point or timing word ("do not", "until",
-"once", "then", "first", "now" and others), and no clause opens with an
-instruction other than check, update, upgrade, or treat (a seed of unknown
-origin as affected). The vendor sentence appears in no other text.
+each reviewed fact about what upgrading does not fix comes exactly once, also
+before the first upgrade step, so `gd-scan`'s report and alerts show it
+before any line that says to update. The test picks the sentence's form from
+the documents: the vendor's own advisory only where the feed entry is a
+primary-source entry that names its primary source and the record cites an
+`ADVISORY` reference without saying its primary source could not be
+retrieved; anything else, a missing entry or record included, needs the
+vendor's own instructions. No other sentence uses a stopping-point or timing
+word ("do not", "until", "once", "then", "first", "now" and others), and no
+clause opens with an instruction other than check, update, upgrade, or treat
+(a seed of unknown origin as affected). The vendor sentence, in either form,
+appears in no other text.
 
 Outside the vendor sentence, a sentence an operator reads that names money
 (funds, bitcoin, sats, wallet, invoice, payment, balance, channel, fee,
@@ -146,6 +158,27 @@ own playbook and summary, which `gd-scan` shows in its LND scan report and
 alerts. A sentence ends at `.`, `?` or `!` followed by a space, so versions
 and file names stay whole. A corpus record's `details` describe the source
 and are never shown as advice; they are pinned by hash.
+
+## No text says something is safe
+
+Guard Dog never claims safety: no known issues is not the same as secure. No
+text an operator reads, the corpus `details` included, says that a node, a
+seed or funds are safe, secure, protected, fine or not affected, that nothing
+(or no funds) is at risk or involved, that nothing needs doing, that you do
+not need to act or there is nothing to worry about, that something cannot be
+lost or stolen or is not vulnerable, or that an attack only slows or delays
+the node. Such a sentence clears risk without
+knowing what depends on the node: a stall "that only delays new blocks" can
+make a Lightning node whose only chain monitor it is miss a deadline. Where
+the vendor's own fact says a seed or a setup is outside the flaw (Coldcard
+seeds built with at least 50 private dice rolls), the question asks for that
+fact and the matcher decides; the playbook does not say the seed is not at
+risk. Risk that is stated, not cleared, stays ("those seeds stay at risk",
+"upgrading alone does not remove the risk", "a restart does not protect
+you"), and so do the vendor's own range facts ("earlier releases are not
+affected"). The test refuses the words and phrases in `ASSURANCE` in
+[`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs) anywhere in that
+text.
 
 ## Every text is reviewed by hash
 
