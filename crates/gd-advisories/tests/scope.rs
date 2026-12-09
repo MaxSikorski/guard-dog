@@ -2863,6 +2863,11 @@ fn outcome_types_derive_no_constructors() {
         "VerifiedFix",
         "ConditionCall",
         "ConditionReport",
+        "Combined",
+        "HistoryGate",
+        "Verdict",
+        "SubjectVerdict",
+        "PairVerdict",
     ];
     for (path, text) in sources() {
         for ty in types {
