@@ -936,14 +936,19 @@ impl Score {
 }
 
 /// Scores the produced pairs against the key, for one setup or all of them.
+/// Each key pair is scored as gd-core scores it; on top, every produced alert
+/// the key does not list, or a second alert for one pair, is reported and
+/// never correct (Astra L3 r1: the list may hold what the key does not).
 fn score(produced: &[(Key, Produced)], setup: Option<&str>) -> Score {
     let mut s = Score {
         expected_alerts: 0,
         reported: 0,
         correct: 0,
     };
+    let in_scope = |id: &str| setup.is_none_or(|x| x == id);
+    let mut keyed: BTreeSet<Key> = BTreeSet::new();
     for e in judge_b_expects(&judge_b_doc()) {
-        if setup.is_some_and(|id| id != e.setup) {
+        if !in_scope(&e.setup) {
             continue;
         }
         let expected = (e.result != NOT_AFFECTED).then_some(e.result.as_str());
@@ -955,6 +960,14 @@ fn score(produced: &[(Key, Produced)], setup: Option<&str>) -> Score {
         s.expected_alerts += usize::from(expected.is_some());
         s.reported += usize::from(got.is_some());
         s.correct += usize::from(got.is_some() && got == expected);
+        keyed.insert((e.setup, e.advisory));
+    }
+    let mut seen: BTreeSet<&Key> = BTreeSet::new();
+    for (key, p) in produced {
+        let first = seen.insert(key);
+        if in_scope(&key.0) && p.labels.0 != NOT_AFFECTED && !(first && keyed.contains(key)) {
+            s.reported += 1;
+        }
     }
     s
 }
@@ -1026,6 +1039,24 @@ fn scorer_negative_controls() {
     assert_eq!(dropped.len(), 45);
     let errors = exact(&dropped).unwrap_err();
     assert!(errors.iter().any(|e| e.contains(C46598)), "{errors:?}");
+    // An alert the key does not list, or a second alert for one pair, is a
+    // false alarm in the score too, not only in the exact judge (Astra L3 r1).
+    let alert = |advisory: &str| {
+        (
+            (OLD.to_string(), advisory.to_string()),
+            Produced {
+                labels: (AFFECTED.into(), IN.into(), MET.into()),
+                asks: false,
+                names_witnesses: false,
+            },
+        )
+    };
+    for extra in [alert("x_test-unlisted"), alert(C52911)] {
+        let mut more = list.clone();
+        more.push(extra);
+        let s = score(&more, Some(OLD));
+        assert_eq!((s.correct, s.false_alarms()), (9, 1));
+    }
     // A wrapper that bypasses the production condition reader: every report's
     // required calls read True. Only the labels are under test here.
     let products = judge_b_products();
@@ -1405,6 +1436,41 @@ fn setup_rows_follow_the_inventory() {
     assert_eq!(adding, table);
 }
 
+/// A `[[setup.fact]]` row's `service` or `subject` of the wrong type is
+/// refused, never read as absent: lab-old-synthetic's peers row with its
+/// service as a list would otherwise speak for the whole setup (Astra L4 r1).
+#[test]
+fn setup_rows_refuse_a_malformed_service() {
+    let doc = judge_b_doc();
+    let row = |edit: &dyn Fn(&mut toml::Table)| {
+        let mut r = setup_table(&doc, OLD)["fact"].as_array().unwrap()[0]
+            .as_table()
+            .unwrap()
+            .clone();
+        edit(&mut r);
+        r
+    };
+    let p = judge_b_products();
+    let as_written = setup_row_fact(&row(&|_| {}), &p, fixture_src(OLD));
+    assert_eq!(as_written.subject, svc("bitcoin-core"));
+    for edit in [
+        &(|r: &mut toml::Table| {
+            r.insert("service".into(), toml::Value::Array(vec!["bitcoin-core".into()]));
+        }) as &dyn Fn(&mut toml::Table),
+        &|r: &mut toml::Table| {
+            r.insert("subject".into(), toml::Value::Integer(7));
+        },
+    ] {
+        let r = row(edit);
+        assert!(
+            panics_with(|| {
+                setup_row_fact(&r, &p, fixture_src(OLD));
+            })
+            .is_some()
+        );
+    }
+}
+
 // ------------------------------------------------------------ condition variants
 
 /// Where the setup-wide fold and the subjects may differ, each with its reason
@@ -1446,6 +1512,20 @@ fn condition_variants_pin_their_verdicts() {
         all.len()
     );
     assert!(failures.is_empty(), "{failures:#?}");
+    // The checker sees every record's pair: one dropped, unpinned or pinned,
+    // or one given twice, is reported (Astra L3 r1).
+    let cv3 = all.iter().find(|v| v.short() == "CV3").unwrap();
+    let produced = cv3.verdicts();
+    let unpinned = produced
+        .iter()
+        .position(|p| !cv3.pins.iter().any(|x| x.advisory == p.advisory().as_str()))
+        .unwrap();
+    for broken in [
+        [&produced[..unpinned], &produced[unpinned + 1..]].concat(),
+        [&produced[..], &produced[unpinned..=unpinned]].concat(),
+    ] {
+        assert!(!check_pins_on(cv3, &broken).is_empty());
+    }
 }
 
 #[test]

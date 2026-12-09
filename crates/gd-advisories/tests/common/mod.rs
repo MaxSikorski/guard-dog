@@ -557,7 +557,16 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
 /// instance `""` when the row has a `service`, else on `Setup`; `true` is
 /// `Enabled`, `false` `Disabled`, `unknown` not checked.
 pub fn setup_row_fact(r: &toml::Table, products: &Products, source: FactSource) -> Fact {
-    let subject = match r.get("service").and_then(|v| v.as_str()) {
+    // An absent `service` or `subject` is the row's own statement; one of the
+    // wrong type is refused, never read as absent (Astra L4 r1: a malformed
+    // `service` would otherwise become a setup-wide statement).
+    let text = |k: &str| {
+        r.get(k).map(|v| {
+            v.as_str()
+                .expect("a [[setup.fact]] row's `service` and `subject` are text")
+        })
+    };
+    let subject = match text("service") {
         Some(name) => Subject::Service(InstanceRef {
             catalog: products
                 .resolve(name)
@@ -568,8 +577,7 @@ pub fn setup_row_fact(r: &toml::Table, products: &Products, source: FactSource) 
         }),
         None => Subject::Setup,
     };
-    let key = setting_key(s(r, "name"), r.get("subject").and_then(|v| v.as_str()))
-        .expect("every fixture row maps");
+    let key = setting_key(s(r, "name"), text("subject")).expect("every fixture row maps");
     fact(
         subject,
         Claim::Setting {
@@ -2464,16 +2472,31 @@ impl CondVariant {
 /// Checks one variant form's verdicts against its pins and its base: a pinned
 /// pair on its result and named labels, every other pair on all three labels.
 pub fn check_pins(v: &CondVariant) -> Vec<String> {
+    check_pins_on(v, &v.verdicts())
+}
+
+/// [`check_pins`] over verdicts already produced for the variant. There is one
+/// pair per record of the variant, each id once (Astra L3 r1: a dropped
+/// unpinned pair escaped the loop below).
+pub fn check_pins_on(v: &CondVariant, produced: &[PairVerdict]) -> Vec<String> {
     let base = expected_verdicts(v.base);
     let mut out = Vec::new();
-    let produced = v.verdicts();
     let ids: BTreeSet<&str> = produced.iter().map(|p| p.advisory().as_str()).collect();
+    let records = v.records().len();
+    if produced.len() != records || ids.len() != records {
+        out.push(format!(
+            "{}: {} pairs with {} ids for {records} records",
+            v.title(),
+            produced.len(),
+            ids.len()
+        ));
+    }
     for p in &v.pins {
         if !ids.contains(p.advisory) {
             out.push(format!("{}: no pair {}", v.title(), p.advisory));
         }
     }
-    for pair in &produced {
+    for pair in produced {
         let id = pair.advisory().as_str();
         let (result, version, condition) = labels_of(pair);
         let at = format!("{} x {id}", v.title());
