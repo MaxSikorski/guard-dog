@@ -180,6 +180,18 @@ affected"). The test refuses the words and phrases in `ASSURANCE` in
 [`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs) anywhere in that
 text.
 
+Nor does a text say, in Guard Dog's own voice, that no money is or was lost
+("there is no fund loss", "no funds were lost") or that a node comes back on
+its own ("the node restarts cleanly once the attacker disconnects", "recovers
+on its own", "a clean restart"). A peer that can kill a node can do it again
+at every restart and keep it offline past a deadline. A report stays when the
+sentence opens by naming its source ("The project says no federation was
+affected and no funds were lost."); only its first clause counts as the
+source's, so a source named later, by name or after "According to" does not.
+The source never clears the forms in `ASSURANCE`. Losses stated ("users lost
+funds") and restarts the operator makes ("restart LND to clear it") stay. The
+test holds this with `LOSS_OR_RECOVERY` and `ATTRIBUTION` in the same file.
+
 ## Every text is reviewed by hash
 
 The word lists only see what they list. So the test also keeps a reviewed
