@@ -126,9 +126,9 @@ other sentence uses a stopping-point or timing word ("do not", "until",
 instruction other than check, update, upgrade, or treat (a seed of unknown
 origin as affected). The vendor sentence appears in no other text.
 
-Everywhere else, a sentence an operator reads that names money (funds,
-bitcoin, sats, wallet, invoice, payment, balance, channel, fee, address,
-payout, derivation, descriptor and others), a seed or its backup, a
+Outside the vendor sentence, a sentence an operator reads that names money
+(funds, bitcoin, sats, wallet, invoice, payment, balance, channel, fee,
+address, payout, derivation, descriptor and others), a seed or its backup, a
 passphrase or another credential, or uses a word for moving funds or
 rotating a credential, must be one of its advisory's kept sentences, word for
 word. The words count when they are glued into a command name too
