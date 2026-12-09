@@ -61,7 +61,8 @@ pub use crate::catalog_scan::credential_line as raw_credential_line;
 /// `cli` the argv joined by spaces, for `http` the method and path, for `rpc`
 /// and `grpc` the method name. Anything else is refused, so adding a call is a
 /// reviewed edit here. All of these only read; the one `POST` is clnrest's
-/// `getinfo`, which reads. Every pair listed must be used (pinned by a test).
+/// `getinfo`, which reads, and [`POST_CALLS`] binds it to Core Lightning. Every
+/// pair listed must be used (pinned by a test).
 pub const READ_ONLY_CALLS: [(&str, &str); 9] = [
     ("rpc", "getnetworkinfo"),
     ("grpc", "verrpc.Versioner/GetVersion"),
@@ -73,6 +74,12 @@ pub const READ_ONLY_CALLS: [(&str, &str); 9] = [
     ("http", "GET /v2/versioner/version"),
     ("http", "POST /v1/getinfo"),
 ];
+
+/// Every `POST` a version source may make, as (entry id, descriptor): each is
+/// bound to the one entry it was reviewed for, never to its path alone. Each is
+/// also on [`READ_ONLY_CALLS`], only an `http` source posts (NIP-11 is a GET),
+/// and a probe never posts. Every pair listed must be used (pinned by a test).
+pub const POST_CALLS: [(&str, &str); 1] = [("core-lightning", "POST /v1/getinfo")];
 
 /// The reply a sensor passes for a `tls-pin` probe, and only after a TLS
 /// handshake on that endpoint completed against the certificate the user pinned
@@ -302,9 +309,9 @@ str_enum! {
         Rpc = "rpc",
         /// A gRPC method.
         Grpc = "grpc",
-        /// An HTTP GET.
+        /// An HTTP request: a GET, or a POST that [`POST_CALLS`] binds to the entry.
         Http = "http",
-        /// A Nostr NIP-11 relay information document (an HTTP GET).
+        /// A Nostr NIP-11 relay information document (an HTTP GET; it never posts).
         Nip11 = "nip11",
         /// A command line run as the service user.
         Cli = "cli",
@@ -312,6 +319,13 @@ str_enum! {
         ImageLabel = "image-label",
         /// A platform's app manifest.
         PlatformManifest = "platform-manifest",
+    }
+}
+
+impl Source {
+    /// Is the version read over the network, from the service's own endpoint?
+    fn is_network(self) -> bool {
+        matches!(self, Self::Rpc | Self::Grpc | Self::Http | Self::Nip11)
     }
 }
 
@@ -365,11 +379,25 @@ impl ProbeKind {
     fn answered_apart(self) -> bool {
         matches!(self, Self::RpcChallenge | Self::TlsPin)
     }
+
+    /// Can a probe of this kind gate a version source of this kind: sent with no
+    /// credential, in that source's own protocol? The pinned handshake gates a TLS
+    /// source (`grpc`, `http`, `nip11`), the 401 challenge an `rpc` source, and an
+    /// HTTP or NIP-11 GET an `http` or `nip11` source. `rpc` and `grpc` probes carry
+    /// the credential and gate nothing.
+    fn gates(self, source: Source) -> bool {
+        match self {
+            Self::TlsPin => matches!(source, Source::Grpc | Source::Http | Source::Nip11),
+            Self::RpcChallenge => source == Source::Rpc,
+            Self::Http | Self::Nip11 => matches!(source, Source::Http | Source::Nip11),
+            Self::Rpc | Self::Grpc => false,
+        }
+    }
 }
 
 str_enum! {
-    /// The method of an `http` call. `POST` only for a call [`READ_ONLY_CALLS`]
-    /// lists with it, and never in a probe.
+    /// The method of an `http` call. `POST` only for a call [`POST_CALLS`] binds
+    /// to the entry, and never in a probe.
     HttpMethod {
         /// A GET.
         Get = "GET",
@@ -435,7 +463,7 @@ pub enum CallKind {
     /// A POST always sends the body `{}` with `Content-Type: application/json`;
     /// no catalog key can change the body.
     Http {
-        /// `GET`, or `POST` for a call [`READ_ONLY_CALLS`] lists with it.
+        /// `GET`, or `POST` for a call [`POST_CALLS`] binds to the entry.
         method: HttpMethod,
         /// The path, like `/v1/info`.
         path: String,
@@ -1217,6 +1245,11 @@ pub struct Example {
 /// One `[[version.alternatives]]` item: another reviewed way to read the same
 /// version, with the primary source's credential, regex, scheme and examples.
 /// Kept reviewed for later sensors; the lab scanner uses only the primary source.
+/// A network alternative passes the identity rules on its own endpoint, like the
+/// primary: with a credential, a gate there in its own protocol, and for `http` a
+/// `tls-pin` there and its own `tls`. A sensor that reads it runs the gate probes on
+/// that endpoint (the probes whose `port` is its `endpoint_port`) before it sends
+/// the credential.
 #[derive(Clone, Debug)]
 pub struct VersionAlternative {
     source: Source,
@@ -1310,8 +1343,9 @@ impl Version {
         &self.call
     }
 
-    /// Other reviewed ways to read the same version, at most two. Kept reviewed
-    /// for later sensors; the lab scanner uses only the primary source.
+    /// Other reviewed ways to read the same version, at most two, each gated on its
+    /// own endpoint ([`VersionAlternative`]). Kept reviewed for later sensors; the
+    /// lab scanner uses only the primary source.
     #[must_use]
     pub fn alternatives(&self) -> &[VersionAlternative] {
         &self.alternatives
@@ -1583,20 +1617,18 @@ impl Entry {
         if self.one_request {
             return ReplyMatch::Unreadable(Unreadable::MissingEvidence);
         }
-        self.match_endpoint(key, replies)
+        let replies: Vec<&Untrusted<String>> = replies.iter().collect();
+        self.match_endpoint(key, &replies)
     }
 
+    /// Matches one reply per identity probe. The replies are borrowed: a reply the
+    /// caller passes is matched where it is, never copied first.
     fn match_endpoint(
         &self,
         key: &EndpointKey,
-        replies: &[Untrusted<String>],
+        replies: &[&Untrusted<String>],
     ) -> ReplyMatch<Identified<'_>> {
-        if key.kind != KeyKind::Endpoint
-            || !matches!(
-                self.version.source,
-                Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
-            )
-        {
+        if key.kind != KeyKind::Endpoint || !self.version.source.is_network() {
             return ReplyMatch::Unreadable(Unreadable::MissingEvidence);
         }
         let probes = self.identity_probes();
@@ -1632,9 +1664,11 @@ impl Entry {
     /// `WWW-Authenticate` value of the 401 for an `rpc-challenge` probe, and
     /// [`TLS_PIN_MARKER`] for a `tls-pin` probe (only after the pinned handshake
     /// completed); the wrong number is `Unreadable(MissingEvidence)`. Every other
-    /// identity probe is read from the document. The version is read only after
-    /// identity is proved. Other entries
-    /// return `Unreadable(MissingEvidence)` and `None` and use
+    /// identity probe is the version call's own request on the wire (the same call,
+    /// with the credential exactly when the version call has one) and is read from
+    /// the document; a probe sent without the entry's credential is never answered by
+    /// the credentialed reply. The version is read only after identity is proved.
+    /// Other entries return `Unreadable(MissingEvidence)` and `None` and use
     /// [`Self::identify_endpoint`] and [`Identified::read_version`].
     pub fn identify_and_read_reply(
         &self,
@@ -1666,18 +1700,21 @@ impl Entry {
         };
         let field_value =
             |field: &str| reply_field(fields, field).map(|value| Untrusted::new(value.to_owned()));
-        let mut apart = apart.iter();
-        let Some(replies) = self
+        // The document's value for each probe that is the version call's own request;
+        // `None` for a probe answered apart.
+        let read: Vec<Option<Option<Untrusted<String>>>> = self
             .identity_probes()
             .iter()
-            .map(|probe| {
-                if same_request(&self.version, probe) {
-                    field_value(&probe.field)
-                } else {
-                    apart.next().cloned()
-                }
+            .map(|probe| same_request(&self.version, probe).then(|| field_value(&probe.field)))
+            .collect();
+        let mut apart = apart.iter();
+        let Some(replies) = read
+            .iter()
+            .map(|value| match value {
+                Some(value) => value.as_ref(),
+                None => apart.next(),
             })
-            .collect::<Option<Vec<_>>>()
+            .collect::<Option<Vec<&Untrusted<String>>>>()
         else {
             return (ReplyMatch::Unreadable(missing), None);
         };
@@ -3622,56 +3659,102 @@ fn plain_sweep() -> Vec<String> {
 
 // ---------- one entry ----------
 
-/// Is this probe the version call's own request (same kind, method, path and
-/// `accept`, or the same RPC method; the field may differ)? Never for a probe that
-/// makes no call or is sent without the credential.
+/// Is this probe the version call's own request on the wire: the same kind and
+/// call (method, path and `accept`, or the same RPC method; the field may
+/// differ), carrying the entry's credential exactly when the version call does?
+/// Never for a probe that makes no call, and never for a probe sent without the
+/// credential (a gate) of a credentialed entry: the credentialed reply never
+/// answers a gate.
 fn same_request(version: &Version, probe: &Probe) -> bool {
     probe.kind.as_str() == version.source.as_str()
         && probe.call.is_some()
         && probe.call.as_ref() == version.call.call.as_ref()
+        && (version.credential == "none" || probe.needs_credential())
 }
 
 /// The identity rules: a product proves what it is before any credential is
-/// sent to it. Errors name the rule only.
+/// sent to it, on the endpoint of every network source the version is read from
+/// (`[version]` and each `[[version.alternatives]]` item, one shared check). A
+/// probe with no `port` goes to `version.endpoint_port`. Errors name the rule, and
+/// for an alternative its index, only.
 fn check_identity_rules(rec: &Recognize, v: &Version) -> R<()> {
-    // Rule 3 first: a pin probe means something only on the version endpoint,
-    // against the certificate `[version.tls]` names.
-    let pins = rec.probes.iter().filter(|p| p.kind == ProbeKind::TlsPin);
-    for p in pins {
-        let on_endpoint =
-            v.endpoint_port.is_some() && p.port.is_none_or(|x| Some(x) == v.endpoint_port);
-        if v.tls.is_none() || !on_endpoint {
+    // (the alternative's index, or `None` for `[version]`; source; endpoint; has TLS)
+    let sources: Vec<(Option<usize>, Source, Option<u16>, bool)> =
+        std::iter::once((None, v.source, v.endpoint_port, v.tls.is_some()))
+            .chain(
+                v.alternatives
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (Some(i), a.source, a.endpoint_port, a.tls.is_some())),
+            )
+            .collect();
+    let on = move |port: Option<u16>| {
+        rec.probes
+            .iter()
+            .filter(move |p| p.port.or(v.endpoint_port) == port)
+    };
+    // Rule 3 first: a pin means something only on the endpoint of a version source
+    // whose TLS names the pinned certificate, the primary's or an alternative's.
+    for p in rec.probes.iter().filter(|p| p.kind == ProbeKind::TlsPin) {
+        let port = p.port.or(v.endpoint_port);
+        let pinned = sources.iter().any(|&(_, source, endpoint, tls)| {
+            source.is_network() && tls && endpoint.is_some() && endpoint == port
+        });
+        if !pinned {
             return Err(
                 "identity rule 3: tls-pin needs version.tls on the version endpoint".into(),
             );
         }
     }
-    let identity: Vec<&Probe> = rec
+    // Rule 4: the 401 challenge only says "a JSON-RPC server with this realm". It gates
+    // an rpc source, never stands alone as the endpoint's identity: a probe that reads
+    // the product's own reply sits beside it.
+    for p in rec
         .probes
         .iter()
-        .filter(|p| p.port.is_none() || p.port == v.endpoint_port)
-        .collect();
-    let credential = v.credential != "none";
-    let network = matches!(
-        v.source,
-        Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
-    );
-    if credential && network && identity.iter().all(|p| p.needs_credential()) {
-        return Err(
-            "identity rule 1: credentialed entry has no credential-free identity probe on its version endpoint"
-                .into(),
-        );
-    }
-    // NIP-11 is an HTTP GET too, and [version.tls] is never allowed for it, so a
-    // credentialed nip11 source is always refused here.
-    if credential
-        && matches!(v.source, Source::Http | Source::Nip11)
-        && (v.tls.is_none() || !identity.iter().any(|p| p.kind == ProbeKind::TlsPin))
+        .filter(|p| p.kind == ProbeKind::RpcChallenge)
     {
-        return Err(
-            "identity rule 2: a credential over http needs a pinned certificate (a tls-pin identity probe and version.tls)"
-                .into(),
-        );
+        let port = p.port.or(v.endpoint_port);
+        let rpc = sources
+            .iter()
+            .any(|&(_, source, endpoint, _)| source == Source::Rpc && endpoint == port);
+        if !rpc || !on(port).any(|q| !q.kind.answered_apart()) {
+            return Err(
+                "identity rule 4: an rpc-challenge gates only an rpc source, beside a probe that names the product"
+                    .into(),
+            );
+        }
+    }
+    if v.credential == "none" {
+        return Ok(());
+    }
+    for &(index, source, endpoint, tls) in &sources {
+        if !source.is_network() {
+            continue;
+        }
+        let (ctx, prefix) = match index {
+            None => ("version".to_string(), String::new()),
+            Some(i) => (
+                format!("version.alternatives[{i}]"),
+                format!("version.alternatives[{i}]: "),
+            ),
+        };
+        // Rule 1: a gate on this endpoint, sent with no credential, in the source's own
+        // protocol.
+        if !on(endpoint).any(|p| p.kind.gates(source)) {
+            return Err(format!(
+                "{prefix}identity rule 1: credentialed entry has no credential-free identity probe on its version endpoint"
+            ));
+        }
+        // Rule 2: NIP-11 is an HTTP GET too, and takes no TLS, so a credentialed nip11
+        // source is always refused here.
+        if matches!(source, Source::Http | Source::Nip11)
+            && (!tls || !on(endpoint).any(|p| p.kind == ProbeKind::TlsPin))
+        {
+            return Err(format!(
+                "{prefix}identity rule 2: a credential over http needs a pinned certificate (a tls-pin identity probe and {ctx}.tls)"
+            ));
+        }
     }
     Ok(())
 }
@@ -4108,7 +4191,7 @@ fn parse_version(
         &["channel", "endpoint_port", "tls", "alternatives"],
     )?;
     let source = Source::from_key(v, "source", "version")?;
-    let call = parse_version_call(v, "version", source, rec)?;
+    let call = parse_version_call(id, v, "version", source, rec)?;
     let credential = line(v, "credential", "version")?.to_string();
     no_endpoint_text("version.credential", &credential, true)?;
     let scheme = Scheme::from_key(v, "scheme", "version")?;
@@ -4136,7 +4219,7 @@ fn parse_version(
         let ctx = format!("version.alternatives[{i}]");
         check_keys(a, &ctx, &["source", "call"], &["endpoint_port", "tls"])?;
         let source = Source::from_key(a, "source", &ctx)?;
-        let call = parse_version_call(a, &ctx, source, rec)?;
+        let call = parse_version_call(id, a, &ctx, source, rec)?;
         let (endpoint_port, tls) =
             parse_endpoint(id, a, &ctx, source, rec, has_todo, Some(endpoint_port))?;
         alternatives.push(VersionAlternative {
@@ -4282,8 +4365,15 @@ fn parse_version(
 }
 
 /// The call table of a version source (`[version.call]`, or `call` of one
-/// `[[version.alternatives]]` item): its keys, its field and its call.
-fn parse_version_call(v: &Table, ctx: &str, source: Source, rec: &Recognize) -> R<VersionCall> {
+/// `[[version.alternatives]]` item) of entry `id`: its keys, its field and its
+/// call. A POST must be on [`POST_CALLS`] for this entry, from an `http` source.
+fn parse_version_call(
+    id: &str,
+    v: &Table,
+    ctx: &str,
+    source: Source,
+    rec: &Recognize,
+) -> R<VersionCall> {
     let call_ctx = format!("{ctx}.call");
     let call_table = table(v, "call", ctx)?;
     check_keys(
@@ -4300,6 +4390,22 @@ fn parse_version_call(v: &Table, ctx: &str, source: Source, rec: &Recognize) -> 
         &rec.binaries,
         false,
     )?;
+    if let Some(c) = &call
+        && matches!(
+            c.kind(),
+            CallKind::Http {
+                method: HttpMethod::Post,
+                ..
+            }
+        )
+    {
+        let (_, d) = c.descriptor();
+        if source != Source::Http || !POST_CALLS.iter().any(|&(e, pd)| e == id && pd == d) {
+            return Err(format!(
+                "{call_ctx}.method POST is only for a call POST_CALLS lists for this entry's http source; every other call is a GET"
+            ));
+        }
+    }
     Ok(VersionCall { field, call })
 }
 
@@ -4317,10 +4423,7 @@ fn parse_endpoint(
     probe_default: Option<Option<u16>>,
 ) -> R<(Option<u16>, Option<Tls>)> {
     // A network source names its port, or the entry says in `todo` that ports are open.
-    let network = matches!(
-        source,
-        Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
-    );
+    let network = source.is_network();
     let endpoint_port = if network {
         match v.get("endpoint_port") {
             Some(Value::Integer(p))

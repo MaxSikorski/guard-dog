@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 
 use gd_core::Untrusted;
 use gd_core::catalog::{
-    self, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS, Pattern,
-    Probe, ProbeKind, READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS, Source,
-    TLS_PIN_MARKER, Unreadable, VersionMatch, normalise_image,
+    self, Catalog, EndpointKey, Entry, Identified, IdentifiedBy, MAX_REPLY, OTHER_URLS, POST_CALLS,
+    Pattern, Probe, ProbeKind, READ_ONLY_CALLS, RELATED_OTHER_OWNER, ReplyMatch, SHARED_PORTS,
+    Source, TLS_PIN_MARKER, Unreadable, VersionMatch, normalise_image,
 };
 use regex::Regex;
 use toml::{Table, Value};
@@ -400,7 +400,9 @@ struct Recorded {
 /// spells it: (manifest text, form, descriptor). The lab records LND's and Core
 /// Lightning's version replies over their pinned REST APIs (`lab/up.sh`, the
 /// identification step); the manifest names the command line that cross-checked the same
-/// version (`lncli version`, `lightning-cli getinfo`).
+/// version (`lncli version`, `lightning-cli getinfo`). So for those two the judge binds the
+/// entry's call to the REST reply file it reads, not to the manifest's command; writing the
+/// REST request into the manifest is a follow-up (PR B, `lab-recorded-requests`).
 const RECORDED_CALLS: [(&str, &str, &str); 5] = [
     ("bitcoin-cli getnetworkinfo", "rpc", "getnetworkinfo"),
     ("lightning-cli getinfo", "http", "POST /v1/getinfo"),
@@ -414,33 +416,82 @@ const RECORDED_CALLS: [(&str, &str, &str); 5] = [
 /// not recorded yet, so the judge uses the value the script demands.
 const LAB_CHALLENGE: &str = r#"Basic realm="jsonrpc""#;
 
-/// The reply the lab proves for a gate probe that reads no body: the pin marker for a
-/// `tls-pin` probe (`lab/up.sh` makes every REST call under the node's pinned key and
-/// checks that a wrong pin is refused) and the 401 challenge for an `rpc-challenge` probe.
-/// `None` for a probe whose reply is a field of a body.
-fn lab_gate_reply(probe: &Probe) -> Option<Untrusted<String>> {
-    match probe.kind() {
-        ProbeKind::TlsPin => Some(u(TLS_PIN_MARKER)),
-        ProbeKind::RpcChallenge => Some(u(LAB_CHALLENGE)),
-        _ => None,
+/// What `lab/up.sh` proves, before it records anything, for each gate that reads no body:
+/// (entry id, probe kind, port, the reply a sensor passes for it). An unauthenticated call
+/// to bitcoind's RPC port must get a 401 with exactly `LAB_CHALLENGE`; every LND and
+/// clnrest REST call runs under that node's pinned key, and the other node's pin is
+/// refused on each port. A gate with no row has no lab evidence, and the recordings judge
+/// fails on it; a gate's reply is never read from a body. Every row is used (pinned by a
+/// test).
+const LAB_GATES: [(&str, ProbeKind, u16, &str); 3] = [
+    (
+        "bitcoin-core",
+        ProbeKind::RpcChallenge,
+        18443,
+        LAB_CHALLENGE,
+    ),
+    ("lnd", ProbeKind::TlsPin, 8080, TLS_PIN_MARKER),
+    ("core-lightning", ProbeKind::TlsPin, 3010, TLS_PIN_MARKER),
+];
+
+/// Does this probe read no body: the pinned handshake or the 401 challenge?
+fn reads_no_body(p: &Probe) -> bool {
+    matches!(p.kind(), ProbeKind::TlsPin | ProbeKind::RpcChallenge)
+}
+
+/// The reply the lab proves for a gate of `kind` of entry `id` on `port`, if a row of
+/// `LAB_GATES` says it does.
+fn lab_gate_evidence(id: &str, kind: ProbeKind, port: Option<u16>) -> Option<&'static str> {
+    LAB_GATES
+        .iter()
+        .find(|&&(e, k, p, _)| e == id && k == kind && Some(p) == port)
+        .map(|&(_, _, _, reply)| reply)
+}
+
+/// The lab's reply for `gate`, a probe of `e` that reads no body, on its own port (or
+/// `version.endpoint_port`); `None` when the lab proved nothing there.
+fn lab_gate_reply(e: &Entry, gate: &Probe) -> Option<Untrusted<String>> {
+    let port = gate.port().or(e.version_call().endpoint_port());
+    lab_gate_evidence(e.id(), gate.kind(), port).map(u)
+}
+
+/// One reply for an identity probe of `e`: for a gate that reads no body, the lab's proved
+/// reply (never a field of a body, so `None` when the lab proved nothing there); for every
+/// other probe, `body` of its field.
+fn lab_probe_reply(
+    e: &Entry,
+    probe: &Probe,
+    body: impl FnOnce(&str) -> Option<Untrusted<String>>,
+) -> Option<Untrusted<String>> {
+    if reads_no_body(probe) {
+        lab_gate_reply(e, probe)
+    } else {
+        body(probe.field())
     }
 }
 
 /// The replies a one-request entry takes apart from its document, as the lab proves them:
-/// one per `rpc-challenge` or `tls-pin` identity probe, in file order.
-fn apart(e: &Entry) -> Vec<Untrusted<String>> {
+/// one per `rpc-challenge` or `tls-pin` identity probe, in file order. `None` when the lab
+/// proved one of them nowhere.
+fn proved_gates(e: &Entry) -> Option<Vec<Untrusted<String>>> {
     e.identity_probes()
         .into_iter()
-        .filter_map(lab_gate_reply)
+        .filter(|p| reads_no_body(p))
+        .map(|p| lab_gate_reply(e, p))
         .collect()
 }
 
-/// One reply per identity probe of `e`: the lab's gate reply for a `tls-pin` or
-/// `rpc-challenge` probe, and `reply` for every other probe.
+/// `proved_gates`, for an entry whose gates the lab proves; panics otherwise.
+fn apart(e: &Entry) -> Vec<Untrusted<String>> {
+    proved_gates(e).expect("lab evidence for each gate")
+}
+
+/// One reply per identity probe of `e`: the lab's proved reply for a gate that reads no
+/// body, and `reply` for every other probe. Panics on a gate the lab never proved.
 fn probe_replies(e: &Entry, reply: &str) -> Vec<Untrusted<String>> {
     e.identity_probes()
         .into_iter()
-        .map(|p| lab_gate_reply(p).unwrap_or_else(|| u(reply)))
+        .map(|p| lab_probe_reply(e, p, |_| Some(u(reply))).expect("lab evidence for each gate"))
         .collect()
 }
 
@@ -554,28 +605,34 @@ fn check_recordings_with_documents(
                         "recording {n} ({id}): the recorded probe reply does not identify the entry"
                     )
                 };
+                let unproved = || {
+                    format!("recording {n} ({id}): a gate probe has no lab evidence (LAB_GATES)")
+                };
                 // A probe that reads a body reads the recorded probe file; a gate that reads
-                // none (the pin, the 401 challenge) gets the reply the lab proves for it.
+                // none (the pin, the 401 challenge) gets only the reply the lab proves for
+                // that entry, kind and port (`LAB_GATES`), never a field of a body.
                 let probe_file = RECORDED_PROBES.iter().find(|(owner, _, _)| *owner == id);
                 let key = ep();
                 if probe_file
                     .is_some_and(|(_, file, envelope)| (file, envelope) == (vfile, venvelope))
                 {
+                    let gates = proved_gates(&e).ok_or_else(unproved)?;
                     let (identity, version) =
-                        e.identify_and_read_reply(&key, &apart(&e), &u(&document));
+                        e.identify_and_read_reply(&key, &gates, &u(&document));
                     version.filter(|_| identity.is_read()).ok_or_else(missing)?
                 } else {
-                    let replies = e
-                        .identity_probes()
-                        .into_iter()
-                        .map(|probe| {
-                            lab_gate_reply(probe).or_else(|| {
-                                let (_, file, envelope) = probe_file?;
-                                recorded_reply(file, envelope, probe.field())
-                            })
-                        })
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(missing)?;
+                    let mut replies = Vec::new();
+                    for probe in e.identity_probes() {
+                        replies.push(if reads_no_body(probe) {
+                            lab_gate_reply(&e, probe).ok_or_else(unproved)?
+                        } else {
+                            probe_file
+                                .and_then(|&(_, file, envelope)| {
+                                    recorded_reply(file, envelope, probe.field())
+                                })
+                                .ok_or_else(missing)?
+                        });
+                    }
                     let proof = e
                         .identify_endpoint(&key, &replies)
                         .read()
@@ -1650,16 +1707,21 @@ fn broken_entries_are_refused() {
         "run_as = \"root\"",
         "run_as",
     );
-    c(
-        "method = \"getnetworkinfo\"",
-        "method = \"stop\"",
-        "READ_ONLY_CALLS",
-    );
-    c(
-        "method = \"getnetworkinfo\"",
-        "method = \"getnetworkinfo/../stop\"",
-        "`..`",
-    );
+    // Core's credentialed subversion probe and its version call (the challenge's own case
+    // is in identity_gate_before_credentials).
+    for block in ["kind = \"rpc\"\n", "[version.call]\n"] {
+        c(
+            &format!("{block}method = \"getnetworkinfo\""),
+            &format!("{block}method = \"stop\""),
+            "READ_ONLY_CALLS",
+        );
+        c(
+            &format!("{block}method = \"getnetworkinfo\""),
+            &format!("{block}method = \"getnetworkinfo/../stop\""),
+            "`..`",
+        );
+    }
+    // LND's gRPC calls are its state probe on 10009 and its version alternative.
     l(
         "method = \"verrpc.Versioner/GetVersion\"",
         "method = \"lnrpc.Lightning/StopDaemon\"",
@@ -3323,11 +3385,15 @@ fn a_network_source_needs_an_identity_probe() {
         &replaced(&lnd, rest, ""),
         "version: a network source needs a recognize.probes item",
     );
-    // A version alternative is held to the same rule on its own endpoint.
+    // A version alternative is held to the same rule on its own endpoint: with neither
+    // the gRPC state probe nor the pin on 10009 it is refused. The pin alone is its
+    // identity there, as on Core Lightning's REST port.
     let grpc = "[[recognize.probes]]\nkind = \"grpc\"\nmethod = \"lnrpc.State/GetState\"\nport = 10009\nfield = \"state\"\nmatch = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_START)$'\n\n";
+    let pin = "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 10009\n\n";
+    validate("lnd", &replaced(&lnd, grpc, "")).unwrap();
     refused(
         "lnd",
-        &replaced(&lnd, grpc, ""),
+        &replaced(&lnd, &format!("{grpc}{pin}"), ""),
         "version.alternatives[0]: a network source needs a recognize.probes item on version.alternatives[0].endpoint_port",
     );
     // A probe on another port is not the identity of this endpoint.
@@ -4617,8 +4683,7 @@ fn probes_read_the_recorded_replies() {
                 .identity_probes()
                 .into_iter()
                 .map(|p| {
-                    lab_gate_reply(p)
-                        .or_else(|| recorded_reply(probe_file, envelope, p.field()))
+                    lab_probe_reply(e, p, |f| recorded_reply(probe_file, envelope, f))
                         .expect(&missing)
                 })
                 .collect();
@@ -5007,8 +5072,7 @@ fn lnd_recorded_identity(lnd: &Entry) -> Vec<Untrusted<String>> {
     lnd.identity_probes()
         .into_iter()
         .map(|p| {
-            lab_gate_reply(p)
-                .or_else(|| recorded_reply("lnd/state.json", "", p.field()))
+            lab_probe_reply(lnd, p, |f| recorded_reply("lnd/state.json", "", f))
                 .expect("case 0: probe reply")
         })
         .collect()
@@ -7231,84 +7295,23 @@ fn descriptor(call: Option<&catalog::Call>) -> Option<(&'static str, String)> {
     call.map(catalog::Call::descriptor)
 }
 
+/// The loader refuses `text` with exactly `{stem}: {rule}`: the entry and the rule, nothing
+/// from the entry.
+fn refused_by(stem: &str, text: &str, rule: &str) {
+    let e = load_error(stem, text);
+    assert!(
+        e == format!("{stem}: {rule}"),
+        "{stem}: wrong refusal (wanted `{rule}`)"
+    );
+}
+
 #[test]
 fn rest_sources_for_lnd_and_cln() {
     let cat = catalog::embedded().unwrap();
-    let kinds = |probes: Vec<&Probe>| probes.into_iter().map(Probe::kind).collect::<Vec<_>>();
-    let call = |form: &'static str, d: &str| Some((form, d.to_string()));
-
-    // LND: the version over REST on 8080 under the pinned certificate, gated by the pin
-    // and the state reply; gRPC on 10009 stays as the reviewed alternative.
+    check_rest_sources(&cat);
     let lnd = cat.get("lnd").unwrap();
-    let v = lnd.version_call();
-    assert_eq!(v.source(), Source::Http);
-    assert_eq!(v.endpoint_port(), Some(8080));
-    assert_eq!(
-        descriptor(v.call().call()),
-        call("http", "GET /v2/versioner/version")
-    );
-    assert!(v.tls().is_some(), "lnd: version.tls");
-    let gates = lnd.gate_probes();
-    assert_eq!(kinds(gates.clone()), [ProbeKind::TlsPin, ProbeKind::Http]);
-    assert_eq!(descriptor(gates[1].call()), call("http", "GET /v1/state"));
-    assert_eq!(gates[1].port(), Some(8080));
-    assert_eq!(
-        kinds(lnd.identity_probes()),
-        [ProbeKind::TlsPin, ProbeKind::Http]
-    );
-    let [alternative] = v.alternatives() else {
-        panic!("lnd: one alternative");
-    };
-    assert_eq!(alternative.source(), Source::Grpc);
-    assert_eq!(alternative.endpoint_port(), Some(10009));
-    assert_eq!(
-        descriptor(alternative.call().call()),
-        call("grpc", "verrpc.Versioner/GetVersion")
-    );
-    assert_eq!(alternative.call().field(), "version");
-    assert!(alternative.tls().is_some(), "lnd: alternative tls");
-
-    // Core Lightning: clnrest's POST getinfo on 3010; the pinned handshake is its only gate.
     let cln = cat.get("core-lightning").unwrap();
-    let v = cln.version_call();
-    assert_eq!(v.source(), Source::Http);
-    assert_eq!(v.endpoint_port(), Some(3010));
-    assert_eq!(
-        descriptor(v.call().call()),
-        call("http", "POST /v1/getinfo")
-    );
-    assert!(v.tls().is_some(), "core-lightning: version.tls");
-    assert_eq!(kinds(cln.gate_probes()), [ProbeKind::TlsPin]);
-    let [alternative] = v.alternatives() else {
-        panic!("core-lightning: one alternative");
-    };
-    assert_eq!(alternative.source(), Source::Cli);
-    assert_eq!(alternative.endpoint_port(), None);
-    assert_eq!(
-        descriptor(alternative.call().call()),
-        call("cli", "lightning-cli getinfo")
-    );
-    assert!(
-        alternative.tls().is_none(),
-        "core-lightning: alternative tls"
-    );
-
-    // Bitcoin Core: the unauthenticated challenge gates the credentialed subversion probe.
     let core = cat.get("bitcoin-core").unwrap();
-    assert_eq!(core.version_call().endpoint_port(), Some(18443));
-    assert_eq!(kinds(core.gate_probes()), [ProbeKind::RpcChallenge]);
-    let identity = core.identity_probes();
-    assert_eq!(
-        kinds(identity.clone()),
-        [ProbeKind::RpcChallenge, ProbeKind::Rpc]
-    );
-    assert_eq!(identity[0].field(), "www-authenticate");
-    assert_eq!(
-        descriptor(identity[0].call()),
-        call("rpc", "getnetworkinfo")
-    );
-    assert!(!identity[0].needs_credential() && identity[1].needs_credential());
-    assert!(core.version_call().alternatives().is_empty());
 
     // A pin probe makes no call and reads only the marker.
     let pin = cln.gate_probes()[0];
@@ -7373,6 +7376,163 @@ fn rest_sources_for_lnd_and_cln() {
     }
 }
 
+/// Fails naming `what` alone when `got` is not `want`: the values come from catalog files
+/// and are never printed.
+fn same<T: PartialEq>(got: T, want: T, what: &str) {
+    assert!(got == want, "{what} differs");
+}
+
+/// K1's loaded values for LND, Core Lightning and Bitcoin Core: sources, ports, calls,
+/// TLS, gates and alternatives. Panics at the first difference, with a fixed message.
+fn check_rest_sources(cat: &Catalog) {
+    let kinds = |probes: Vec<&Probe>| probes.into_iter().map(Probe::kind).collect::<Vec<_>>();
+    let call = |form: &'static str, d: &str| Some((form, d.to_string()));
+
+    // LND: the version over REST on 8080 under the pinned certificate, gated by the pin
+    // and the state reply; gRPC on 10009 stays as the reviewed alternative, gated by the
+    // pinned handshake there.
+    let lnd = cat.get("lnd").unwrap();
+    let v = lnd.version_call();
+    same(v.source(), Source::Http, "lnd: version.source");
+    same(v.endpoint_port(), Some(8080), "lnd: version.endpoint_port");
+    same(
+        descriptor(v.call().call()),
+        call("http", "GET /v2/versioner/version"),
+        "lnd: version.call",
+    );
+    assert!(v.tls().is_some(), "lnd: version.tls");
+    let gates = lnd.gate_probes();
+    same(
+        kinds(gates.clone()),
+        vec![ProbeKind::TlsPin, ProbeKind::Http],
+        "lnd: gate probe kinds",
+    );
+    same(
+        descriptor(gates[1].call()),
+        call("http", "GET /v1/state"),
+        "lnd: the state gate's call",
+    );
+    same(gates[1].port(), Some(8080), "lnd: the state gate's port");
+    same(
+        kinds(lnd.identity_probes()),
+        vec![ProbeKind::TlsPin, ProbeKind::Http],
+        "lnd: identity probe kinds",
+    );
+    let [alternative] = v.alternatives() else {
+        panic!("lnd: one alternative");
+    };
+    same(
+        alternative.source(),
+        Source::Grpc,
+        "lnd: alternative source",
+    );
+    same(
+        alternative.endpoint_port(),
+        Some(10009),
+        "lnd: alternative endpoint_port",
+    );
+    same(
+        descriptor(alternative.call().call()),
+        call("grpc", "verrpc.Versioner/GetVersion"),
+        "lnd: alternative call",
+    );
+    same(
+        alternative.call().field(),
+        "version",
+        "lnd: alternative field",
+    );
+    assert!(alternative.tls().is_some(), "lnd: alternative tls");
+    let grpc_gates: Vec<&Probe> = probes_on(lnd, Some(10009))
+        .into_iter()
+        .filter(|p| !p.needs_credential())
+        .collect();
+    same(
+        kinds(grpc_gates),
+        vec![ProbeKind::TlsPin],
+        "lnd: the alternative's gates",
+    );
+
+    // Core Lightning: clnrest's POST getinfo on 3010; the pinned handshake is its only gate.
+    let cln = cat.get("core-lightning").unwrap();
+    let v = cln.version_call();
+    same(v.source(), Source::Http, "core-lightning: version.source");
+    same(
+        v.endpoint_port(),
+        Some(3010),
+        "core-lightning: version.endpoint_port",
+    );
+    same(
+        descriptor(v.call().call()),
+        call("http", "POST /v1/getinfo"),
+        "core-lightning: version.call",
+    );
+    assert!(v.tls().is_some(), "core-lightning: version.tls");
+    same(
+        kinds(cln.gate_probes()),
+        vec![ProbeKind::TlsPin],
+        "core-lightning: gate probe kinds",
+    );
+    let [alternative] = v.alternatives() else {
+        panic!("core-lightning: one alternative");
+    };
+    same(
+        alternative.source(),
+        Source::Cli,
+        "core-lightning: alternative source",
+    );
+    same(
+        alternative.endpoint_port(),
+        None,
+        "core-lightning: alternative endpoint_port",
+    );
+    same(
+        descriptor(alternative.call().call()),
+        call("cli", "lightning-cli getinfo"),
+        "core-lightning: alternative call",
+    );
+    assert!(
+        alternative.tls().is_none(),
+        "core-lightning: alternative tls"
+    );
+
+    // Bitcoin Core: the unauthenticated challenge gates the credentialed subversion probe.
+    let core = cat.get("bitcoin-core").unwrap();
+    same(
+        core.version_call().endpoint_port(),
+        Some(18443),
+        "bitcoin-core: version.endpoint_port",
+    );
+    same(
+        kinds(core.gate_probes()),
+        vec![ProbeKind::RpcChallenge],
+        "bitcoin-core: gate probe kinds",
+    );
+    let identity = core.identity_probes();
+    same(
+        kinds(identity.clone()),
+        vec![ProbeKind::RpcChallenge, ProbeKind::Rpc],
+        "bitcoin-core: identity probe kinds",
+    );
+    same(
+        identity[0].field(),
+        "www-authenticate",
+        "bitcoin-core: the challenge's field",
+    );
+    same(
+        descriptor(identity[0].call()),
+        call("rpc", "getnetworkinfo"),
+        "bitcoin-core: the challenge's call",
+    );
+    assert!(
+        !identity[0].needs_credential() && identity[1].needs_credential(),
+        "bitcoin-core: which probes need the credential"
+    );
+    assert!(
+        core.version_call().alternatives().is_empty(),
+        "bitcoin-core: no alternatives"
+    );
+}
+
 #[test]
 fn identity_gate_before_credentials() {
     let core = text_of("bitcoin-core");
@@ -7388,26 +7548,20 @@ fn identity_gate_before_credentials() {
         validate(stem, text).unwrap();
     }
     // Each mutation is refused; the whole message is the entry and the rule.
-    let refused_by = |stem: &str, text: &str, rule: &str| {
-        let e = load_error(stem, text);
-        assert!(
-            e == format!("{stem}: {rule}"),
-            "{stem}: wrong refusal (wanted `{rule}`)"
-        );
-    };
     // Rule 1: Bitcoin Core without its challenge would get the login before anything said
     // it is Bitcoin Core.
     refused_by("bitcoin-core", &replaced(&core, CORE_CHALLENGE, ""), RULE_1);
     // Rule 2: LND without its pin would get the macaroon over an unpinned connection.
     refused_by("lnd", &replaced(&lnd, LND_PIN, ""), RULE_2);
-    // Rule 3: a pin needs the certificate and sits on the version endpoint.
+    // Rule 3: a pin needs the certificate and sits on the endpoint of a version source
+    // with TLS (LND's peer port has none).
     refused_by("lnd", &replaced(&lnd, LND_TLS, ""), RULE_3);
     refused_by(
         "lnd",
         &replaced(
             &lnd,
             LND_PIN,
-            "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 10009\n\n",
+            "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 9735\n\n",
         ),
         RULE_3,
     );
@@ -7528,16 +7682,31 @@ fn post_only_for_clnrest_getinfo() {
         .filter(|(_, d)| d.starts_with("POST "))
         .collect();
     assert_eq!(posts, [&("http", "POST /v1/getinfo")]);
+    // It is bound to Core Lightning (POST_CALLS), and every POST_CALLS pair is a listed
+    // http call that its entry makes.
+    assert_eq!(POST_CALLS, [("core-lightning", "POST /v1/getinfo")]);
     let cat = catalog::embedded().unwrap();
+    for (id, d) in POST_CALLS {
+        assert!(
+            READ_ONLY_CALLS.contains(&("http", d)),
+            "{id}: a POST_CALLS call is not on READ_ONLY_CALLS"
+        );
+        assert!(
+            cat.get(id)
+                .is_some_and(|e| e.call_descriptors().contains(&("http", d.to_string()))),
+            "{id}: a POST_CALLS pair is not used"
+        );
+    }
     let cln_call = cat
         .get("core-lightning")
         .unwrap()
         .version_call()
         .call()
         .call();
-    assert_eq!(
+    same(
         descriptor(cln_call),
-        Some(("http", "POST /v1/getinfo".to_string()))
+        Some(("http", "POST /v1/getinfo".to_string())),
+        "core-lightning: version.call",
     );
     assert!(matches!(
         cln_call.map(catalog::Call::kind),
@@ -7596,6 +7765,41 @@ fn post_only_for_clnrest_getinfo() {
         ),
         "recognize.probes.method must be GET: a probe never posts",
     );
+    // Astra r1 M4, Opus r1 L4: the listed POST belongs to Core Lightning's clnrest, not to
+    // its path. Another entry copying the whole descriptor is refused, whether its version
+    // call (NIP-11 or HTTP) or an alternative; Core Lightning may post it from an http
+    // alternative that has its own TLS.
+    let fry = text_of("strfry");
+    let lnd = text_of("lnd");
+    let posted = "POST is only for a call POST_CALLS lists for this entry's http source";
+    refused(
+        "strfry",
+        &replaced(
+            &fry,
+            "[version.call]\nmethod = \"GET\"\npath = \"/\"",
+            "[version.call]\nmethod = \"POST\"\npath = \"/v1/getinfo\"",
+        ),
+        &format!("version.call.method {posted}"),
+    );
+    refused(
+        "nutshell",
+        &replaced(
+            &nut,
+            "[version.call]\nmethod = \"GET\"\npath = \"/v1/info\"",
+            "[version.call]\nmethod = \"POST\"\npath = \"/v1/getinfo\"",
+        ),
+        &format!("version.call.method {posted}"),
+    );
+    refused(
+        "lnd",
+        &with_alternative(&lnd, LND_POST_ALTERNATIVE),
+        &format!("version.alternatives[1].call.method {posted}"),
+    );
+    validate(
+        "core-lightning",
+        &with_alternative(&cln, CLN_REST_ALTERNATIVE),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -7737,5 +7941,297 @@ fn version_alternatives_are_checked() {
         "core-lightning",
         &replaced(&cln, cli, "[[version.alternatives]]\nsource = \"ssh\"\n"),
         "version.alternatives[0].source must be one of",
+    );
+}
+
+// ---------- K1 round 1: gated alternatives, one wire request, bound POST, lab gate evidence ----------
+
+/// LND's gRPC alternative's gate, as `catalog/lnd.toml` writes it: the pinned handshake on
+/// 10009.
+const LND_GRPC_PIN: &str = "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 10009\n\n";
+
+/// A second LND alternative: the REST versioner on 8080 with no TLS of its own.
+const LND_REST_ALTERNATIVE: &str = "[[version.alternatives]]\nsource = \"http\"\nendpoint_port = 8080\n\n[version.alternatives.call]\nmethod = \"GET\"\npath = \"/v2/versioner/version\"\nfield = \"version\"\n\n";
+
+/// A second LND alternative copying clnrest's POST, with LND's own TLS.
+const LND_POST_ALTERNATIVE: &str = "[[version.alternatives]]\nsource = \"http\"\nendpoint_port = 8080\n\n[version.alternatives.call]\nmethod = \"POST\"\npath = \"/v1/getinfo\"\nfield = \"version\"\n\n[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n\n";
+
+/// A second Core Lightning alternative: clnrest's getinfo on 3010 with no TLS of its own.
+const CLN_REST_ALTERNATIVE_NO_TLS: &str = "[[version.alternatives]]\nsource = \"http\"\nendpoint_port = 3010\n\n[version.alternatives.call]\nmethod = \"POST\"\npath = \"/v1/getinfo\"\nfield = \"version\"\n\n";
+
+/// The same clnrest alternative with its own TLS.
+const CLN_REST_ALTERNATIVE: &str = "[[version.alternatives]]\nsource = \"http\"\nendpoint_port = 3010\n\n[version.alternatives.call]\nmethod = \"POST\"\npath = \"/v1/getinfo\"\nfield = \"version\"\n\n[version.alternatives.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"\n\n";
+
+/// A second Core Lightning alternative: a NIP-11 document on 3010.
+const CLN_NIP11_ALTERNATIVE: &str = "[[version.alternatives]]\nsource = \"nip11\"\nendpoint_port = 3010\n\n[version.alternatives.call]\nmethod = \"GET\"\npath = \"/\"\naccept = \"application/nostr+json\"\nfield = \"version\"\n\n";
+
+/// Rule 4's message, exactly.
+const RULE_4: &str = "identity rule 4: an rpc-challenge gates only an rpc source, beside a probe that names the product";
+
+/// `text` with `alternative` added after its other `[[version.alternatives]]` items.
+fn with_alternative(text: &str, alternative: &str) -> String {
+    replaced(
+        text,
+        "[[version.examples]]",
+        &format!("{alternative}[[version.examples]]"),
+    )
+}
+
+/// `text` without the block that starts at `head` and runs to the next blank line.
+fn cut_block(text: &str, head: &str) -> String {
+    let start = text.find(head).expect("mutation target is gone");
+    let len = text[start..].find("\n\n").expect("the block ends") + 2;
+    format!("{}{}", &text[..start], &text[start + len..])
+}
+
+/// An identity rule's message for `version.alternatives[i]`.
+fn alternative_rule(i: usize, rule: u8) -> String {
+    let ctx = format!("version.alternatives[{i}]");
+    match rule {
+        1 => format!("{ctx}: {RULE_1}"),
+        2 => format!(
+            "{ctx}: identity rule 2: a credential over http needs a pinned certificate (a tls-pin identity probe and {ctx}.tls)"
+        ),
+        _ => panic!("no such rule"),
+    }
+}
+
+/// The probes of `e` on the endpoint at `port`: a probe's own port, or
+/// `version.endpoint_port` when it names none.
+fn probes_on(e: &Entry, port: Option<u16>) -> Vec<&Probe> {
+    let default = e.version_call().endpoint_port();
+    e.recognize()
+        .probes
+        .iter()
+        .filter(|p| p.port().or(default) == port)
+        .collect()
+}
+
+/// The message of the panic `f` raises, if it panics.
+fn panic_text(f: impl FnOnce()) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+    Some(
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default(),
+    )
+}
+
+#[test]
+fn alternatives_pass_the_identity_rules() {
+    // Opus r1 L1, Astra r1 M2: a network alternative is held to the identity rules on its
+    // own endpoint, so no reviewed way of reading a version sends the credential before a
+    // gate there.
+    let lnd = text_of("lnd");
+    let cln = text_of("core-lightning");
+    // Every credentialed network alternative in the embedded catalog has a credential-free
+    // gate on its own endpoint (LND's gRPC alternative: the pinned handshake on 10009).
+    let cat = catalog::embedded().unwrap();
+    let mut seen = 0;
+    for e in cat.entries() {
+        let v = e.version_call();
+        for a in v.alternatives() {
+            let network = matches!(
+                a.source(),
+                Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
+            );
+            if v.credential() == "none" || !network {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                probes_on(e, a.endpoint_port())
+                    .iter()
+                    .any(|p| !p.needs_credential()),
+                "{}: an alternative has no credential-free gate on its endpoint",
+                e.id()
+            );
+        }
+    }
+    assert!(seen == 1, "one credentialed network alternative");
+    // That pin is the gate: without it the gRPC alternative is refused (rule 1).
+    refused_by(
+        "lnd",
+        &replaced(&lnd, LND_GRPC_PIN, ""),
+        &alternative_rule(0, 1),
+    );
+    // A REST alternative without its own TLS would send the macaroon over plain HTTP, and
+    // the clnrest call without TLS the rune (rule 2); a NIP-11 alternative of a
+    // credentialed entry never loads (rule 2: NIP-11 takes no TLS).
+    refused_by(
+        "lnd",
+        &with_alternative(&lnd, LND_REST_ALTERNATIVE),
+        &alternative_rule(1, 2),
+    );
+    refused_by(
+        "core-lightning",
+        &with_alternative(&cln, CLN_REST_ALTERNATIVE_NO_TLS),
+        &alternative_rule(1, 2),
+    );
+    refused_by(
+        "core-lightning",
+        &with_alternative(&cln, CLN_NIP11_ALTERNATIVE),
+        &alternative_rule(1, 2),
+    );
+    // With its own TLS the clnrest alternative loads: the pin on 3010 gates it too.
+    validate(
+        "core-lightning",
+        &with_alternative(&cln, CLN_REST_ALTERNATIVE),
+    )
+    .unwrap();
+    // A pin may sit on an alternative's endpoint with TLS (rule 3), but it gates only that
+    // endpoint: moving LND's REST pin to the gRPC port leaves REST unpinned (rule 2).
+    refused_by("lnd", &replaced(&lnd, LND_PIN, LND_GRPC_PIN), RULE_2);
+}
+
+#[test]
+fn a_gate_is_never_answered_by_the_credentialed_request() {
+    // Astra r1 M3, Opus r1 L2(c): a probe sent without the credential is not the
+    // credentialed version call, even on the same path, so the credentialed reply never
+    // answers it. LND's state probe moved to the version path makes LND an entry of two
+    // requests: one document gives MissingEvidence, never identity and version.
+    let lnd = replaced(
+        &text_of("lnd"),
+        "path = \"/v1/state\"",
+        "path = \"/v2/versioner/version\"",
+    );
+    let e = catalog::load("lnd", &lnd).unwrap();
+    let document = u(r#"{"state":"SERVER_ACTIVE","version":"0.21.6-beta"}"#);
+    let (identity, version) = e.identify_and_read_reply(&ep(), &[u(TLS_PIN_MARKER)], &document);
+    assert!(
+        matches!(
+            identity,
+            ReplyMatch::Unreadable(Unreadable::MissingEvidence)
+        ) && version.is_none(),
+        "lnd: the credentialed reply answered a gate"
+    );
+    // Its gates are the pin and that separate request sent with no macaroon; identity
+    // needs a reply to each.
+    assert!(e.gate_probes().len() == 2, "lnd: two gates");
+    assert!(
+        e.identify_endpoint(&ep(), &[u(TLS_PIN_MARKER), u("SERVER_ACTIVE")])
+            .is_read(),
+        "lnd: two-request identity"
+    );
+    // A probe that carries the credential is the version call's own request: Bitcoin
+    // Core still reads identity and version from one document.
+    let cat = catalog::embedded().unwrap();
+    let core = cat.get("bitcoin-core").unwrap();
+    let (identity, version) = core.identify_and_read_reply(
+        &ep(),
+        &[u(LAB_CHALLENGE)],
+        &core_document("/Satoshi:32.1.0/"),
+    );
+    assert!(
+        identity.is_read() && version.as_ref().and_then(VersionMatch::read) == Some("32.1"),
+        "bitcoin-core: one document"
+    );
+}
+
+#[test]
+fn a_challenge_gates_only_an_rpc_source_beside_a_product_probe() {
+    // Opus r1 L2(a)(b): the 401 challenge says only "a JSON-RPC server with this realm".
+    // It gates an rpc source and is never an endpoint's whole identity, and a gate must
+    // speak its source's protocol.
+    let core = text_of("bitcoin-core");
+    let fry = text_of("strfry");
+    let lnd = text_of("lnd");
+    let challenge_on = |port: u16| {
+        format!(
+            "[[recognize.probes]]\nkind = \"rpc-challenge\"\nmethod = \"getnetworkinfo\"\nport = {port}\nfield = \"www-authenticate\"\nmatch = '^Basic realm=\"jsonrpc\"$'\n\n[version]\nsource"
+        )
+    };
+    // Bitcoin Core without its subversion probe would be any server answering that realm.
+    refused_by(
+        "bitcoin-core",
+        &cut_block(&core, "[[recognize.probes]]\nkind = \"rpc\"\n"),
+        RULE_4,
+    );
+    // The challenge on strfry's relay port (Astra r1 M5's case) or on LND's gRPC port:
+    // no rpc source answers there.
+    refused_by(
+        "strfry",
+        &replaced(&fry, "[version]\nsource", &challenge_on(7777)),
+        RULE_4,
+    );
+    refused_by(
+        "lnd",
+        &replaced(&lnd, "[version]\nsource", &challenge_on(10009)),
+        RULE_4,
+    );
+    // An HTTP GET is no gate for LND's gRPC alternative (rule 1).
+    refused_by(
+        "lnd",
+        &replaced(
+            &lnd,
+            LND_GRPC_PIN,
+            "[[recognize.probes]]\nkind = \"http\"\nmethod = \"GET\"\npath = \"/v1/state\"\nport = 10009\nfield = \"state\"\nmatch = '^SERVER_ACTIVE$'\n\n",
+        ),
+        &alternative_rule(0, 1),
+    );
+}
+
+#[test]
+fn the_recordings_judge_needs_lab_evidence_for_each_gate() {
+    // Astra r1 M5, Opus r1 L6(a): a gate that reads no body gets a reply only from what
+    // lab/up.sh proves for that entry, probe kind and port, never from its kind alone and
+    // never from a body. Nutshell with a pin the lab never checked is refused.
+    let rec = recordings(&read("fixtures/lab-recorded/manifest.toml"));
+    let pinned = replaced(
+        &text_of("nutshell"),
+        "[version]\nsource",
+        "[[recognize.probes]]\nkind = \"tls-pin\"\nport = 3338\n\n[version]\nsource",
+    );
+    let pinned = replaced(
+        &pinned,
+        "[[version.examples]]",
+        &format!("{LND_TLS}[[version.examples]]"),
+    );
+    let mut changed = entries();
+    changed.insert("nutshell".into(), validate("nutshell", &pinned).unwrap());
+    let n = rec.iter().position(|r| r.service == "nutshell").unwrap();
+    let Err(e) = check_recordings(&changed, &rec) else {
+        panic!("the judge credited a gate the lab never checked");
+    };
+    assert!(
+        e == format!("recording {n} (nutshell): a gate probe has no lab evidence (LAB_GATES)"),
+        "nutshell: wrong refusal for an unproved gate"
+    );
+    // Bitcoin Core's 401 is proved on bitcoind's RPC port only, not on strfry's port; the
+    // pins only on the two REST ports, not on LND's gRPC port.
+    assert!(lab_gate_evidence("bitcoin-core", ProbeKind::RpcChallenge, Some(18443)).is_some());
+    assert!(lab_gate_evidence("strfry", ProbeKind::RpcChallenge, Some(7777)).is_none());
+    assert!(lab_gate_evidence("bitcoin-core", ProbeKind::TlsPin, Some(18443)).is_none());
+    assert!(lab_gate_evidence("lnd", ProbeKind::TlsPin, Some(10009)).is_none());
+    // Every row is the gate of an identity probe of the embedded catalog.
+    let cat = catalog::embedded().unwrap();
+    for (id, kind, port, _) in LAB_GATES {
+        let e = cat.get(id).unwrap();
+        assert!(
+            e.identity_probes().iter().any(|p| {
+                p.kind() == kind && p.port().or(e.version_call().endpoint_port()) == Some(port)
+            }),
+            "{id}: a LAB_GATES row is not used"
+        );
+    }
+}
+
+#[test]
+fn k1_checks_never_print_catalog_values() {
+    // Astra r1 M6: the K1 checks compare catalog values under fixed messages. A marker in
+    // LND's alternative field fails them, and the failure text does not carry it.
+    let cat = load_changed(
+        "lnd",
+        "method = \"verrpc.Versioner/GetVersion\"\nfield = \"version\"",
+        "method = \"verrpc.Versioner/GetVersion\"\nfield = \"reviewmarker\"",
+    )
+    .unwrap();
+    let text = panic_text(|| check_rest_sources(&cat))
+        .expect("lnd: the changed alternative field went unnoticed");
+    assert!(
+        !text.contains("reviewmarker"),
+        "lnd: a K1 check printed a catalog value"
     );
 }

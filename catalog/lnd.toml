@@ -47,6 +47,10 @@ match = '^(?:NON_EXISTING|LOCKED|UNLOCKED|RPC_ACTIVE|SERVER_ACTIVE|WAITING_TO_ST
 
 [[recognize.probes]]
 kind = "tls-pin"
+port = 10009
+
+[[recognize.probes]]
+kind = "tls-pin"
 port = 8080
 
 [[recognize.probes]]

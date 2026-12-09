@@ -85,6 +85,7 @@ todo = [
   "units: RaspiBlitz and myNode systemd unit names",
   "regex: the pre-22 (0.x.y) form is matched but has no recorded reply; release candidates do not show in the subversion and are not read",
   "identity: a fork that keeps the /Satoshi: name and Bitcoin Core's own release numbering (0.x, or 22 and later) cannot be told from Bitcoin Core by its subversion alone",
+  "credential: the rpcwhitelist user must be the rpcauth user; with rpcwhitelistdefault=0 a misspelt name leaves the login allowed every call, so before storing the login a sensor checks that a wider call (getblockcount) is refused, as lab/up.sh does",
   "signing.min_signatures: how many Guix attestations make a release trustworthy",
   "signing.keys: the two release-contact fingerprints in SECURITY.md",
   "platform_map: app ids on UmbrelOS, StartOS, RaspiBlitz and myNode",
