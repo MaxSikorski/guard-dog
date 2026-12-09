@@ -9,8 +9,8 @@
 
 use gd_core::Untrusted;
 use gd_notify::alert::{
-    Alert, AlertParts, Chain, MAX_DMS_PER_RUN, MatchResult, Severity, notify_allowed, plan_dms,
-    plan_dms_noting, should_send_now,
+    Alert, AlertParts, Chain, MAX_DMS_PER_RUN, MatchResult, PLAYBOOK_CAP, Severity, notify_allowed,
+    plan_dms, plan_dms_noting, should_send_now,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -85,6 +85,44 @@ fn the_message_reads_in_the_planned_order() {
         lines.last().copied() == Some("No known issues is not the same as secure."),
         "footer differs from the template"
     );
+}
+
+/// What upgrading does not fix, as the tapd record's playbook says it.
+const SETTLED: &str = "With the tapd invoice interceptor or any other HtlcModifier client in use, a cancelled payment can be marked settled, and an invoice marked settled before the upgrade may still show as settled after it.";
+
+#[test]
+fn the_advisory_steps_come_whole_before_the_update_line() {
+    // A playbook says what upgrading does not fix before its own upgrade step.
+    // The message keeps that order: the quoted steps open "What to do", whole,
+    // and Guard Dog's own update line follows them, so the update is never
+    // read first or taken for the whole remedy.
+    let playbook = format!("Check the LND and tapd versions. {SETTLED} Upgrade LND and tapd.");
+    let text = alert(|p| p.playbook = Untrusted::new(playbook.clone())).render();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |line: &str| lines.iter().position(|l| *l == line);
+    let what_to_do = at("What to do:").unwrap();
+    assert_eq!(
+        at(&format!("  > {playbook}")),
+        Some(what_to_do + 1),
+        "the steps do not open What to do, whole"
+    );
+    assert_eq!(
+        at("Update to 0.18.5-beta or later."),
+        Some(what_to_do + 2),
+        "the update line does not follow the steps"
+    );
+}
+
+#[test]
+fn steps_up_to_the_shared_cap_are_never_cut() {
+    // gd-scan's terminal report uses the same cap, and its corpus test holds
+    // every record's steps within it; one character more is cut and marked.
+    assert_eq!(PLAYBOOK_CAP, 1_000);
+    let whole = "a".repeat(PLAYBOOK_CAP);
+    let text = alert(|p| p.playbook = Untrusted::new(whole.clone())).render();
+    assert!(text.contains(&format!("\n  > {whole}\n")));
+    let over = alert(|p| p.playbook = Untrusted::new("a".repeat(PLAYBOOK_CAP + 1))).render();
+    assert!(over.contains(&format!("\n  > {}...\n", "a".repeat(PLAYBOOK_CAP - 3))));
 }
 
 #[test]

@@ -1,0 +1,1311 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "CVE-2024-3094",
+      "primary_source": "https://tukaani.org/xz-backdoor/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "critical",
+        "reason": "The compromised upstream releases can let the backdoor intercept or change data in software linked against liblzma.",
+        "editorial": true,
+        "editorial_reason": "The maintainer's page gives no rating, so Guard Dog rates it from the impact: a backdoor in a library that system services load."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://tukaani.org/xz-backdoor/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2024-3094"
+        },
+        {
+          "type": "WEB",
+          "url": "http://www.openwall.com/lists/oss-security/2024/03/29/4"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "package_installed",
+          "question": "Which versions of XZ Utils and liblzma are installed on the host and in the images you run?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/tukaani-project/xz",
+          "product": "XZ Utils",
+          "minimum_fixed": null,
+          "recommended_target": null,
+          "no_target_reason": "The record names no fixed upstream release. Distributions replaced the two backdoored releases with their own clean packages, so the fix is your distribution's package, not a version number."
+        }
+      ],
+      "playbook": [
+        "Check the installed XZ Utils and liblzma packages on the host and in each container image you run, for example with xz --version.",
+        "If either is 5.6.0 or 5.6.1, install your distribution's clean package or image through its package manager, then restart or reboot so the fixed library is loaded.",
+        "If a machine ran an affected version, treat it as possibly compromised and check it with your distribution's security guidance."
+      ]
+    },
+    {
+      "id": "CVE-2024-35202",
+      "primary_source": "https://bitcoincore.org/en/2024/10/08/disclose-blocktxn-crash/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "Bitcoin Core rates this High because a remote peer can stop an affected node."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2024/10/08/disclose-blocktxn-crash/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2024-35202"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/26898"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "accepts_inbound_p2p",
+          "question": "Does the node accept inbound peer connections?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "25.0",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version.",
+        "If it is older than 25.0, upgrade Bitcoin Core to 32.1 or newer (at least 25.0 fixes this advisory). The 25 line is long out of support, so go straight to the newest line.",
+        "If the node has crashed, restart it to resume service."
+      ]
+    },
+    {
+      "id": "CVE-2024-38359",
+      "primary_source": "https://github.com/lightningnetwork/lnd/security/advisories/GHSA-9gxx-58q6-42p7",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "A remote sender can exhaust memory and take LND offline.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: anyone who can send the node a payment can crash it."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/lightningnetwork/lnd/security/advisories/GHSA-9gxx-58q6-42p7"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2024-38359"
+        },
+        {
+          "type": "REPORT",
+          "url": "https://morehouse.github.io/lightning/lnd-onion-bomb"
+        },
+        {
+          "type": "WEB",
+          "url": "https://delvingbitcoin.org/t/dos-disclosure-lnd-onion-bomb/979"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which LND version is running?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Can peers on the public internet connect to LND's peer port?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "Go github.com/lightningnetwork/lnd",
+          "product": "LND",
+          "minimum_fixed": "0.17.0-beta",
+          "recommended_target": "0.21.1-beta"
+        }
+      ],
+      "playbook": [
+        "Check the LND version, for example with lncli getinfo.",
+        "If it is older than 0.17.0-beta, upgrade LND to 0.21.1-beta or newer (at least 0.17.0-beta fixes this advisory). Releases that old miss many later fixes.",
+        "If the upgrade must wait, use the CVE record's stopgaps: run LND with --rejecthtlc and turn off forwarding on your channels, or run it with --nolisten. Remove them once you have upgraded."
+      ]
+    },
+    {
+      "id": "CVE-2024-49379",
+      "primary_source": "https://securitylab.github.com/advisories/GHSL-2024-164_Umbrel/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "An untrusted login link can lead to code running on the Umbrel device after the owner logs in.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: commands running on the device that hosts the node."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://securitylab.github.com/advisories/GHSL-2024-164_Umbrel/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/getumbrel/umbrel/releases/tag/1.2.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2024-49379"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/getumbrel/umbrel/commit/b83e3542650880bf1439419d00bf82285a7d2b22"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which umbrelOS version is shown in Settings?"
+        },
+        {
+          "fact": "owner_may_open_untrusted_links",
+          "question": "Could anyone who uses this Umbrel open a login link they did not type or bookmark?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/getumbrel/umbrel",
+          "product": "umbrelOS",
+          "minimum_fixed": "1.2.2",
+          "recommended_target": "1.2.2"
+        }
+      ],
+      "playbook": [
+        "Until you have upgraded, open the Umbrel dashboard only from your bookmark or by typing its usual address yourself, never from a link someone gave you.",
+        "Check the umbrelOS version in Settings. Versions before 1.2.2 are affected: upgrade umbrelOS to 1.2.2 or newer.",
+        "If anyone logged in through a link they did not type or bookmark while the device ran a version before 1.2.2, treat the device as possibly compromised: updating does not undo what may already have run."
+      ]
+    },
+    {
+      "id": "CVE-2024-52911",
+      "primary_source": "https://bitcoincore.org/en/2026/05/05/disclose-cve-2024-52911/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "Bitcoin Core rates this High because block validation can crash, and the project considers code execution possible but unlikely."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2026/05/05/disclose-cve-2024-52911/"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/31112"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "29.0",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version. Releases after 0.14.0 and before 29.0 are affected.",
+        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.0 fixes this advisory) through your normal update source. The last affected line, 28, has reached end of life.",
+        "Exploiting this needs a block with valid proof of work. The project calls remote code execution possible in theory but unlikely, so do not wait to upgrade."
+      ]
+    },
+    {
+      "id": "CVE-2024-52922",
+      "primary_source": "https://bitcoincore.org/en/2024/11/05/cb-stall-hindering-propagation/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "Bitcoin Core rates this Medium because peers can delay new blocks from reaching the node."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2024/11/05/cb-stall-hindering-propagation/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2024-52922"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/27626"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "accepts_inbound_p2p",
+          "question": "Does the node accept inbound peer connections?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "25.1",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version.",
+        "If it is older than 25.1, upgrade Bitcoin Core to 32.1 or newer (at least 25.1 fixes this advisory)."
+      ]
+    },
+    {
+      "id": "CVE-2025-46598",
+      "primary_source": "https://bitcoincore.org/en/2025/10/24/disclose-cve-2025-46598/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "low",
+        "reason": "Bitcoin Core rates this Low because the observed effect is extra validation work and slower block propagation."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2025/10/24/disclose-cve-2025-46598/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2025-46598"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/32473"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/33050"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/33105"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "accepts_inbound_p2p",
+          "question": "Does the node accept inbound peer connections?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "30.0",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version.",
+        "If it is older than 30.0, upgrade Bitcoin Core to 32.1 or newer (at least 30.0 fixes this advisory)."
+      ]
+    },
+    {
+      "id": "CVE-2025-62859",
+      "primary_source": "https://bitcoincore.org/en/2026/11/10/disclose-cve-2025-62859/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "Bitcoin Core rates this Medium because a peer can delay processing of new blocks and the stall can recur."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2026/11/10/disclose-cve-2025-62859/"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/32646"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "p2p_inbound_or_outbound_peers",
+          "question": "Does the node have any inbound or outbound peers?"
+        },
+        {
+          "fact": "option_enabled",
+          "question": "Is the node configured to run in blocks-only mode?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "29.2",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version and whether blocks-only mode is on. Every release before 29.2 is affected; 30.0 also has the fix.",
+        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.2 fixes this advisory). The 29 line has reached end of life."
+      ]
+    },
+    {
+      "id": "CVE-2025-62861",
+      "primary_source": "https://bitcoincore.org/en/2026/11/10/disclose-cve-2025-62861/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "Bitcoin Core rates this High because an affected node can stop producing block templates until it restarts."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2026/11/10/disclose-cve-2025-62861/"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/33504"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "node_builds_block_templates",
+          "question": "Does a miner or pool use this node to build block templates?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "29.2",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version. Releases 28.0 through 28.2 and 29.0 through 29.1 are affected.",
+        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.2 fixes this advisory). On the 28 line, 28.3 also has the fix, but the 28 and 29 lines have reached end of life.",
+        "If the node builds block templates for mining or a pool and template creation starts failing after a reorganization, restart it to reload the mempool."
+      ]
+    },
+    {
+      "id": "CVE-2026-117346",
+      "primary_source": "https://bitcoincore.org/en/2026/10/28/disclose-undo-overflow/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "low",
+        "reason": "Bitcoin Core rates this Low and calls exploitation on 64-bit systems impractical. 32-bit systems and blocks stored on FAT32 stay affected after the fix."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2026/10/28/disclose-undo-overflow/"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/36669"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version is running?"
+        },
+        {
+          "fact": "platform",
+          "question": "Is Bitcoin Core running on a 32-bit system or storing blocks on FAT32?"
+        },
+        {
+          "fact": "platform",
+          "question": "Does the node run on Windows, and is the system 64-bit?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "32.1",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version, whether the system is 32-bit or 64-bit, and which file system holds the blocks.",
+        "Upgrade Bitcoin Core to 32.1 or newer. On 64-bit systems, 29.5, 30.4 and 31.2 also fix it within their own lines, and versions before 29 have no fix on their line; upgrade to 32.1.",
+        "On a 32-bit system or with blocks stored on FAT32, upgrading alone does not remove the risk: plan to run the node on a 64-bit system and a modern file system.",
+        "If the node has already shut down with damaged undo data, reindex it with a fixed version on a supported system; restarting alone does not help."
+      ]
+    },
+    {
+      "id": "CVE-2026-117349",
+      "primary_source": "https://bitcoincore.org/en/2026/10/28/disclose-fpausesend-oom/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "Bitcoin Core rates this Medium because sustained memory growth can exhaust a node's resources."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://bitcoincore.org/en/2026/10/28/disclose-fpausesend-oom/"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/bitcoin/bitcoin/pull/36667"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Bitcoin Core version and release line is running?"
+        },
+        {
+          "fact": "accepts_inbound_p2p",
+          "question": "Does the node accept inbound peer connections?"
+        },
+        {
+          "fact": "option_enabled",
+          "question": "Is the node configured to run in blocks-only mode?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/bitcoin/bitcoin",
+          "product": "Bitcoin Core",
+          "minimum_fixed": "32.1",
+          "recommended_target": "32.1"
+        }
+      ],
+      "playbook": [
+        "Check the Bitcoin Core version and which release line it is on.",
+        "Upgrade Bitcoin Core to 32.1 or newer. On the 29, 30 and 31 lines, 29.5, 30.4 and 31.2 also fix it, and versions before 29 have no fix on their line; upgrade to 32.1.",
+        "Until you upgrade, watch the node's memory use and restart it if it keeps climbing."
+      ]
+    },
+    {
+      "id": "CVE-2026-119757",
+      "primary_source": "https://blog.btcpayserver.org/security-advisory-btcpay-server-2-4-2/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "critical",
+        "reason": "Stolen LND macaroons can give full control of the node, including its funds, and the project confirmed that attackers used this and users lost funds.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact and the confirmed thefts."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://blog.btcpayserver.org/security-advisory-btcpay-server-2-4-2/"
+        },
+        {
+          "type": "ADVISORY",
+          "url": "https://www.vulncheck.com/advisories/btcpay-server-lnd-macaroon-credential-file-disclosure"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2026-119757"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.4.2"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which BTCPay Server version is running, including any release-candidate suffix?"
+        },
+        {
+          "fact": "backend_in_use",
+          "question": "Is an LND node set up with, or connected to, this BTCPay Server?"
+        },
+        {
+          "fact": "web_ui_reachable_from_internet",
+          "question": "Who can reach the BTCPay web interface, including from the internet?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/btcpayserver/btcpayserver",
+          "product": "BTCPay Server",
+          "minimum_fixed": "2.4.2",
+          "recommended_target": "2.4.7"
+        }
+      ],
+      "playbook": [
+        "Check the BTCPay Server version and whether an LND node is set up with it or connected to it.",
+        "BTCPay Server before 2.4.2, including the 2.4.2 release candidates, is affected, and so is any LND node that was set up with it or connected to it while it ran one of those versions. Upgrading alone does not stop a macaroon that was already stolen from working.",
+        "This advisory involves your funds and credentials: read BTCPay Server's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory)."
+      ]
+    },
+    {
+      "id": "GHSA-wj92-jhwh-85j5",
+      "primary_source": "https://github.com/Ride-The-Lightning/RTL/security/advisories/GHSA-wj92-jhwh-85j5",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "The vendor rates this Medium because forced rebalances can incur routing fees and shift channel balances."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/Ride-The-Lightning/RTL/security/advisories/GHSA-wj92-jhwh-85j5"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Ride The Lightning version is running?"
+        },
+        {
+          "fact": "backend_in_use",
+          "question": "Does Ride The Lightning connect to Eclair?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Who can reach the Ride The Lightning backend, including from the internet?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/Ride-The-Lightning/RTL",
+          "product": "Ride The Lightning",
+          "minimum_fixed": "0.15.12",
+          "recommended_target": "0.15.12"
+        }
+      ],
+      "playbook": [
+        "Check the Ride The Lightning version and which Lightning node it connects to.",
+        "Ride The Lightning 0.15.11 and older is affected when it connects to Eclair. The flaw works whenever the Eclair node has been loaded in Ride The Lightning since it last started, which happens whenever you use it, so a restart does not protect you.",
+        "This advisory involves your funds: read Ride The Lightning's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade Ride The Lightning to 0.15.12 or newer."
+      ]
+    },
+    {
+      "id": "PYSEC-2025-89",
+      "primary_source": "https://delvingbitcoin.org/t/public-disclosure-denial-of-service-using-htlc-in-cashu/2090",
+      "primary_source_note": "The disclosure post returned 404 when the record was checked on 2026-11-16. Read the archive copy at https://github.com/jamesob/delving-bitcoin-archive/blob/master/archive/rendered-topics/2025-11-November/2025-11-02-public-disclosure-denial-of-service-using-htlc-in-cashu-id2090.md.",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "The flaw can fill a mint's database and disk and take the mint offline.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: an outage of the mint."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://delvingbitcoin.org/t/public-disclosure-denial-of-service-using-htlc-in-cashu/2090"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/PYSEC-2025-89"
+        },
+        {
+          "type": "WEB",
+          "url": "https://api.osv.dev/v1/vulns/CVE-2025-65548"
+        },
+        {
+          "type": "EVIDENCE",
+          "url": "https://github.com/cashubtc/nuts/blob/main/14.md"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/cashubtc/nutshell/pull/803"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/jamesob/delving-bitcoin-archive/blob/master/archive/rendered-topics/2025-11-November/2025-11-02-public-disclosure-denial-of-service-using-htlc-in-cashu-id2090.md"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which version of the Cashu Nutshell mint is running?"
+        },
+        {
+          "fact": "feature_enabled",
+          "question": "Does the mint accept NUT-14 hash-locked tokens?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Can customers reach the mint from the public internet?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "PyPI cashu",
+          "product": "Cashu Nutshell",
+          "minimum_fixed": "0.18.0",
+          "recommended_target": "0.18.0"
+        }
+      ],
+      "playbook": [
+        "Check the installed Nutshell mint version or container tag, for example with pip show cashu.",
+        "If it is older than 0.18.0, back up the mint database, then upgrade Cashu Nutshell to 0.18.0 or newer.",
+        "If the upgrade runs into problems, contact the Cashu developers, as the disclosure suggests."
+      ]
+    },
+    {
+      "id": "x_alby-hub-2026-09-internet-exposed-takeover",
+      "primary_source": null,
+      "source_quality": "secondary",
+      "secondary_source_reason": "The vendor's announcement could not be retrieved. This entry cites The Hacker News report at https://thehackernews.com/2026/09/alby-hub-critical-flaw-could-let.html.",
+      "severity": {
+        "level": "critical",
+        "reason": "The cited report describes wallet takeover with the ability to spend its funds when the management interface is exposed.",
+        "editorial": true,
+        "editorial_reason": "No vendor advisory or rating could be retrieved, so Guard Dog rates it from the reported impact: an attacker spending the wallet's funds."
+      },
+      "references": [
+        {
+          "type": "ARTICLE",
+          "url": "https://thehackernews.com/2026/09/alby-hub-critical-flaw-could-let.html"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/getAlby/hub"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Alby Hub version is running?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Can someone on the public internet reach the Hub's management interface, including through a proxy or forwarded port?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/getAlby/hub",
+          "product": "Alby Hub",
+          "minimum_fixed": "1.19.0",
+          "recommended_target": "1.19.0"
+        }
+      ],
+      "playbook": [
+        "Check the Alby Hub version and whether its management interface can be reached from the internet, including through a proxy, tunnel or forwarded port.",
+        "Alby Hub 1.7.0 through 1.18.5 is affected when its management interface can be reached from the internet. If it was reachable while running one of those versions, the Hub may have been taken over: an app connection someone else added can keep spending without the unlock password, and neither closing port 8080 nor upgrading stops it.",
+        "This advisory involves your funds and credentials: follow Alby's own instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade Alby Hub to 1.19.0 or newer."
+      ]
+    },
+    {
+      "id": "x_btcpay-2026-v2.4.7-85-security-findings",
+      "primary_source": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.4.7",
+      "source_quality": "primary",
+      "severity": {
+        "level": "critical",
+        "reason": "The release notes count one critical finding among the 85 fixes, using the scanner report's own ratings.",
+        "editorial": true,
+        "editorial_reason": "The release notes rate each finding (1 critical, 13 high, 52 medium, 19 low) but give the release no single rating and no affected range per finding, so Guard Dog uses the highest."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.4.7"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which BTCPay Server version is running?"
+        },
+        {
+          "fact": "multi_store_server",
+          "question": "Do multiple merchants share this BTCPay Server?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/btcpayserver/btcpayserver",
+          "product": "BTCPay Server",
+          "minimum_fixed": "2.4.7",
+          "recommended_target": "2.4.7"
+        }
+      ],
+      "playbook": [
+        "Check the BTCPay Server version.",
+        "If it is older than 2.4.7, upgrade BTCPay Server to 2.4.7 or newer. In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead.",
+        "If several merchants share the server, upgrade first, then review store permissions."
+      ]
+    },
+    {
+      "id": "x_cln-2026-v26.06.8-unspecified-vulnerabilities",
+      "primary_source": "https://github.com/ElementsProject/lightning/releases/tag/v26.06.8",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "The project strongly recommends upgrading for security fixes but describes neither the flaws nor their impact.",
+        "editorial": true,
+        "editorial_reason": "The release notes give no rating or description, so Guard Dog rates it medium until the project says more."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/ElementsProject/lightning/releases/tag/v26.06.8"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which Core Lightning version is running?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/ElementsProject/lightning",
+          "product": "Core Lightning",
+          "minimum_fixed": "26.06.8",
+          "recommended_target": "26.06.8"
+        }
+      ],
+      "playbook": [
+        "Check which version of Core Lightning is running, for example with lightning-cli getinfo.",
+        "If it is older than 26.06.8, upgrade Core Lightning to 26.06.8 or newer. The vendor did not say which older versions carry each flaw, so treat every older version as possibly affected."
+      ]
+    },
+    {
+      "id": "x_coinkite-2026-07-coldcard-weak-seed-entropy",
+      "primary_source": "https://blog.coinkite.com/coldcard-mk3-seed-generation-warning/",
+      "source_quality": "primary",
+      "severity": {
+        "level": "critical",
+        "reason": "Coinkite reports theft from wallets whose seeds were made with weak randomness, and those seeds stay at risk after a firmware update.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the reported thefts."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://blog.coinkite.com/coldcard-mk3-seed-generation-warning/"
+        },
+        {
+          "type": "ARTICLE",
+          "url": "https://blog.coinkite.com/entropy-technical-backgrounder/"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/Coldcard/firmware/blob/master/README.md"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "hardware_model",
+          "question": "Which device generated your wallet seed, and when? If it was a Coldcard, which model?"
+        },
+        {
+          "fact": "seed_generated_on_firmware_in_range",
+          "question": "Which firmware version and release track did that device run when it generated the seed?"
+        },
+        {
+          "fact": "seed_built_with_50_or_more_dice_rolls",
+          "question": "Did you use at least 50 independent, private dice rolls when creating the seed?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/Coldcard/firmware",
+          "track": "Mk2/Mk3",
+          "product": "Mk2 and Mk3 firmware",
+          "minimum_fixed": "4.2.0",
+          "recommended_target": "4.2.0"
+        },
+        {
+          "package": "GIT https://github.com/Coldcard/firmware",
+          "track": "Mk4/Mk5 standard",
+          "product": "Mk4 and Mk5 standard firmware",
+          "minimum_fixed": "5.6.0",
+          "recommended_target": "5.6.0"
+        },
+        {
+          "package": "GIT https://github.com/Coldcard/firmware",
+          "track": "Q standard",
+          "product": "Q standard firmware",
+          "minimum_fixed": "1.5.0Q",
+          "recommended_target": "1.5.0Q"
+        },
+        {
+          "package": "GIT https://github.com/Coldcard/firmware",
+          "track": "Mk4/Mk5 Edge",
+          "product": "Mk4 and Mk5 Edge firmware",
+          "minimum_fixed": "6.6.0X",
+          "recommended_target": "6.6.0X"
+        },
+        {
+          "package": "GIT https://github.com/Coldcard/firmware",
+          "track": "Q Edge",
+          "product": "Q Edge firmware",
+          "minimum_fixed": "6.6.0QX",
+          "recommended_target": "6.6.0QX"
+        }
+      ],
+      "playbook": [
+        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you use today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
+        "A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
+        "This advisory involves your seed: read Coinkite's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed."
+      ]
+    },
+    {
+      "id": "x_fedimint-2026-v0.11.2-security-fixes",
+      "primary_source": "https://github.com/fedimint/fedimint/releases/tag/v0.11.2",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "The release notes describe a way a gateway could have lost funds, and requests that could take guardians and gateways offline.",
+        "editorial": true,
+        "editorial_reason": "The release notes give no rating, so Guard Dog rates it from the possible gateway losses."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://github.com/fedimint/fedimint/releases/tag/v0.11.2"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/fedimint/fedimint/releases/tag/v0.10.1"
+        },
+        {
+          "type": "WEB",
+          "url": "https://github.com/fedimint/fedimint/releases/tag/v0.12.0"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which exact fedimintd version does your federation guardian run?"
+        },
+        {
+          "fact": "service_running",
+          "question": "Do you also operate a Fedimint gateway, and which version is installed?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "GIT https://github.com/fedimint/fedimint",
+          "product": "Fedimint",
+          "minimum_fixed": "0.11.2",
+          "recommended_target": "0.11.2"
+        }
+      ],
+      "playbook": [
+        "Check the fedimintd version on each guardian and the gatewayd version on any gateway, and coordinate with your federation before upgrading.",
+        "Upgrade Fedimint to 0.11.2 or newer, one guardian at a time. Go straight there: do not pass through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn. On the 0.10 line, 0.10.1 also carries the fixes; older lines should upgrade to a supported release.",
+        "If you operate a gateway, upgrade it as well, and make sure your federation's guardians have upgraded too: the gateway's fixes depend on the guardians running the new rules."
+      ]
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+      "primary_source": "https://security.lightning.engineering/2026/09/21/lnd-brontide-write-allocation-oom.html",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "A connected peer can run the node out of memory and take it offline. The vendor says it restarts cleanly once that peer disconnects.",
+        "editorial": true,
+        "editorial_reason": "Lightning Labs rates this T3, its lowest tier. Guard Dog rates it medium because any connected peer, with no channel needed, can keep taking a payment node offline."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://security.lightning.engineering/2026/09/21/lnd-brontide-write-allocation-oom.html"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/lightningnetwork/lnd/pull/10183"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which LND version is running?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Can peers on the public internet connect to LND's peer port?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "Go github.com/lightningnetwork/lnd",
+          "product": "LND",
+          "minimum_fixed": "0.20.0-beta",
+          "recommended_target": "0.21.1-beta"
+        }
+      ],
+      "playbook": [
+        "Check the LND version.",
+        "If it is older than 0.20.0-beta, upgrade LND to 0.21.1-beta or newer (at least 0.20.0-beta fixes this advisory). The 0.19 line gets no backport.",
+        "If LND keeps being stopped for running out of memory before you can upgrade, look in its logs for the peer behind the heavy traffic and disconnect it, for example with lncli disconnect."
+      ]
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic",
+      "primary_source": "https://security.lightning.engineering/2026/09/21/lnd-dns-bootstrap-type-assertion-panic.html",
+      "source_quality": "primary",
+      "severity": {
+        "level": "medium",
+        "reason": "A manipulated DNS reply can stop the node while it looks for peers. The vendor describes a clean restart afterwards.",
+        "editorial": true,
+        "editorial_reason": "Lightning Labs rates this T3, its lowest tier. Guard Dog rates it medium because anyone on the network path, or a DNS seed operator, can stop the node whenever it looks for peers."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://security.lightning.engineering/2026/09/21/lnd-dns-bootstrap-type-assertion-panic.html"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/lightningnetwork/lnd/pull/10914"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which LND version is running?"
+        },
+        {
+          "fact": "option_disabled",
+          "question": "Is DNS peer bootstrapping on, or does lnd.conf set nobootstrap=true?"
+        },
+        {
+          "fact": "chain",
+          "question": "Which Bitcoin network is LND configured to use?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "Go github.com/lightningnetwork/lnd",
+          "product": "LND",
+          "minimum_fixed": "0.21.1-beta",
+          "recommended_target": "0.21.1-beta"
+        }
+      ],
+      "playbook": [
+        "Check the LND version and whether lnd.conf sets nobootstrap=true.",
+        "Upgrade LND to 0.21.1-beta or newer. On the 0.20 line, 0.20.2-beta also fixes this advisory, and versions before 0.20 have no fix on their line.",
+        "If you have to wait, set nobootstrap=true in lnd.conf and restart. After upgrading, remove it again if you rely on DNS bootstrapping to find peers."
+      ]
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+      "primary_source": "https://security.lightning.engineering/2026/09/21/lnd-gossip-validation-barrier-stall.html",
+      "source_quality": "primary",
+      "severity": {
+        "level": "low",
+        "reason": "Lightning Labs rates this T3: gossip and routing degrade while the daemon keeps running, and a restart clears it."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://security.lightning.engineering/2026/09/21/lnd-gossip-validation-barrier-stall.html"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/lightningnetwork/lnd/pull/10540"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which LND version is running?"
+        },
+        {
+          "fact": "port_exposed_to_internet",
+          "question": "Can peers on the public internet connect to LND's peer port?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "Go github.com/lightningnetwork/lnd",
+          "product": "LND",
+          "minimum_fixed": "0.20.1-beta",
+          "recommended_target": "0.21.1-beta"
+        }
+      ],
+      "playbook": [
+        "Check the LND version. Releases from 0.19.0-beta up to, but not including, 0.20.1-beta are affected; earlier releases are not.",
+        "If yours is affected, upgrade LND to 0.21.1-beta or newer (at least 0.20.1-beta fixes this advisory).",
+        "If gossip stalls before you can upgrade, restart LND to clear it. A graceful shutdown may hang while gossip is stalled."
+      ]
+    },
+    {
+      "id": "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
+      "primary_source": "https://security.lightning.engineering/2026/09/21/lnd-tapd-cancelled-htlc-marked-settled.html",
+      "source_quality": "primary",
+      "severity": {
+        "level": "high",
+        "reason": "Lightning Labs rates this T1: a cancelled payment can look settled, so a merchant could release goods or credit for money that never arrived."
+      },
+      "references": [
+        {
+          "type": "ADVISORY",
+          "url": "https://security.lightning.engineering/2026/09/21/lnd-tapd-cancelled-htlc-marked-settled.html"
+        },
+        {
+          "type": "FIX",
+          "url": "https://github.com/lightningnetwork/lnd/pull/9454"
+        }
+      ],
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
+      "questions": [
+        {
+          "fact": "service_running",
+          "question": "Which LND version is running?"
+        },
+        {
+          "fact": "option_enabled",
+          "question": "Do you use the tapd invoice interceptor or any other HtlcModifier client, and if applicable which tapd or Lightning Terminal version is running?"
+        },
+        {
+          "fact": "payment_state_trusted_for_fulfilment",
+          "question": "Do you release goods or credit based on the LND invoice state?"
+        }
+      ],
+      "targets": [
+        {
+          "package": "Go github.com/lightningnetwork/lnd",
+          "product": "LND",
+          "minimum_fixed": "0.19.0-beta",
+          "recommended_target": "0.21.1-beta"
+        },
+        {
+          "package": "Go github.com/lightninglabs/taproot-assets",
+          "product": "tapd",
+          "minimum_fixed": "0.5.1",
+          "recommended_target": "0.5.1"
+        },
+        {
+          "package": "Go github.com/lightninglabs/lightning-terminal",
+          "product": "Lightning Terminal",
+          "minimum_fixed": "0.15.0-alpha",
+          "recommended_target": null,
+          "no_target_reason": "No reviewed record names the LND and tapd releases a Lightning Terminal release bundles, so no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory in this feed."
+        }
+      ],
+      "playbook": [
+        "Check the versions: LND 0.18.4-beta and 0.18.5-beta, tapd 0.5.0 and older, and Lightning Terminal before 0.15.0-alpha are affected.",
+        "With the tapd invoice interceptor or any other HtlcModifier client in use, a cancelled payment can be marked settled, and an invoice marked settled before the upgrade may still show as settled after it.",
+        "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "Upgrade LND to 0.21.1-beta or newer (at least 0.19.0-beta fixes this advisory) and upgrade tapd to 0.5.1 or newer; both fixes are needed.",
+        "With Lightning Terminal, at least 0.15.0-alpha fixes this advisory, but no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory Guard Dog lists. Check which LND version your Lightning Terminal runs, and treat that LND as affected by those advisories if it is older than 0.21.1-beta."
+      ]
+    }
+  ]
+}

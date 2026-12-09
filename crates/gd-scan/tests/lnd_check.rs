@@ -150,6 +150,178 @@ fn dns_fix_comes_from_the_deciding_range() {
 }
 
 #[test]
+fn every_dm_keeps_its_whole_playbook() {
+    // The alert cuts a playbook at 1000 characters. The tapd record's remedy
+    // involves funds, so its playbook's one sentence about them, which points
+    // to Lightning Labs' own advisory, must reach the operator whole; no
+    // other LND playbook may be cut either.
+    let vendor = "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.";
+    let report = scan_lnd_with_euid(&Fake::new("0.18.4-beta"), Some(1000)).unwrap();
+    let tapd = alerts(&report, 0)
+        .unwrap()
+        .iter()
+        .map(|alert| alert.render())
+        .find(|text| {
+            text.starts_with(&format!(
+                "LND 0.18.4-beta on this node is affected by {TAPD}."
+            ))
+        })
+        .unwrap();
+    assert!(tapd.contains(vendor), "{tapd}");
+    for (version, _) in CASES {
+        let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
+        for alert in alerts(&report, 0).unwrap() {
+            let dm = alert.render();
+            let what_to_do = dm.split("What to do:\n").nth(1).unwrap();
+            let playbook = what_to_do
+                .lines()
+                .find(|line| line.starts_with("  > "))
+                .unwrap();
+            assert!(!playbook.ends_with("..."), "a playbook was cut: {version}");
+        }
+    }
+}
+
+/// What upgrading does not fix, as the tapd record's playbook says it, and the
+/// sentence that sends the reader to Lightning Labs' own advisory.
+const TAPD_SETTLED: &str = "With the tapd invoice interceptor or any other HtlcModifier client in use, a cancelled payment can be marked settled, and an invoice marked settled before the upgrade may still show as settled after it.";
+const TAPD_VENDOR: &str = "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.";
+
+/// Whether `text` holds the word update or upgrade in any form, leaving out
+/// the tapd warning, which names the upgrade as a moment, not as a step.
+fn names_an_update(text: &str) -> bool {
+    text.replace(TAPD_SETTLED, " ")
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.starts_with("update") || word.starts_with("upgrad"))
+}
+
+#[test]
+fn the_tapd_warning_comes_whole_before_every_update_line() {
+    // A merchant on LND 0.18.4-beta who uses tapd reads that an invoice
+    // marked settled before the upgrade may still show as settled, and that
+    // Lightning Labs' own advisory has the steps, before any line that says to
+    // update or upgrade: in the terminal report and in the DM.
+    let report = scan_lnd_with_euid(&Fake::new("0.18.4-beta"), Some(1000)).unwrap();
+    let terminal = render(&report);
+    let start = terminal
+        .find(&format!("AFFECTED VERSION: {TAPD}\n"))
+        .unwrap();
+    let block = &terminal[start..];
+    let block = &block[..block.find("\n\n").unwrap_or(block.len())];
+    let dm = alerts(&report, 0)
+        .unwrap()
+        .iter()
+        .map(|alert| alert.render())
+        .find(|text| {
+            text.starts_with(&format!(
+                "LND 0.18.4-beta on this node is affected by {TAPD}."
+            ))
+        })
+        .unwrap();
+    let mut problems = Vec::new();
+    for (surface, text, update_line) in [
+        (
+            "terminal",
+            block,
+            "What to do: update LND to a fixed release.",
+        ),
+        ("DM", dm.as_str(), "Update to 0.19.0-beta or later."),
+    ] {
+        for (what, sentence) in [("warning", TAPD_SETTLED), ("vendor sentence", TAPD_VENDOR)] {
+            match text.find(sentence) {
+                None => problems.push(format!("{surface}: the {what} is missing or cut")),
+                Some(at) if names_an_update(&text[..at]) => problems.push(format!(
+                    "{surface}: a line that says to update comes before the {what}"
+                )),
+                Some(_) => {}
+            }
+        }
+        if !text.contains(update_line) {
+            problems.push(format!("{surface}: Guard Dog's own update line is missing"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn advisory_steps_reach_the_report_and_the_dm_whole() {
+    // Neither surface cuts or drops a record's own steps: the terminal report
+    // shows them in full before "What to do" (or the question), and each DM's
+    // quoted steps open "What to do" and end with them, at every version the
+    // LND records name and when the version cannot be read.
+    let steps_of = |id: &str| {
+        let (_, bytes) = gd_scan::lnd::embedded_corpus()
+            .iter()
+            .find(|(name, _)| *name == format!("{id}.json"))
+            .unwrap();
+        let advisory =
+            gd_advisories::parse_advisory_from(bytes, gd_advisories::Source::GuardDogCorpus)
+                .unwrap();
+        let steps: Vec<&str> = advisory
+            .curation
+            .playbook
+            .iter()
+            .map(|step| step.expose_untrusted().as_str())
+            .collect();
+        Untrusted::new(steps.join(" ")).escape_for_terminal()
+    };
+    let mut checked = 0;
+    for version in [
+        "0.16.4-beta",
+        "0.17.0-beta",
+        "0.18.4-beta",
+        "0.18.5-beta",
+        "0.19.0-beta",
+        "0.19.3-beta",
+        "0.20.0-beta",
+        "0.20.1-beta",
+        "0.20.2-beta",
+        "0.21.0-beta",
+        "0.21.1-beta",
+        "0.20.0-beta commit=x",
+    ] {
+        let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
+        let terminal = render(&report);
+        let dms: Vec<String> = alerts(&report, 0)
+            .unwrap()
+            .iter()
+            .map(|alert| alert.render())
+            .collect();
+        for finding in report.findings() {
+            let id = finding.details().id();
+            let steps = steps_of(id);
+            assert!(!steps.is_empty(), "{version} {id}: no steps");
+            assert!(
+                terminal.contains(&format!("\n  Steps from the advisory: {steps}\n")),
+                "{version} {id}: the report cut or dropped the steps"
+            );
+            let dm = dms
+                .iter()
+                .find(|dm| {
+                    dm.lines()
+                        .next()
+                        .is_some_and(|line| line.ends_with(&format!(" {id}.")))
+                })
+                .unwrap();
+            let line = dm
+                .split("What to do:\n")
+                .nth(1)
+                .and_then(|rest| rest.lines().next())
+                .unwrap_or_default();
+            assert!(
+                line.starts_with("  > ") && line.ends_with(&steps),
+                "{version} {id}: the DM cut the steps or put a line before them"
+            );
+            checked += 1;
+        }
+    }
+    // Every finding of the twelve scans: 3, 2, 3, 3, 3, 3, 2, 1, 0, 1, 0 and
+    // the five LND records undecided when the version cannot be read.
+    assert_eq!(checked, 26, "a different number of findings was checked");
+}
+
+#[test]
 fn gossip_dm_keeps_single_fix_guidance() {
     let report = scan_lnd_with_euid(&Fake::new("0.20.0-beta"), Some(1000)).unwrap();
     let dm = alerts(&report, 0)

@@ -16,7 +16,11 @@ use std::fmt;
 /// Most direct messages one run may send; the rest become one summary.
 pub const MAX_DMS_PER_RUN: usize = 20;
 const SUMMARY_CAP: usize = 500;
-const PLAYBOOK_CAP: usize = 1_000;
+/// Longest playbook an alert carries, in characters after escaping; a longer
+/// one is cut and ends in "...". `gd-scan` shows an advisory's steps in its
+/// terminal report under the same cap, and its tests hold every record's
+/// steps within it, so neither surface cuts what upgrading does not fix.
+pub const PLAYBOOK_CAP: usize = 1_000;
 const QUESTION_CAP: usize = 500;
 /// Longest display name or blind-spot sentence, in characters.
 const LINE_CAP: usize = 120;
@@ -245,8 +249,11 @@ impl Alert {
 
     /// The plain-text message: the headline sentence first, then what is
     /// affected, why, what to do, the question if any, when it was checked,
-    /// the blind spots and the footer. Every line of outside text starts with
-    /// `  > `, so it is visibly quoted and can never pass as one of ours.
+    /// the blind spots and the footer. What to do opens with the advisory's
+    /// own steps and ends with our update line, so what the steps say
+    /// upgrading does not fix is read before any update of ours. Every line of
+    /// outside text starts with `  > `, so it is visibly quoted and can never
+    /// pass as one of ours.
     pub fn render(&self) -> String {
         let verb = match self.result {
             MatchResult::Affected => "is affected by",
@@ -265,10 +272,10 @@ impl Alert {
             self.severity.name()
         ));
         out.push_str(&format!("Why:\n  > {}\n\nWhat to do:\n", self.summary));
+        out.push_str(&format!("  > {}\n", self.playbook));
         if let Some(fixed) = &self.fixed_in {
             out.push_str(&format!("Update to {fixed} or later.\n"));
         }
-        out.push_str(&format!("  > {}\n", self.playbook));
         if let Some(q) = &self.question {
             out.push_str(&format!("\nQuestion:\n  > {q}\n"));
         }
