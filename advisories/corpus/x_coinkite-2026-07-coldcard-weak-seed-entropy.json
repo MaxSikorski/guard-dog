@@ -1,7 +1,7 @@
 {
   "schema_version": "1.9.2",
   "id": "x_coinkite-2026-07-coldcard-weak-seed-entropy",
-  "modified": "2026-11-16T00:00:00Z",
+  "modified": "2026-12-09T00:00:00Z",
   "published": "2026-07-30T12:00:00Z",
   "summary": "Coldcard: firmware released from 2021 to July 2026 generated seeds with weak randomness; updating does not fix existing seeds",
   "details": "A build and link mistake made Coldcard firmware use a general-purpose software random number generator instead of the hardware one when creating new seeds. Seeds created on affected firmware can be rebuilt by an attacker offline, and Coinkite reports funds were stolen this way. The devices were not hacked remotely. Affected: Mk2 and Mk3 firmware 4.0.1 (March 2021) through 4.1.9, fixed in 4.2.0; Mk4 and Mk5 standard firmware before 5.6.0 and Edge before 6.6.0X; Q standard before 1.5.0Q and Edge before 6.6.0QX. On Mk4, Mk5 and Q seeds have about 72 bits of entropy instead of 128, which is less severe but still serious. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed. TAPSIGNER, OPENDIME and SATSCARD are not affected. Updating the firmware does not repair a seed that already exists: seeds made before the fixed version must be replaced and funds moved, unless the seed was built with at least 50 independent, private dice rolls (then the dice entropy alone covers it; a strong, unique passphrase reduces but does not remove the risk). Published 2026-07-30; Coinkite's blog was updated through 2026-08-30.",
@@ -163,10 +163,10 @@
       ],
       "conditions_format": "draft format, finalized in Phase 2.2",
       "playbook": [
-        "Find out which Coldcard model you have and which firmware version created your seed (not the version you run now). Updating will not change an old seed.",
-        "If the seed was created on affected firmware without at least 50 private dice rolls, update the device to the fixed version for your model and track, generate a completely new seed, and move your funds to it (small test first).",
-        "A strong, unique passphrase lowers the immediate risk but does not repair the seed; migrate as soon as practical.",
-        "Keep the old backup until the move is confirmed. Guard Dog only advises; it never holds keys or moves funds."
+        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you sign with today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
+        "A seed built with at least 50 independent, private dice rolls is not at risk from this flaw alone. A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
+        "Do not change anything on the device until you have checked the old seed's backup, passphrase included, with Coinkite's own instructions. Then update the firmware to the fixed version for your model and track.",
+        "An affected seed has to be replaced. Do not move funds or clear any seed until a new seed, made from fresh randomness on a hardware wallet with unaffected firmware and never derived from the old one, has a backup you have checked, passphrase included. Follow Coinkite's own instructions to move to a new seed. Do not clear the old seed or destroy its backup until the funds are confirmed in the new wallet. Do not treat the move as finished until no BTCPay Server store, exchange, mining pool or anything else can still pay to the old wallet."
       ],
       "source_checked": "2026-11-16"
     },

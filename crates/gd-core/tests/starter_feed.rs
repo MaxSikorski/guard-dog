@@ -91,6 +91,7 @@ const PROPER_NAMES: &[(&str, &str)] = &[
     ("Bitcoin network", "the chain"),
     ("Delving Bitcoin", "the forum"),
     ("DNS seed", "DNS server"),
+    ("bitcoin-cli", "the command line tool"),
 ];
 /// Clause openers that would turn a kept sentence into a procedure for moving
 /// funds, handling a seed or rotating a credential.
@@ -162,10 +163,12 @@ enum Pinned<'a> {
     Kept(&'a str),
 }
 
-/// Every pinned sentence, by advisory. A step, question or note sentence that
-/// names funds, a seed, a passphrase or a credential, or uses a word for moving
-/// funds or rotating a credential, must be one of its advisory's. The list must
-/// match the feed exactly.
+/// Every pinned sentence, by advisory. A sentence an operator reads (a feed
+/// step, question or note, or a step of the corpus record's own playbook,
+/// which `gd-scan` shows in its report) that names funds, a seed, a passphrase
+/// or a credential, or uses a word for moving funds or rotating a credential,
+/// must be one of its advisory's. The list must match the feed and the corpus
+/// exactly.
 const PINNED: &[(&str, Pinned)] = &[
     // What is affected: the seed's origin decides, a derived seed is affected
     // too, and a passphrase or the dice change the risk as the record says.
@@ -393,6 +396,76 @@ const PINNED: &[(&str, Pinned)] = &[
         TAPD,
         Pinned::Kept(
             "Lightning Labs rates this T1: a cancelled payment can look settled, so a merchant could release goods or credit for money that never arrived.",
+        ),
+    ),
+    // The corpus records' own playbooks, where their words differ from the
+    // feed's: no funds at risk, theft checks and payment state.
+    (
+        "CVE-2024-35202",
+        Pinned::Kept("A crash is recoverable by restarting the node; no funds are involved."),
+    ),
+    (
+        LND_ONION,
+        Pinned::Kept(
+            "If you cannot update right away, the CVE record's stopgaps are --rejecthtlc together with turning off forwarding on your channels, or --nolisten.",
+        ),
+    ),
+    (
+        "CVE-2025-46598",
+        Pinned::Kept("No funds are at risk; this is a slowdown, not a theft route."),
+    ),
+    (
+        "CVE-2025-62859",
+        Pinned::Kept(
+            "No fund loss is involved: it only delays new blocks, so there is no need to move anything.",
+        ),
+    ),
+    (
+        "CVE-2026-117346",
+        Pinned::Kept(
+            "On a 32-bit system or with blocks on FAT32, updating does not remove the risk; plan to move the node to a 64-bit system and a modern file system.",
+        ),
+    ),
+    (
+        "CVE-2026-117349",
+        Pinned::Kept(
+            "Until then, watch the node's memory use and restart it if it keeps climbing; no funds are at risk.",
+        ),
+    ),
+    (
+        RTL,
+        Pinned::Kept(
+            "Until then, keep RTL off the public internet and check the node for rebalance payments you did not start.",
+        ),
+    ),
+    (
+        FEDIMINT,
+        Pinned::Kept(
+            "Go straight to 0.11.2 or later, not through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn; older lines should move to a supported release.",
+        ),
+    ),
+    (
+        BRONTIDE,
+        Pinned::Kept(
+            "If LND keeps getting killed for running out of memory, look in the logs for a peer sending heavy traffic and disconnect it (lncli disconnect).",
+        ),
+    ),
+    (
+        GOSSIP,
+        Pinned::Kept(
+            "If gossip seems stuck in the meantime, restart LND; no action on funds is needed.",
+        ),
+    ),
+    (
+        TAPD,
+        Pinned::Kept(
+            "Check whether you run Lightning Terminal or tapd with the invoice interceptor, or any program that uses lnd's HtlcModifier RPC, and the lnd and tapd versions.",
+        ),
+    ),
+    (
+        TAPD,
+        Pinned::Kept(
+            "Until then, do not release goods or credit based only on invoice state; confirm the payment arrived in your balance.",
         ),
     ),
 ];
@@ -1372,36 +1445,63 @@ fn operator_texts(entry: &Value) -> Vec<(String, &str)> {
     texts
 }
 
-/// Every sentence an operator reads that names funds, a seed, a passphrase or
-/// a credential, or uses a word for moving funds or rotating a credential, and
-/// is not one of its advisory's pinned sentences; every pinned sentence its
-/// advisory no longer uses; and every pinned advisory the feed lacks.
-fn pinned_problems(feed: &Value) -> Vec<String> {
+/// The steps of a corpus record's own playbook, each with its place.
+/// `gd-scan` shows them in its report, so an operator reads them too.
+fn corpus_texts(record: &Value) -> Vec<(String, &str)> {
+    record["database_specific"]["guard_dog"]["playbook"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(index, step)| (format!("corpus playbook step {}", index + 1), step))
+        .collect()
+}
+
+/// Every sentence an operator reads, in the feed or in a corpus record's own
+/// playbook, that names funds, a seed, a passphrase or a credential, or uses a
+/// word for moving funds or rotating a credential, and is not one of its
+/// advisory's pinned sentences; every pinned sentence neither uses any more;
+/// and every pinned advisory the feed lacks.
+fn pinned_problems(feed: &Value, corpus: &BTreeMap<String, Value>) -> Vec<String> {
     let pinned = pinned_sentences(PINNED);
     let mut problems = Vec::new();
     let mut seen = BTreeSet::new();
-    for entry in feed["entries"].as_array().unwrap() {
-        let id = entry["id"].as_str().unwrap_or_default();
-        seen.insert(id);
-        let mut used = BTreeSet::new();
-        for (place, text) in operator_texts(entry) {
-            for sentence in sentences(text) {
-                if is_pinned(&pinned, id, sentence) {
-                    used.insert(sentence);
-                } else if sensitive(sentence) {
-                    problems.push(format!("{id} {place}: {NOT_PINNED}"));
-                }
+    let mut used = BTreeSet::new();
+    let feed_texts = feed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            let id = entry["id"].as_str().unwrap_or_default();
+            seen.insert(id);
+            operator_texts(entry)
+                .into_iter()
+                .map(move |(place, text)| (id, place, text))
+        })
+        .collect::<Vec<_>>();
+    let record_texts = corpus.iter().flat_map(|(id, record)| {
+        corpus_texts(record)
+            .into_iter()
+            .map(move |(place, text)| (id.as_str(), place, text))
+    });
+    for (id, place, text) in feed_texts.into_iter().chain(record_texts) {
+        for sentence in sentences(text) {
+            if is_pinned(&pinned, id, sentence) {
+                used.insert((id, sentence));
+            } else if sensitive(sentence) {
+                problems.push(format!("{id} {place}: {NOT_PINNED}"));
             }
         }
-        for (number, sentence) in pinned.get(id).into_iter().flatten() {
-            if !used.contains(sentence.as_str()) {
+    }
+    for (id, sentences) in &pinned {
+        for (number, sentence) in sentences {
+            if !used.contains(&(*id, sentence.as_str())) {
                 problems.push(format!(
                     "{id}: pinned sentence {number} is no longer used; drop it from PINNED"
                 ));
             }
         }
-    }
-    for id in pinned.keys() {
         if !seen.contains(id) {
             problems.push(format!("{id}: in PINNED but not in the feed"));
         }
@@ -1647,7 +1747,7 @@ fn macaroon_problems(entry: &Value) -> Vec<String> {
 /// pinned forms, and every problem with the pinned list itself.
 fn safety_problems(feed: &Value) -> Vec<String> {
     let mut problems = pinned_list_problems(PINNED, FILL_INS);
-    problems.extend(pinned_problems(feed));
+    problems.extend(pinned_problems(feed, &corpus()));
     let mut named = BTreeSet::new();
     for entry in feed["entries"].as_array().unwrap() {
         let id = entry["id"].as_str().unwrap_or_default();
@@ -2255,7 +2355,6 @@ fn playbook_steps_never_ask_for_secrets_or_remote_code() {
             *step = json!(step.as_str().unwrap().replace(from, to));
         }
         refused(&broken, &format!("{COLDCARD} step 5: {NOT_PINNED}"));
-        refused(&broken, "is no longer used; drop it from PINNED");
     }
     // A fund instruction in a note, where an operator reads it too.
     let mut broken = feed.clone();
@@ -2778,6 +2877,53 @@ fn pinned_sentences_come_from_reviewed_forms_and_fill_ins() {
         )],
         &fill_ins,
         "a done fill-in opens a clause with a verb for moving funds",
+    );
+}
+
+#[test]
+fn corpus_playbooks_hold_to_the_pinned_forms() {
+    let feed = load_feed();
+    let corpus = corpus();
+    let problems = pinned_problems(&feed, &corpus);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // `gd-scan` shows a record's own playbook in its report, so the old corpus
+    // advice is refused there too: a seed made and funds moved step by step, a
+    // rotation only for some installs, and a payment.
+    for (id, step) in [
+        (
+            COLDCARD,
+            "If the seed was created on affected firmware without at least 50 private dice rolls, update the device to the fixed version for your model and track, generate a completely new seed, and move your funds to it (small test first).",
+        ),
+        (
+            BTCPAY_MACAROONS,
+            "If you also reach LND another way (your own reverse proxy, Tor service or forwarded port), rotate its macaroons yourself.",
+        ),
+        (LND_ONION, "Use your wallet to settle the test invoice."),
+    ] {
+        let mut broken = corpus.clone();
+        let playbook = broken.get_mut(id).unwrap()["database_specific"]["guard_dog"]["playbook"]
+            .as_array_mut()
+            .unwrap();
+        playbook.push(json!(step));
+        let needle = format!("{id} corpus playbook step {}: {NOT_PINNED}", playbook.len());
+        let problems = pinned_problems(&feed, &broken);
+        assert!(
+            problems.iter().any(|problem| problem.contains(&needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    }
+    // A pinned sentence that only a corpus playbook used, once that step goes.
+    let mut broken = corpus.clone();
+    broken.get_mut(RTL).unwrap()["database_specific"]["guard_dog"]["playbook"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|step| !step.as_str().unwrap().contains("rebalance payments"));
+    assert!(
+        pinned_problems(&feed, &broken)
+            .iter()
+            .any(|problem| problem.contains("is no longer used; drop it from PINNED")),
+        "a stale corpus sentence accepted"
     );
 }
 
