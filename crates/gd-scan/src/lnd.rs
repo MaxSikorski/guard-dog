@@ -13,8 +13,8 @@ use gd_advisories::{
 use gd_core::{
     Untrusted,
     catalog::{
-        self, Call, CallKind, EndpointKey, ReplyMatch, Scheme, Unreadable, VersionMatch,
-        reply_document_array_len, reply_document_field,
+        self, Call, CallKind, EndpointKey, HttpMethod, ProbeKind, ReplyMatch, Scheme,
+        TLS_PIN_MARKER, Unreadable, VersionMatch, reply_document_array_len, reply_document_field,
     },
 };
 use gd_notify::alert::{Chain, Severity};
@@ -277,13 +277,14 @@ fn scan(
     let catalog = catalog::embedded().map_err(|_| ScanError::CatalogChanged)?;
     let entry = catalog.get("lnd").ok_or(ScanError::CatalogChanged)?;
     let probes = entry.identity_probes();
-    let [probe] = probes.as_slice() else {
+    let [pin, probe] = probes.as_slice() else {
         return Err(ScanError::CatalogChanged);
     };
     let version_call = entry.version_call().call();
-    let [(state_method, _), (version_method, _)] = CATALOG_REST_PATHS;
-    if !is_grpc_method(Some(probe.call()), state_method)
-        || !is_grpc_method(version_call.call(), version_method)
+    let [(_, state_path), (_, version_path)] = CATALOG_REST_PATHS;
+    if pin.kind() != ProbeKind::TlsPin
+        || !is_rest_get(probe.call(), state_path)
+        || !is_rest_get(version_call.call(), version_path)
         || entry.scheme() != Scheme::SemverBeta
     {
         return Err(ScanError::CatalogChanged);
@@ -298,7 +299,10 @@ fn scan(
     let state = get(LndCall::State)?;
     let state = reply_document_field(&state, probe.field())
         .ok_or(ScanError::IdentityUnreadable(Unreadable::MissingEvidence))?;
-    let identified = match entry.identify_endpoint(&key, &[state]) {
+    // The state reply exists only after a TLS handshake completed against the pinned
+    // certificate (the reader makes no request otherwise): the catalog's pin probe.
+    let pinned = Untrusted::new(TLS_PIN_MARKER.to_owned());
+    let identified = match entry.identify_endpoint(&key, &[pinned, state]) {
         ReplyMatch::Read(identified) => identified,
         ReplyMatch::NoMatch => return Err(ScanError::NotLnd(addr)),
         ReplyMatch::Unreadable(reason) => return Err(ScanError::IdentityUnreadable(reason)),
@@ -335,8 +339,11 @@ fn scan(
     Ok(report)
 }
 
-fn is_grpc_method(call: Option<&Call>, expected: &str) -> bool {
-    matches!(call.map(Call::kind), Some(CallKind::Grpc { method }) if method == expected)
+fn is_rest_get(call: Option<&Call>, expected: &str) -> bool {
+    matches!(
+        call.map(Call::kind),
+        Some(CallKind::Http { method: HttpMethod::Get, path, accept: None }) if path == expected
+    )
 }
 
 fn read_chain(reply: &Untrusted<String>) -> Chain {

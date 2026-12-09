@@ -3,7 +3,7 @@
 
 use gd_core::{
     Untrusted,
-    catalog::{self, CallKind},
+    catalog::{self, Call, CallKind, ProbeKind},
 };
 use gd_scan::{
     ScanError,
@@ -588,16 +588,43 @@ fn no_chains_are_unknown() {
 fn catalog_methods_and_rest_paths_stay_pinned() {
     let catalog = catalog::embedded().unwrap();
     let entry = catalog.get("lnd").unwrap();
+    // The scan reads the catalog's REST gate and version call: the pin, then the state.
     let probes = entry.identity_probes();
-    let [probe] = probes.as_slice() else {
-        panic!("expected one identity probe")
+    let [pin, probe] = probes.as_slice() else {
+        panic!("expected a pin and a state probe")
     };
-    let CallKind::Grpc { method: state } = probe.call().kind() else {
-        panic!("expected gRPC probe")
-    };
-    let CallKind::Grpc { method: version } = entry.version_call().call().call().unwrap().kind()
+    assert_eq!(pin.kind(), ProbeKind::TlsPin);
+    let Some(CallKind::Http {
+        path: state_path, ..
+    }) = probe.call().map(Call::kind)
     else {
-        panic!("expected gRPC version call")
+        panic!("expected a REST state probe")
+    };
+    let Some(CallKind::Http {
+        path: version_path, ..
+    }) = entry.version_call().call().call().map(Call::kind)
+    else {
+        panic!("expected a REST version call")
+    };
+    // The gRPC methods they stand for stay in the catalog: the probe on the gRPC port and
+    // the version alternative.
+    let Some(state) =
+        entry
+            .recognize()
+            .probes
+            .iter()
+            .find_map(|p| match p.call().map(Call::kind) {
+                Some(CallKind::Grpc { method }) => Some(method),
+                _ => None,
+            })
+    else {
+        panic!("expected a gRPC state probe")
+    };
+    let [alternative] = entry.version_call().alternatives() else {
+        panic!("expected one version alternative")
+    };
+    let Some(CallKind::Grpc { method: version }) = alternative.call().call().map(Call::kind) else {
+        panic!("expected a gRPC version alternative")
     };
     assert_eq!(
         CATALOG_REST_PATHS,
@@ -605,6 +632,10 @@ fn catalog_methods_and_rest_paths_stay_pinned() {
             (state.as_str(), "/v1/state"),
             (version.as_str(), "/v2/versioner/version")
         ]
+    );
+    assert_eq!(
+        [state_path.as_str(), version_path.as_str()],
+        ["/v1/state", "/v2/versioner/version"]
     );
 }
 
