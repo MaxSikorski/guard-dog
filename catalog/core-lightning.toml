@@ -25,13 +25,37 @@ what = "peer connections"
 exposure = "public-ok"
 source = "lab/compose.yml"
 
+[[recognize.ports]]
+port = 3010
+proto = "tcp"
+what = "clnrest (lab network only)"
+exposure = "never-public"
+source = "lab/compose.yml"
+
+[[recognize.probes]]
+kind = "tls-pin"
+port = 3010
+
 [version]
-source = "cli"
-credential = "rune restricted to the getinfo method"
+source = "http"
+endpoint_port = 3010
+credential = "rune restricted to getinfo with no parameters (method=getinfo, pnum=0)"
 regex = '^v(?P<version>\d+\.\d+(?:\.\d+)?(?:rc\d+)?(?:-\d+-g[0-9a-f]{7,})?(?:-modded)?)$'
 scheme = "calver"
 
 [version.call]
+method = "POST"
+path = "/v1/getinfo"
+field = "version"
+
+[version.tls]
+cert_source = "node-tls-cert"
+server_name = "localhost"
+
+[[version.alternatives]]
+source = "cli"
+
+[version.alternatives.call]
 argv = ["lightning-cli", "getinfo"]
 run_as = "service-user-in-container"
 field = "version"
@@ -40,6 +64,11 @@ field = "version"
 raw = "v26.06.9"
 version = "26.06.9"
 source = "fixtures/lab-recorded/manifest.toml"
+
+[[version.examples]]
+raw = "v26.06.9"
+version = "26.06.9"
+source = "fixtures/lab-recorded/replies/cln/getinfo.json"
 
 [advisories]
 osv_packages = ["GIT https://github.com/ElementsProject/lightning"]
@@ -65,6 +94,7 @@ todo = [
   "licence: the lab comment says BSD-MIT; give the SPDX form after checking the upstream LICENSE file",
   "website: no project site is recorded in the repo",
   "ports: 9735 is as set in lab/compose.yml; confirm it is the upstream default",
+  "ports: 3010 is the lab's clnrest port (--clnrest-port); clnrest has no default port upstream",
   "units: RaspiBlitz and myNode systemd unit names",
   "scheme: calver is read from the forms seen (v26.06.9, v24.11); confirm the release naming rule",
   "scheme: a -modded build is read with its marker (24.11-modded); the calver scheme must refuse it as Malformed (version unknown), never strip it",

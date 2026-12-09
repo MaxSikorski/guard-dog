@@ -1,0 +1,29 @@
+[package]
+name = "gd-sensors"
+description = "Bounded HTTP transport for Guard Dog's fixed regtest lab endpoints."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gd-core = { path = "../gd-core" }
+serde.workspace = true
+serde_json.workspace = true
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+httparse = { version = "=1.10.1", default-features = false }
+zeroize = "=1.9.1"
+
+[dev-dependencies]
+gd-sensors = { path = ".", features = ["test-support"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+yaml-rust2.workspace = true
+
+[features]
+# Loopback routes for integration tests, off by default.
+test-support = []
