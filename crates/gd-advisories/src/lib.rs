@@ -4,12 +4,95 @@
 //! provenance and explicit gaps ([`parse_advisory`]), and package names get one
 //! canonical form ([`canonical_package`]). This crate is pure: no network, no
 //! files, no clock, no subprocess, no AI. Range evaluation ([`evaluate_entry`]) and the
-//! SemVer, Go tag, Bitcoin Core and channel schemes are here; the product
-//! dispatch arrives in a later step.
+//! SemVer, Go tag, Bitcoin Core, channel, CalVer, git-describe and PEP 440
+//! schemes are here; the product dispatch ([`version_answers`], [`pair_version`])
+//! is the one entry point the scanner uses; no public function accepts an
+//! outcome.
+//!
+//! Outcomes are read-only: nothing outside this crate can build one, edit one,
+//! or call the folds that make one.
+//!
+//! ```compile_fail
+//! // An answer can't be built with a literal.
+//! let a = gd_advisories::EntryAnswer { entry: 0 };
+//! ```
+//!
+//! ```compile_fail
+//! // A witness can't be built with a literal.
+//! let d = gd_advisories::DecidingFact { clears: true };
+//! ```
+//!
+//! ```compile_fail
+//! // Presence can't be built with a literal.
+//! let p = gd_advisories::ProductPresence { proved_absent: true };
+//! ```
+//!
+//! ```compile_fail
+//! // A located item can't be built with a literal.
+//! let l = gd_advisories::Located { running: true };
+//! ```
+//!
+//! ```compile_fail
+//! // A verified fix can't be built outside the crate.
+//! let f = gd_advisories::VerifiedFix { version: gd_advisories::FixVersion::SeeAdvisory };
+//! ```
+//!
+//! ```compile_fail
+//! // A field of an answer can't be assigned.
+//! fn edit(mut a: gd_advisories::EntryAnswer) { a.outcome = gd_advisories::EntryOutcome::Absent; }
+//! ```
+//!
+//! ```compile_fail
+//! // A witness's field can't be assigned.
+//! fn edit(mut d: gd_advisories::DecidingFact) { d.clears = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // Presence's field can't be assigned.
+//! fn edit(mut p: gd_advisories::ProductPresence) { p.proved_absent = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // A located item's field can't be assigned.
+//! fn edit(mut l: gd_advisories::Located) { l.running = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // The fold is crate-private.
+//! let v = gd_advisories::combine_entries(&[]);
+//! ```
+//!
+//! ```compile_fail
+//! // The clearing gate is crate-private.
+//! let _ = gd_advisories::clearing_witnesses;
+//! ```
+//!
+//! ```compile_fail
+//! // An intake is built only by its own constructors.
+//! let i = gd_advisories::Intake { inner: todo!() };
+//! ```
+//!
+//! ```compile_fail
+//! // One scan builds one setup: the scan is consumed.
+//! let id = gd_core::SetupId::parse("lab-regtest").unwrap();
+//! let scan = gd_core::Scan::begin(id);
+//! let a = gd_advisories::Setup::for_scan(scan, Vec::new());
+//! let b = gd_advisories::Setup::for_scan(scan, Vec::new());
+//! ```
+//!
+//! ```compile_fail
+//! // A borrowed scan is not a scan.
+//! let id = gd_core::SetupId::parse("lab-regtest").unwrap();
+//! let scan = gd_core::Scan::begin(id);
+//! let a = gd_advisories::Setup::for_scan(&scan, Vec::new());
+//! ```
 
+pub mod corpus;
 mod osv;
 mod package;
+mod pins;
 mod range;
+mod scope;
 mod version;
 
 pub use osv::{
@@ -20,8 +103,20 @@ pub use osv::{
 };
 pub use package::{Ecosystem, MAX_PACKAGE_NAME, PackageError, PackageKey, canonical_package};
 pub use range::{Location, Place, UnknownReason, VersionEvidence, evaluate_entry};
+pub use scope::{
+    AllowRow, AnswerSubject, CLEARING_ALLOWLIST, ClearingClaim, Component, DecidingFact,
+    EntryAnswer, EntryFix, EntryOutcome, FactRef, FixAdvice, FixVersion, GATE_FIELDS, Intake,
+    Located, NewRecord, PairVersion, PresenceGap, Product, ProductKind, ProductPresence, Products,
+    Record, SchemeChoice, ScopeError, Setup, UncorroboratedReason, VerifiedFix, display_shaped,
+    fix_for_subject, may_clear, pair_version, presence, rc_evidence, version_answers,
+};
 pub use version::{
     BitcoinCore, Calver, Candidate, Channel, ChannelScheme, ChannelVersion, ClnVersion, Commit,
     CoreVersion, Described, GitDescribe, GoTag, Pep440, Pep440Version, RcEvidence, SemVer,
     SemVerVersion, TagVersion, VersionError, VersionScheme, evaluate_channel_entry,
 };
+
+// The stage mutants (`scope::mutants`, unit tests only) read the Judge B
+// fixture through the integration tests' own reader, which names this crate.
+#[cfg(test)]
+extern crate self as gd_advisories;

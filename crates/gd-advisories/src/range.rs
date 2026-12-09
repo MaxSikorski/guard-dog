@@ -2,7 +2,7 @@
 //! version (design 2.1, section 3).
 
 use crate::osv::{Advisory, AffectedEntry, Event, GapKind, Range, RangeKind};
-use crate::version::{Candidate, VersionScheme};
+use crate::version::{Candidate, VersionError, VersionScheme};
 
 /// Where a piece of evidence comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +381,23 @@ where
     VersionEvidence::OutOfRange
 }
 
+/// Reads one event boundary of a range of `kind`, exactly as the evaluator
+/// does: a `SEMVER` range's events are always strict SemVer, whatever scheme
+/// reads the installed value; `ECOSYSTEM` events use the scheme's own boundary
+/// reading. Any other kind has no boundary the evaluator reads. The one reader:
+/// fix advice and the external-record check call it too.
+pub(crate) fn event_boundary<S: VersionScheme + ?Sized>(
+    scheme: &S,
+    kind: &RangeKind,
+    raw: &str,
+) -> Result<S::Version, VersionError> {
+    match kind {
+        RangeKind::Semver => scheme.parse_semver_boundary(raw),
+        RangeKind::Ecosystem => scheme.parse_boundary(raw),
+        RangeKind::Git | RangeKind::Unsupported(_) => Err(VersionError::Malformed),
+    }
+}
+
 /// The answer for one range, before the union.
 enum Outcome {
     In(Place),
@@ -451,32 +468,56 @@ fn state_at<V: Ord>(groups: &[Group<V>], candidate: &V) -> (bool, Option<usize>)
     (open, decided_by)
 }
 
-fn eval_range<S: VersionScheme + ?Sized>(
+/// A range as the evaluator reads it before it looks at any installed version:
+/// its openings and closings with ties settled, its limits, and whether a `*`
+/// limit lifts them.
+struct ReadRange<V> {
+    groups: Vec<Group<V>>,
+    limits: Vec<V>,
+    unbounded: bool,
+}
+
+/// Crate-private: why the evaluator can't read `range` in `scheme` whatever the
+/// installed version, or `None` when it reads it. The one reader of "the
+/// evaluator could not read this range": `eval_range` stops at the same
+/// answer, and the `External` record check asks it, so a fault that a sibling
+/// range's positive hides in the union is still seen.
+pub(crate) fn range_problem<S: VersionScheme + ?Sized>(
     scheme: &S,
     range_index: usize,
     range: &Range,
-    candidate: Option<&Candidate<S::Version>>,
-) -> Outcome {
+) -> Option<(UnknownReason, Place)> {
+    read_range(scheme, range_index, range).err()
+}
+
+/// Reads `range` the way the evaluator does before any comparison: its kind,
+/// the scheme's order, every event, and its shape (closings after openings,
+/// ties, limits). `Err` is the smallest problem, the one the evaluator reports.
+fn read_range<S: VersionScheme + ?Sized>(
+    scheme: &S,
+    range_index: usize,
+    range: &Range,
+) -> Result<ReadRange<S::Version>, (UnknownReason, Place)> {
     let shape = Place::Range {
         range: range_index,
         event: None,
     };
     match range.kind {
-        RangeKind::Git => return Outcome::Unknown(UnknownReason::NoCommitGraph, shape),
+        RangeKind::Git => return Err((UnknownReason::NoCommitGraph, shape)),
         RangeKind::Semver if !scheme.reads_semver_ranges() => {
-            return Outcome::Unknown(UnknownReason::SchemeMismatch, shape);
+            return Err((UnknownReason::SchemeMismatch, shape));
         }
         RangeKind::Ecosystem if !scheme.reads_ecosystem_ranges() => {
-            return Outcome::Unknown(UnknownReason::SchemeMismatch, shape);
+            return Err((UnknownReason::SchemeMismatch, shape));
         }
         RangeKind::Semver | RangeKind::Ecosystem => {}
-        _ => return Outcome::Unknown(UnknownReason::UnsupportedRangeType, shape),
+        _ => return Err((UnknownReason::UnsupportedRangeType, shape)),
     }
     if !scheme.orders() {
-        return Outcome::Unknown(UnknownReason::SchemeDoesNotOrder, shape);
+        return Err((UnknownReason::SchemeDoesNotOrder, shape));
     }
     if range.events.is_empty() {
-        return Outcome::Unknown(UnknownReason::MalformedRange, shape);
+        return Err((UnknownReason::MalformedRange, shape));
     }
 
     // Read every event first; the smallest problem is reported, so the order of
@@ -489,15 +530,7 @@ fn eval_range<S: VersionScheme + ?Sized>(
     let mut steps: Vec<Step<S::Version>> = Vec::new();
     let mut limits: Vec<S::Version> = Vec::new();
     let mut unbounded = false;
-    // A SEMVER range's events are always strict SemVer, whatever scheme reads
-    // the installed value; ECOSYSTEM events use the scheme's own boundary reading.
-    let boundary = |s: &str| {
-        if matches!(range.kind, RangeKind::Semver) {
-            scheme.parse_semver_boundary(s)
-        } else {
-            scheme.parse_boundary(s)
-        }
-    };
+    let boundary = |s: &str| event_boundary(scheme, &range.kind, s);
     for (index, event) in range.events.iter().enumerate() {
         match event {
             Event::Introduced(v) => match v.expose_untrusted().trim_ascii() {
@@ -639,10 +672,34 @@ fn eval_range<S: VersionScheme + ?Sized>(
             }
         }
     }
-    if let Some((reason, place)) = problem {
-        return Outcome::Unknown(reason, place);
+    match problem {
+        Some(found) => Err(found),
+        None => Ok(ReadRange {
+            groups,
+            limits,
+            unbounded,
+        }),
     }
+}
 
+fn eval_range<S: VersionScheme + ?Sized>(
+    scheme: &S,
+    range_index: usize,
+    range: &Range,
+    candidate: Option<&Candidate<S::Version>>,
+) -> Outcome {
+    let shape = Place::Range {
+        range: range_index,
+        event: None,
+    };
+    let ReadRange {
+        groups,
+        limits,
+        unbounded,
+    } = match read_range(scheme, range_index, range) {
+        Ok(read) => read,
+        Err((reason, place)) => return Outcome::Unknown(reason, place),
+    };
     let Some(candidate) = candidate else {
         return Outcome::Unknown(UnknownReason::InstalledVersionUnparseable, shape);
     };
@@ -689,5 +746,167 @@ fn eval_range<S: VersionScheme + ?Sized>(
                 Outcome::Out
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod boundary_reader {
+    use super::*;
+    use crate::corpus::FILES;
+    use crate::osv::{Source, parse_advisory_from};
+    use crate::version::{BitcoinCore, Calver, GoTag, Pep440, RcEvidence};
+
+    /// The scheme that reads each corpus package (the catalog's choice; the
+    /// two products with no catalog entry are read with their test schemes).
+    fn reads(name: &str, ecosystem: &str, kind: &RangeKind, raw: &str) -> Option<bool> {
+        let ok = match (ecosystem, name) {
+            ("GIT", "https://github.com/bitcoin/bitcoin") => {
+                event_boundary(&BitcoinCore::new(RcEvidence::Reported), kind, raw).is_ok()
+            }
+            ("GIT", "https://github.com/ElementsProject/lightning") => {
+                event_boundary(&Calver, kind, raw).is_ok()
+            }
+            ("PyPI", "cashu") => event_boundary(&Pep440, kind, raw).is_ok(),
+            // Channel products are read in `version/channel.rs`'s half.
+            ("Go", "github.com/lightningnetwork/lnd")
+            | ("Go", "github.com/lightninglabs/lightning-terminal") => return None,
+            // Coldcard has no implemented order.
+            ("GIT", "https://github.com/Coldcard/firmware") => return None,
+            _ => event_boundary(&GoTag, kind, raw).is_ok(),
+        };
+        Some(ok)
+    }
+
+    #[test]
+    fn every_corpus_boundary_reads_in_its_scheme() {
+        let mut read = 0;
+        for (stem, bytes) in FILES {
+            let adv = parse_advisory_from(bytes, Source::GuardDogCorpus).unwrap();
+            for (e, entry) in adv.affected.iter().enumerate() {
+                let ecosystem = entry.package.ecosystem.expose_untrusted();
+                let name = entry.package.name.expose_untrusted();
+                for (r, range) in entry.ranges.iter().enumerate() {
+                    for (k, event) in range.events.iter().enumerate() {
+                        // A failure names the place, never the file's text.
+                        let raw = match event {
+                            Event::Introduced(v)
+                            | Event::Fixed(v)
+                            | Event::LastAffected(v)
+                            | Event::Limit(v) => v.expose_untrusted().trim_ascii(),
+                            Event::Unrecognised => {
+                                panic!("{stem}: entry {e} range {r} event {k} is unknown")
+                            }
+                        };
+                        if raw == "0" || raw == "*" {
+                            continue;
+                        }
+                        if let Some(ok) = reads(name, ecosystem, &range.kind, raw) {
+                            assert!(
+                                ok,
+                                "{stem}: entry {e} range {r} event {k} does not read in its scheme"
+                            );
+                            read += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(read > 20, "the corpus boundaries were read ({read})");
+    }
+
+    /// One `ECOSYSTEM` Go-tag range with these events, as the only range.
+    fn one_range(events: &str) -> crate::osv::Advisory {
+        let json = format!(
+            r#"{{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{{"package":{{"ecosystem":"Go","name":"example.com/x"}},"ranges":[{{"type":"ECOSYSTEM","events":{events}}}]}}]}}"#
+        );
+        parse_advisory_from(json.as_bytes(), Source::External).unwrap()
+    }
+
+    #[test]
+    fn range_problem_is_the_evaluators_own_answer() {
+        // Every one of these reads boundary by boundary, or skips an empty one;
+        // the evaluator still answers the range unknown for any installed version.
+        let cases = [
+            (
+                r#"[{"introduced":"0"},{"fixed":""}]"#,
+                UnknownReason::UnparseableBoundary,
+            ),
+            (
+                r#"[{"introduced":"0"},{"last_affected":"  "}]"#,
+                UnknownReason::UnparseableBoundary,
+            ),
+            (
+                r#"[{"introduced":"1.2.0"},{"fixed":"1.1.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+            (
+                r#"[{"introduced":"1.1.0"},{"fixed":"1.1.0"}]"#,
+                UnknownReason::ConflictingEvents,
+            ),
+            (
+                r#"[{"introduced":"0"},{"fixed":"2.0.0"},{"limit":"1.0.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+            (
+                r#"[{"introduced":"0"},{"fixed":"1.0.0"},{"fixed":"2.0.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+        ];
+        for (events, reason) in cases {
+            let adv = one_range(events);
+            let range = &adv.affected[0].ranges[0];
+            let (found, place) = range_problem(&GoTag, 0, range).expect(events);
+            assert_eq!(found, reason, "{events}");
+            for installed in ["0.5.0", "1.1.0", "1.5.0", "3.0.0"] {
+                assert_eq!(
+                    crate::range::evaluate_entry(&GoTag, &adv, 0, Some(installed)),
+                    unknown(0, place, reason),
+                    "{events} at {installed}"
+                );
+            }
+        }
+        // A range the evaluator reads has no problem, whatever it answers.
+        for events in [
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"1.0.0"},{"last_affected":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"2.0.0"},{"limit":"*"}]"#,
+        ] {
+            let adv = one_range(events);
+            assert_eq!(range_problem(&GoTag, 0, &adv.affected[0].ranges[0]), None);
+            assert!(!matches!(
+                crate::range::evaluate_entry(&GoTag, &adv, 0, Some("1.1.0")),
+                VersionEvidence::Unknown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn event_boundary_agrees_with_the_evaluator() {
+        // An ECOSYSTEM Go-tag range reads `1.2.3`, `v1.2.3` and `1.2.3-rc1`, and
+        // the evaluator puts 1.2.2 inside the range each of them closes.
+        for raw in ["1.2.3", "v1.2.3", "1.2.3-rc1"] {
+            assert!(
+                event_boundary(&GoTag, &RangeKind::Ecosystem, raw).is_ok(),
+                "{raw}"
+            );
+            let json = format!(
+                r#"{{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{{"package":{{"ecosystem":"Go","name":"example.com/x"}},"ranges":[{{"type":"ECOSYSTEM","events":[{{"introduced":"0"}},{{"fixed":"{raw}"}}]}}]}}]}}"#
+            );
+            let adv = parse_advisory_from(json.as_bytes(), Source::External).unwrap();
+            assert!(matches!(
+                crate::range::evaluate_entry(&GoTag, &adv, 0, Some("1.2.2")),
+                VersionEvidence::InRange(_)
+            ));
+        }
+        // A SEMVER range reads strictly: no `v`.
+        assert!(event_boundary(&GoTag, &RangeKind::Semver, "v1.2.3").is_err());
+        assert!(event_boundary(&GoTag, &RangeKind::Semver, "1.2.3").is_ok());
+        assert!(event_boundary(&GoTag, &RangeKind::Git, "1.2.3").is_err());
     }
 }

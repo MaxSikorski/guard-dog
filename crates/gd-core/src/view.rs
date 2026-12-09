@@ -356,7 +356,7 @@ fn fs_agree(a: &FsKind, b: &FsKind) -> bool {
 /// one (it must not hide behind a gap), else the smallest, so the choice
 /// doesn't depend on order. No detail text is carried over.
 fn no_value<T>(unknowns: &[UnknownReason]) -> Observed<T> {
-    let reason = if unknowns.contains(&UnknownReason::Conflict) {
+    let reason = if unknowns.iter().any(|r| r.records_disagreement()) {
         UnknownReason::Conflict
     } else {
         unknowns
@@ -380,7 +380,7 @@ fn fold<T: Clone>(items: &[Observed<T>], agree: impl Fn(&T, &T) -> bool) -> Obse
         }
     }
     // A sensor that saw contradictory evidence is never overruled by another's value.
-    if unknowns.contains(&UnknownReason::Conflict) {
+    if unknowns.iter().any(|r| r.records_disagreement()) {
         return no_value(&unknowns);
     }
     match seen.split_first() {
@@ -414,17 +414,10 @@ fn fold_by_method(
             .min()
     };
     let best_seen = best_where(&|o| matches!(o, Observed::Seen(_)));
-    let best_conflict = best_where(&|o| {
-        matches!(
-            o,
-            Observed::Unknown(Unknown {
-                reason: UnknownReason::Conflict,
-                ..
-            })
-        )
-    });
+    let best_conflict =
+        best_where(&|o| matches!(o, Observed::Unknown(u) if u.reason.records_disagreement()));
     let best_gap =
-        best_where(&|o| matches!(o, Observed::Unknown(u) if u.reason != UnknownReason::Conflict));
+        best_where(&|o| matches!(o, Observed::Unknown(u) if !u.reason.records_disagreement()));
 
     let Some(best) = best_seen else {
         let reasons: Vec<UnknownReason> = found
@@ -479,15 +472,9 @@ fn fold_package(found: &[(Observed<Presence>, Observed<PlainVersion>)]) -> Obser
         Observed::Seen(Presence::Absent(_)) => {
             if has_unidentified(&presences) {
                 unidentified_unknown()
-            } else if found.iter().any(|(_, version)| {
-                matches!(
-                    version,
-                    Observed::Seen(_)
-                        | Observed::Unknown(Unknown {
-                            reason: UnknownReason::Conflict,
-                            ..
-                        })
-                )
+            } else if found.iter().any(|(_, version)| match version {
+                Observed::Seen(_) => true,
+                Observed::Unknown(unknown) => unknown.reason.records_disagreement(),
             }) {
                 Observed::Unknown(Unknown::new(UnknownReason::Conflict))
             } else {
