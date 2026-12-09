@@ -1,9 +1,16 @@
 #![allow(dead_code)]
 // Errors creating the test fixtures are test failures.
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 
 pub mod certs;
+pub mod creds;
 pub mod fake;
+pub mod lab;
 
 use gd_sensors::{
     dial::LoopbackDial,

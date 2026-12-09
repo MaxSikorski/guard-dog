@@ -1,0 +1,342 @@
+//! Credentials are proved narrow before use, are sent exactly as given, and
+//! never print or reach a fact (N2b).
+
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
+mod common;
+
+use common::creds::{admin_ops, hex, lnd_id, mac, macaroon_bytes, readonly_ops, rune_text};
+use common::lab::{
+    CLN, FakeLab, LAB, LND, LabFake, NUTSHELL, Recording, STRFRY, TestCreds, cert, contains,
+    credential_header, json_reply, routes,
+};
+use gd_core::privilege::bitcoind::BitcoindRefusal;
+use gd_core::privilege::macaroon::MacaroonRefusal;
+use gd_core::privilege::rune::RuneRefusal;
+use gd_core::{Observed, to_ascii_json};
+use gd_sensors::creds::{
+    BitcoindLogin, ClnAccess, CredentialRefusal, LndAccess, SensorCredentials,
+};
+use gd_sensors::http::AuthKind;
+use gd_sensors::scan::EndpointOutcome;
+use gd_sensors::tls::PinError;
+
+/// Fails to compile when `$ty` implements any of the traits: the
+/// `static_assertions` trick, written out. With the trait, the blanket impls
+/// make `<$ty as AmbiguousIfImpl<_>>` ambiguous.
+macro_rules! assert_not_impl {
+    ($ty:ty: $($tr:path),+) => {{
+        trait AmbiguousIfImpl<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+        $({
+            #[allow(dead_code)]
+            struct Invalid;
+            impl<T: ?Sized + $tr> AmbiguousIfImpl<Invalid> for T {}
+        })+
+        let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+    }};
+}
+
+/// An `info:read` macaroon of exactly `len` bytes, padded with a caveat.
+fn sized_macaroon(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|pad| macaroon_bytes(&lnd_id(&[("info", &["read"])]), &[&vec![b'x'; pad]], &[]))
+        .find(|macaroon| macaroon.len() == len)
+        .unwrap()
+}
+
+/// Hex text the way `xxd -p` writes it: wrapped lines, here in upper case.
+fn wrapped_hex(bytes: &[u8]) -> String {
+    hex(bytes)
+        .to_uppercase()
+        .as_bytes()
+        .chunks(60)
+        .map(|line| format!("{}\n", std::str::from_utf8(line).unwrap()))
+        .collect()
+}
+
+#[test]
+fn credentials_are_proved_before_use() {
+    let pem = cert("lnd").pem;
+    let pem = pem.as_bytes();
+
+    // Macaroons wider than `info:read` are refused, as binary and as hex.
+    let info_and_offchain = mac(&[("info", &["read"]), ("offchain", &["read"])]);
+    for (macaroon, admin) in [
+        (mac(&admin_ops()), true),
+        (mac(&readonly_ops()), false),
+        (info_and_offchain, false),
+    ] {
+        for given in [macaroon.clone(), hex(&macaroon).into_bytes()] {
+            match LndAccess::new(&given, pem).unwrap_err() {
+                CredentialRefusal::Macaroon(MacaroonRefusal::Admin) => assert!(admin),
+                CredentialRefusal::Macaroon(MacaroonRefusal::TooWide { .. }) => assert!(!admin),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    // `info:read` alone is accepted, binary and hex.
+    let narrow = mac(&[("info", &["read"])]);
+    assert!(LndAccess::new(&narrow, pem).is_ok());
+    assert!(LndAccess::new(hex(&narrow).as_bytes(), pem).is_ok());
+    assert!(LndAccess::new(wrapped_hex(&narrow).as_bytes(), pem).is_ok());
+
+    // The header form's size: 2048 binary bytes are 4096 hex digits, the most a
+    // header carries; one byte more is refused before anything is sent.
+    let fits = sized_macaroon(2048);
+    assert!(LndAccess::new(&fits, pem).is_ok());
+    assert!(LndAccess::new(hex(&fits).as_bytes(), pem).is_ok());
+    assert_eq!(
+        LndAccess::new(&sized_macaroon(2049), pem).unwrap_err(),
+        CredentialRefusal::Shape
+    );
+
+    // Runes: an unrestricted one is refused; one that can't be a header is
+    // refused as Shape before it is read; the getinfo rune is accepted.
+    for unrestricted in ["", "=0"] {
+        assert_eq!(
+            ClnAccess::new(rune_text(unrestricted, false).as_bytes(), pem).unwrap_err(),
+            CredentialRefusal::Rune(RuneRefusal::Unrestricted)
+        );
+    }
+    let rune = rune_text("=0&method=getinfo&pnum=0", false);
+    for unsafe_rune in [
+        format!("{rune}:"),
+        format!("{} {}", &rune[..10], &rune[10..]),
+        format!("{rune}\u{1}"),
+        format!("{}\r\nX-Other: 1", &rune[..20]),
+        "x".repeat(4097),
+    ] {
+        assert_eq!(
+            ClnAccess::new(unsafe_rune.as_bytes(), pem).unwrap_err(),
+            CredentialRefusal::Shape
+        );
+    }
+    for given in [
+        rune.clone(),
+        rune_text("=0&method=getinfo&pnum=0", true),
+        format!("{rune}\r\n"),
+    ] {
+        assert!(ClnAccess::new(given.as_bytes(), pem).is_ok());
+    }
+
+    // The cookie login is refused before anything; a login that can't be a
+    // Basic header is Shape.
+    assert_eq!(
+        BitcoindLogin::new(b"__cookie__", b"gdsensorcanary-password").unwrap_err(),
+        CredentialRefusal::Bitcoind(BitcoindRefusal::CookieLogin)
+    );
+    for (user, password) in [
+        (&b"gdsensorcanary:user"[..], &b"gdsensorcanary-password"[..]),
+        (b"gdsensorcanary-user", b"gdsensorcanary\npassword"),
+        (b"", b"gdsensorcanary-password"),
+        (b"gdsensorcanary-user", b""),
+    ] {
+        assert_eq!(
+            BitcoindLogin::new(user, password).unwrap_err(),
+            CredentialRefusal::Shape
+        );
+    }
+    assert!(BitcoindLogin::new(b"gdsensorcanary-user", b"gdsensorcanary-password").is_ok());
+
+    // A certificate that can't be pinned refuses the credential it came with.
+    let two = format!("{0}{0}", std::str::from_utf8(pem).unwrap());
+    for (bad, error) in [
+        (&b""[..], PinError::Empty),
+        (two.as_bytes(), PinError::NotOneCertificate),
+        (
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+            PinError::PrivateKey,
+        ),
+    ] {
+        assert_eq!(
+            LndAccess::new(&narrow, bad).unwrap_err(),
+            CredentialRefusal::Pin(error)
+        );
+        assert_eq!(
+            ClnAccess::new(rune.as_bytes(), bad).unwrap_err(),
+            CredentialRefusal::Pin(error)
+        );
+    }
+
+    // What is sent is the credential as given: a binary macaroon byte for
+    // byte as hex, even when its last byte looks like whitespace; hex text
+    // without its whitespace, in lower case.
+    let mut binary = narrow.clone();
+    *binary.last_mut().unwrap() = b'\n';
+    for (given, sent) in [
+        (binary.clone(), hex(&binary)),
+        (wrapped_hex(&narrow).into_bytes(), hex(&narrow)),
+    ] {
+        let Some(lab) = FakeLab::recorded(Recording::Current) else {
+            return;
+        };
+        let creds = SensorCredentials::none()
+            .with_lnd(LndAccess::new(&given, lab.lnd_cert.pem.as_bytes()).unwrap());
+        let (report, _) = lab.scan(&[LND], &creds);
+        assert!(matches!(
+            report.endpoints[0].outcome,
+            EndpointOutcome::Identified { .. }
+        ));
+        let requests = lab.requests(LND);
+        let headers: Vec<(AuthKind, &str)> =
+            requests.iter().filter_map(credential_header).collect();
+        assert_eq!(headers.len(), 1);
+        assert!(headers[0] == (AuthKind::Macaroon, sent.as_str()));
+    }
+}
+
+#[test]
+fn credentials_never_print() {
+    assert_not_impl!(SensorCredentials: std::fmt::Display, serde::Serialize, Clone);
+    assert_not_impl!(BitcoindLogin: std::fmt::Display, serde::Serialize, Clone);
+    assert_not_impl!(LndAccess: std::fmt::Display, serde::Serialize, Clone);
+    assert_not_impl!(ClnAccess: std::fmt::Display, serde::Serialize, Clone);
+
+    let test = TestCreds::new();
+    let lnd_cert = cert("lnd");
+    let cln_cert = cert("cln");
+    let mut forms = test.wire_forms();
+    forms.push(test.macaroon_hex().to_uppercase());
+    forms.push("gdsensorcanary-".to_owned());
+    let creds = SensorCredentials::none()
+        .with_bitcoind(test.login())
+        .with_lnd(test.lnd(&lnd_cert))
+        .with_cln(test.cln(&cln_cert));
+    for text in [
+        format!("{creds:?}"),
+        format!("{:?}", test.login()),
+        format!("{:?}", test.lnd(&lnd_cert)),
+        format!("{:?}", test.cln(&cln_cert)),
+    ] {
+        assert_eq!(text, "<redacted>");
+    }
+
+    // Refusals built from canary-carrying credentials say why, and hold none
+    // of them.
+    let wide = macaroon_bytes(&lnd_id(&admin_ops()), &[b"gdsensorcanary-caveat"], &[]);
+    let refusals = [
+        BitcoindLogin::new(b"__cookie__", test.password.as_bytes()).unwrap_err(),
+        BitcoindLogin::new(test.user.as_bytes(), b"gdsensorcanary-\npassword").unwrap_err(),
+        LndAccess::new(&wide, lnd_cert.pem.as_bytes()).unwrap_err(),
+        LndAccess::new(hex(&wide).as_bytes(), lnd_cert.pem.as_bytes()).unwrap_err(),
+        LndAccess::new(&test.macaroon, b"gdsensorcanary-not-a-certificate").unwrap_err(),
+        ClnAccess::new(
+            format!("{} gdsensorcanary-", test.rune).as_bytes(),
+            cln_cert.pem.as_bytes(),
+        )
+        .unwrap_err(),
+        ClnAccess::new(
+            rune_text("=0&method=getinfo", false).as_bytes(),
+            cln_cert.pem.as_bytes(),
+        )
+        .unwrap_err(),
+        ClnAccess::new(test.rune.as_bytes(), b"gdsensorcanary-not-a-certificate").unwrap_err(),
+    ];
+    for refusal in refusals {
+        let text = format!("{refusal} {refusal:?}");
+        assert!(!text.trim().is_empty());
+        for form in &forms {
+            assert!(
+                !contains(text.as_bytes(), form.as_bytes()),
+                "a refusal printed a credential"
+            );
+        }
+    }
+}
+
+#[test]
+fn echoed_credentials_never_reach_the_report() {
+    let Some(mut lab) = FakeLab::recorded(Recording::Current) else {
+        return;
+    };
+    let macaroon = lab.creds.macaroon_hex();
+    let rune = lab.creds.rune.clone();
+    let basic = lab.creds.basic_wire();
+    // Each credentialed reply echoes the credential it was sent in every field
+    // the scan reads; the credential-free services echo the others in theirs.
+    let lnd_reply = format!(
+        r#"{{"version":"{macaroon}","commit":"{}"}}"#,
+        macaroon.to_uppercase()
+    );
+    let cln_reply = format!(r#"{{"version":"{rune}","network":"{rune}"}}"#);
+    let Some(lnd) = LabFake::tls(
+        routes(vec![
+            (
+                "GET",
+                "/v1/state",
+                json_reply(r#"{"state":"SERVER_ACTIVE"}"#),
+            ),
+            ("GET", "/v2/versioner/version", json_reply(&lnd_reply)),
+        ]),
+        &lab.lnd_cert,
+    ) else {
+        return;
+    };
+    let Some(cln) = LabFake::tls(
+        routes(vec![("POST", "/v1/getinfo", json_reply(&cln_reply))]),
+        &lab.cln_cert,
+    ) else {
+        return;
+    };
+    let Some(nutshell) = LabFake::plain(routes(vec![(
+        "GET",
+        "/v1/info",
+        json_reply(&format!(r#"{{"version":"{rune}"}}"#)),
+    )])) else {
+        return;
+    };
+    let Some(strfry) = LabFake::plain(routes(vec![(
+        "GET",
+        "/",
+        json_reply(&format!(
+            r#"{{"software":"{macaroon}","version":"{basic}"}}"#
+        )),
+    )])) else {
+        return;
+    };
+    lab.set(LND, lnd);
+    lab.set(CLN, cln);
+    lab.set(NUTSHELL, nutshell);
+    lab.set(STRFRY, strfry);
+    let (report, _) = lab.scan(&LAB, &lab.credentials());
+
+    // The echoes came back: LND and Core Lightning are identified with their
+    // versions unknown, the others are unrecognised.
+    for target in [LND, CLN] {
+        let outcome = &report
+            .endpoints
+            .iter()
+            .find(|e| e.target == target)
+            .unwrap()
+            .outcome;
+        assert!(matches!(
+            outcome,
+            EndpointOutcome::Identified {
+                version: Observed::Unknown(_),
+                ..
+            }
+        ));
+    }
+    let json = to_ascii_json(&report.facts).unwrap();
+    let debug = format!("{report:?}");
+    let mut forms = lab.creds.wire_forms();
+    forms.push(macaroon.to_uppercase());
+    for form in &forms {
+        assert!(
+            !contains(json.as_bytes(), form.as_bytes()),
+            "a credential reached the facts"
+        );
+        assert!(
+            !contains(debug.as_bytes(), form.as_bytes()),
+            "a credential reached the report"
+        );
+    }
+}
