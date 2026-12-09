@@ -914,7 +914,7 @@ fn digests_and_signed_hashes_outrank_self_reports() {
     ];
     shuffled.sort();
     assert_eq!(shuffled, order);
-    assert_eq!(FACT_MODEL, 1);
+    assert_eq!(FACT_MODEL, 2);
 }
 
 #[test]
