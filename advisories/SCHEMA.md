@@ -35,7 +35,7 @@ reviewing and updating the coverage rules and documenting its provenance.
 | `curated_by` | Object: `drafted_by` (who wrote the entry), `reviewed_by` (one or more reviewers, never the drafter) and `lab_tested` (whether its playbook was run in the regtest or signet lab). |
 | `questions` | One `{fact, question}` object for each corpus condition, including optional conditions, in corpus order. Use the condition's exact `fact` and ask a plain-English question ending in `?`. The order distinguishes repeated facts with different meanings. A question for a required condition asks about the current state: it starts with Is, Are, Does, Do, Can, Could, Which, What, Who or How, and adds no second clause in the past ("and has the operator loaded..."). A question about a running service asks which version. |
 | `targets` | One object per package the OSV record names, below. |
-| `playbook` | Nonempty array of plain-English steps in the order an operator should take them. Array positions give the step numbers, starting at one for display. |
+| `playbook` | Nonempty array of plain-English steps in the order an operator should take them. Array positions give the step numbers, starting at one for display. Advice about moving funds, seeds, passphrases or credentials appears only in the pinned sentences described below. |
 
 ## Upgrade targets
 
@@ -85,6 +85,54 @@ says plainly that no clean release is known yet. Lightning Terminal
 reviewed says which LND it bundles beyond carrying LND's 0.19.0-beta fix, and
 other entries still flag every LND release before 0.20.2-beta.
 
+## Money, seeds, passphrases and credentials
+
+Guard Dog's playbooks never give a step-by-step procedure for moving funds,
+for making, deriving or restoring a seed, for handling a passphrase, or for
+rotating a key, macaroon, rune or app connection. One wrong or missing detail
+in such a procedure loses money: a seed derived from the weak one, a
+passphrase copied wrong, a rotation that only works on one database backend.
+The vendor's own procedure is the one its makers keep up to date. Such advice
+is written only in pinned sentences, in three forms:
+
+- (a) The risk and the safe stopping point, in one sentence: "Do not *act*
+  until *condition*." For example: "Do not move funds or clear any seed until
+  a new seed, made from fresh randomness on a hardware wallet with unaffected
+  firmware and never derived from the old one, has a backup you have checked,
+  passphrase included."
+- (b) The vendor's own procedure, by name and with no link: "Follow
+  Coinkite's own instructions to move to a new seed.", "Revoke every app
+  connection (NWC) in Alby Hub, following Alby's own instructions.", "Rotate
+  every LND macaroon now, before reconnecting anything, with your platform's
+  or LND's own rotation procedure for its database backend; until then, treat
+  any stolen macaroon as working."
+- (c) A fact, check or owner question, kept word for word: what is affected,
+  that no funds are at risk, what to look for after a theft ("check the node
+  for payments you did not make"). It may name money or a secret, but no
+  clause of it opens with a verb for moving funds, handling a seed or
+  rotating a credential, so it cannot carry a procedure.
+
+Forms (a) and (b) are templates in
+[`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs). Their slots (the
+vendor, the product, the credential, the procedure's name, a condition, what
+not to do and the stopping point) take only reviewed fill-ins, and every
+reviewed fill-in must be used. A procedure's name is one short phrase, never a
+list of steps.
+
+The test reads every sentence an operator sees: steps, questions, severity and
+editorial reasons, cited-source notes (with their links left out) and target
+names in the feed, and the steps of each corpus record's own playbook, which
+`gd-scan` shows in its LND scan report. A sentence that names money (funds,
+bitcoin, sats, wallet, invoice, payment, balance, channel, stack, custody), a
+seed or its backup or randomness, a passphrase or another credential, or uses
+a word for moving funds (move, send, sweep, pay, settle, zap, receive, sign
+and others) or rotating a credential (rotate, revoke, bake and others), must
+be one of its advisory's pinned sentences, word for word. A sentence ends at
+`.`, `?` or `!` followed by a space, so versions and file names stay whole.
+The pinned list must match the feed and the corpus exactly, so it can neither
+grow quietly nor go stale. That is why no step in the feed moves funds: there
+is no transfer step at all.
+
 ## What steps and questions may say
 
 Steps and questions are advice people act on, so `starter_feed.rs` holds them
@@ -96,49 +144,65 @@ to allowlists, not just a list of bad phrases:
   (they belong in `references`), and no run of 26 or more letters and digits,
   the shape of an address, key, invoice or hash.
 - A secret or credential (seed, mnemonic, recovery words, passphrase,
-  password, private or extended key, nsec, macaroon, rune, PIN, API key,
-  token) is named only where the test's reviewed list allows it for that
-  advisory: keeping and replacing a Coldcard seed, rotating the macaroons
-  BTCPay Server may have leaked, changing Alby Hub's unlock password, and the
-  NUT-14 tokens the Cashu advisory is about. The list must match the feed
-  exactly, so it can neither grow quietly nor go stale.
-- Exactly one step in the feed moves funds: Coldcard's transfer to your own
-  new wallet, small test first, signed on the Coldcard that holds the old
-  seed. The test holds it word for word and in its place (step 7). Paying
-  someone or an invoice counts as moving funds.
+  password, private, extended or other key, nsec, macaroon, rune, PIN, API
+  key, token, credential, secret, app connection, connection string) is named
+  only where the test's reviewed list allows it for that advisory: where a
+  Coldcard seed came from, its backups and replacement, and its passphrase;
+  the macaroons BTCPay Server may have leaked and its credential theft risk;
+  Alby Hub's unlock password and app connections; and the NUT-14 tokens the
+  Cashu advisory is about. The list must match the feed exactly, so it can
+  neither grow quietly nor go stale.
 - Each clause of a step opens with a word that advisory's reviewed steps
   already open a clause with. A clause starts a step or follows `. , ; :`, a
   bracket, "and", "or", "but", "so" or "then"; "first", "still", "also",
-  "only", "now" and "just" are skipped, and so are versions and numbers. A new
-  kind of instruction (pay an invoice, open a channel, share a connection
-  string, enter seed words) opens a clause with a new word, so it fails until
-  the reviewed list in the test is changed. The list must match the feed
-  exactly.
+  "only", "now" and "just" are skipped, and so are versions and numbers.
+  Pinned sentences are held word for word and not counted. A new instruction
+  that opens with a new word fails until the reviewed list in the test is
+  changed, and the list must match the feed exactly. The rule only sees the
+  first word of each clause: a new instruction that opens with a word the
+  advisory already uses ("Use your wallet to settle the test invoice.")
+  passes it, which is why sentences about money, seeds, passphrases and
+  credentials are pinned whole (above).
 - Coldcard's steps come in a fixed order: a seed of unknown origin is treated
-  as affected; the old seed's backup is checked before anything on the device
-  changes; then the firmware is updated; the new seed is made without
-  clearing the old one; its backup is read back; only then come the transfer
-  and, last, keeping the old seed and backup until the transfer is confirmed.
-  No step clears a seed. Its questions about the seed ask which device and
-  firmware generated it, and when, never which device is in use now: a seed
-  restored onto a fixed or different device keeps the weakness it was made
-  with.
-- BTCPay Server's macaroon advice (CVE-2026-119757) is held word for word,
-  because it must hold on every install: BTCPay's own Docker install, Umbrel
-  and other node platforms, and an external or bare-metal LND. Stolen admin
-  macaroons keep working until you rotate them, no update is counted on to do
-  it, and rotation comes after the upgrade. Only the rotation and
-  reconnection steps name a macaroon. The LND question and the step that
-  clears an install with no LND cover any LND set up with or connected to
-  BTCPay Server.
+  as affected, and so is one derived from an affected seed (a BIP-85 child
+  seed or a duress wallet); nothing on the device changes until the old
+  seed's backup, passphrase included, is checked with Coinkite's own
+  instructions; then the firmware is updated; funds and every seed stay put
+  until a new seed, made from fresh randomness on a hardware wallet with
+  unaffected firmware and never derived from the old one, has a checked
+  backup, passphrase included; Coinkite's own procedure moves to it; the old
+  seed and its backup stay until the funds are confirmed in the new wallet;
+  and the move is not finished while anything can still pay to the old
+  wallet. No other sentence clears a seed. Its questions about the seed ask
+  which device and firmware generated it, and when, never which device is in
+  use now: a seed restored onto a fixed or different device keeps the
+  weakness it was made with.
+- BTCPay Server's macaroon advice (CVE-2026-119757) holds on every install:
+  BTCPay's own Docker install, Umbrel and other node platforms, and an
+  external or bare-metal LND on any database backend. The rotation step says
+  when: while BTCPay Server is offline or once it reports 2.4.7 or newer, and
+  never while an affected version is running, so a stolen macaroon is not
+  left working for the whole wait and the flaw cannot leak the new ones. It
+  then rotates every LND macaroon with the platform's or LND's own procedure
+  for its database backend (deleting `macaroons.db` only works on LND's
+  default storage; on Postgres, SQLite or etcd there is no such file). The
+  next step connects BTCPay Server again, once it reports 2.4.7 or newer.
+  Only the pinned rotation names a macaroon. The LND question and the step
+  that clears an install with no LND cover any LND set up with or connected
+  to BTCPay Server.
+- Alby Hub: a Hub whose management interface was exposed while it ran an
+  affected version is treated as taken over, and every app connection (NWC)
+  is revoked with Alby's own procedure after access is closed and before the
+  upgrade. A connection an attacker added keeps spending without the unlock
+  password, and closing port 8080 does not stop it.
 - None of these phrases appears: "paste", "type your seed", "enter your seed",
   "mnemonic into", "private key", "send your funds to" (or bitcoin, or sats),
   `curl`, `wget`, a pipe into `sh`, `bash <(`, "password into", "macaroon
   into", "rune into".
 
 An entry's other text (severity reasons, notes, target names) follows the same
-character, length and phrase rules. Links are allowed only in
-`secondary_source_reason` and `primary_source_note`.
+character, length and phrase rules, and the pinned-sentence rule above. Links
+are allowed only in `secondary_source_reason` and `primary_source_note`.
 
 The JSON Schema and cross-file checks live in
 [`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs), and the target
