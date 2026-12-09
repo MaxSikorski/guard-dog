@@ -421,14 +421,11 @@ fn clearance(
                 cleared.extend_from_slice(c.deciding());
             }
         }
-        // The products the answers are about, as the entry names them and as
-        // the subject is: their absences kept the search complete, and their
-        // present items' state facts keep the subject known.
-        let mut about: Vec<&CatalogId> = answers
-            .iter()
-            .flat_map(|a| [a.product(), a.subject().product()])
-            .flatten()
-            .collect();
+        // The products the answers are about (each entry's product): their
+        // absences kept the search complete (a fork's or bundler's included,
+        // so a component subject's own instances are covered there too), and
+        // their present items' state facts keep the subject known.
+        let mut about: Vec<&CatalogId> = answers.iter().filter_map(EntryAnswer::product).collect();
         about.sort();
         about.dedup();
         for id in about {
