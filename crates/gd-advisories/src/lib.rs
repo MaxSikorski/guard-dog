@@ -6,9 +6,11 @@
 //! files, no clock, no subprocess, no AI. Range evaluation ([`evaluate_entry`]) and the
 //! SemVer, Go tag, Bitcoin Core, channel, CalVer, git-describe and PEP 440
 //! schemes are here; the product dispatch ([`version_answers`], [`pair_version`])
-//! is the one entry point the scanner uses, and the conditions of Guard Dog's
-//! own advisories are read in three values ([`evaluate_conditions`]); no
-//! public function accepts an outcome.
+//! is the one entry point the scanner uses, the conditions of Guard Dog's own
+//! advisories are read in three values ([`evaluate_conditions`]), and the
+//! verdict says affected, possibly affected or not affected, per subject and
+//! for the pair ([`match_pair`], [`verdicts`]); no public function accepts an
+//! outcome.
 //!
 //! Outcomes are read-only: nothing outside this crate can build one, edit one,
 //! or call the folds that make one.
@@ -97,6 +99,41 @@
 //! ```
 //!
 //! ```compile_fail
+//! // The verdict fold is crate-private.
+//! let _ = gd_advisories::combine;
+//! ```
+//!
+//! ```compile_fail
+//! // A fold result can't be built with a literal.
+//! let c = gd_advisories::Combined { result: gd_advisories::Verdict::NotAffected };
+//! ```
+//!
+//! ```compile_fail
+//! // A fold result's verdict can't be assigned.
+//! fn edit(mut c: gd_advisories::Combined) { c.result = gd_advisories::Verdict::NotAffected; }
+//! ```
+//!
+//! ```compile_fail
+//! // A history gate can't be built with a literal.
+//! let h = gd_advisories::HistoryGate { state: todo!() };
+//! ```
+//!
+//! ```compile_fail
+//! // A subject verdict can't be built with a literal.
+//! let v = gd_advisories::SubjectVerdict { cleared_by: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! // A pair verdict can't be built with a literal.
+//! let v = gd_advisories::PairVerdict { questions: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! // A pair verdict's result can't be assigned.
+//! fn edit(mut v: gd_advisories::PairVerdict) { v.result = gd_advisories::Verdict::NotAffected; }
+//! ```
+//!
+//! ```compile_fail
 //! // A borrowed scan is not a scan.
 //! let id = gd_core::SetupId::parse("lab-regtest").unwrap();
 //! let scan = gd_core::Scan::begin(id);
@@ -105,6 +142,7 @@
 
 mod condition;
 pub mod corpus;
+mod matcher;
 mod osv;
 mod package;
 mod pins;
@@ -115,6 +153,10 @@ mod version;
 pub use condition::{
     CONDITION_NAMES, ConditionCall, ConditionName, ConditionReport, ConditionScope, SUBJECTS,
     SubjectRow, condition_setting, evaluate_conditions, setting_key,
+};
+pub use matcher::{
+    Combined, HISTORY_BOUND, HistoryGate, PairVerdict, SubjectVerdict, Verdict, WITHHELD_BY_VENDOR,
+    history_gate, match_pair, verdicts, withheld,
 };
 pub use osv::{
     Advisory, AdvisoryId, AffectedEntry, Curation, Event, Gap, GapKind, MAX_AFFECTED, MAX_DEPTH,

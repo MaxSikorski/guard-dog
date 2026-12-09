@@ -27,9 +27,9 @@ use serde_json::Value;
 use crate::osv::Source;
 use crate::pins;
 use crate::scope::{
-    AnswerSubject, ClearingClaim, Component, Ctx, DecidingFact, Located, Products, Reading, Record,
-    Setup, Tri, clearing_witnesses, curation_unreadable, facts_where, fat32, instances_in_scope,
-    merged, name_of, presence_question, reading, word_size,
+    AnswerSubject, Blocked, ClearingClaim, Component, Ctx, DecidingFact, Located, Products,
+    Reading, Record, Setup, Tri, clearing_witnesses, curation_unreadable, facts_where, fat32,
+    instances_in_scope, merged, name_of, presence_question, reading, word_size,
 };
 
 // ------------------------------------------------------------ names
@@ -568,7 +568,7 @@ fn parse_item(item: &Value) -> Option<Parsed> {
 
 const GENERIC: &str =
     "This advisory has a condition Guard Dog can't check yet. Does it apply to this setup?";
-const HISTORY: &str = "Was any wallet seed used in this setup created on a Coldcard Mk2, Mk3, Mk4, Mk5 or Q with affected firmware, at any time, even if that device is gone?";
+pub(crate) const HISTORY: &str = "Was any wallet seed used in this setup created on a Coldcard Mk2, Mk3, Mk4, Mk5 or Q with affected firmware, at any time, even if that device is gone?";
 const INTERCEPTOR: &str = "Does any program use LND's invoice HTLC interceptor here (tapd, Lightning Terminal or any other HtlcModifier client)?";
 const CHAIN: &str = "Which chain is this node on: main, testnet3, testnet4, signet or regtest?";
 
@@ -967,21 +967,11 @@ impl Call<'_, '_> {
 
     fn setup_statement(&self, claim: ClearingClaim, key: &SettingId) -> Outcome {
         let setup = self.setup();
-        let consults = |f: &Fact| setting_reading(f, key).is_some();
         let on = facts_where(setup, claim, |f| enabled(f, key));
         if !on.is_empty() {
             return Outcome::holds(on);
         }
-        match clearing_witnesses(
-            claim,
-            setup,
-            consults,
-            |f| f.subject == Subject::Setup,
-            |f| setting_reading(f, key),
-            |v| *v == SettingValue::Disabled,
-            |x, y| x == y,
-            &Subject::Setup,
-        ) {
+        match owner_statement(setup, claim, key) {
             Ok(w) => Outcome::fails(w),
             Err(_) => Outcome::ask(self.question()),
         }
@@ -1195,6 +1185,28 @@ impl Call<'_, '_> {
     }
 }
 
+/// The owner's setup-wide statement that `key` does not hold, for `claim`:
+/// every fact with the key, on any subject, is consulted (an instance's or a
+/// device's own fact may block, never witness), and only a `Setup` fact may
+/// witness. The one reader the any-client rows, the seed-history condition and
+/// the verdict's history gate share.
+pub(crate) fn owner_statement(
+    setup: &Setup,
+    claim: ClearingClaim,
+    key: &SettingId,
+) -> Result<Vec<DecidingFact>, Blocked> {
+    clearing_witnesses(
+        claim,
+        setup,
+        |f| setting_reading(f, key).is_some(),
+        |f| f.subject == Subject::Setup,
+        |f| setting_reading(f, key),
+        |v| *v == SettingValue::Disabled,
+        |x, y| x == y,
+        &Subject::Setup,
+    )
+}
+
 fn is_bundle(l: &Located) -> bool {
     matches!(l.via(), Some(Component::Bundle { .. }))
 }
@@ -1216,7 +1228,13 @@ pub fn evaluate_conditions(
     record: &Record,
     scope: ConditionScope,
 ) -> ConditionReport {
-    let ctx = Ctx::new(setup, products, record);
+    evaluate_conditions_in(&Ctx::new(setup, products, record), scope)
+}
+
+/// [`evaluate_conditions`] in a pass that already has its context: the
+/// verdict shares one per pair with the version answers.
+pub(crate) fn evaluate_conditions_in(ctx: &Ctx, scope: ConditionScope) -> ConditionReport {
+    let (products, record) = (ctx.products, ctx.record);
     let mut work: Vec<Working> = Vec::new();
     for item in read_condition_shapes(record).items {
         let named = item.parsed.as_ref().and_then(|p| p.service.as_ref());
@@ -1229,7 +1247,7 @@ pub fn evaluate_conditions(
         let parsed = item.parsed.filter(|_| !unresolved);
         let outcome = match &parsed {
             Some(p) => Call {
-                ctx: &ctx,
+                ctx,
                 parsed: p,
                 service: service.clone(),
             }
@@ -1252,7 +1270,7 @@ pub fn evaluate_conditions(
             parsed,
         });
     }
-    sibling_rule(&ctx, &mut work, scope);
+    sibling_rule(ctx, &mut work, scope);
     if let ConditionScope::Subject(AnswerSubject::Product(_) | AnswerSubject::Entry) = scope {
         // No condition fact is bound to a subject with no instance, so nothing
         // may be False for it (binding rule 3); the seed history is the one
@@ -1265,7 +1283,7 @@ pub fn evaluate_conditions(
             }
             let question = match &w.parsed {
                 Some(p) => Call {
-                    ctx: &ctx,
+                    ctx,
                     parsed: p,
                     service: w.service.clone(),
                 }
@@ -1325,6 +1343,21 @@ fn sibling_rule(ctx: &Ctx, work: &mut [Working], scope: ConditionScope) {
             w.call.value = Tri::Unknown;
             w.call.deciding.clear();
             w.call.question = Some(question);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! Test-only builders for the verdict's unit tests (`matcher.rs`).
+
+    use super::{ConditionReport, Tri};
+
+    /// A report with no calls whose required AND is `required`.
+    pub(crate) fn report(required: Tri) -> ConditionReport {
+        ConditionReport {
+            calls: Vec::new(),
+            required,
         }
     }
 }

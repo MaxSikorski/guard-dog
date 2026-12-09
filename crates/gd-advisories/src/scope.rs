@@ -880,6 +880,8 @@ pub struct Record {
     reviewed_id: Option<String>,
     rows: Vec<Row>,
     refused_file: bool,
+    /// A test-local new record marked history-bound (`NewRecord::history_bound`).
+    history_bound: bool,
 }
 
 /// The source and the reviewed id only: never record text.
@@ -900,8 +902,8 @@ pub struct NewRecord<'a> {
     /// The bytes its rows come from; the record's own bytes when `None`.
     pub reviewed: Option<&'a [u8]>,
     /// Asks for a history-bound record: refused unless the record's conditions
-    /// hold the reviewed seed-history key. The history gate that reads the mark
-    /// arrives with the verdict (M8a); R7 reads no history.
+    /// hold the reviewed seed-history key. The history gate reads the mark with
+    /// `HISTORY_BOUND`.
     pub history_bound: bool,
 }
 
@@ -928,6 +930,7 @@ impl Record {
             reviewed_id: None,
             rows: Vec::new(),
             refused_file: false,
+            history_bound: false,
         })
     }
 
@@ -948,6 +951,7 @@ impl Record {
             reviewed_id: Some(expected.to_string()),
             rows,
             refused_file: false,
+            history_bound: false,
         })
     }
 
@@ -970,6 +974,7 @@ impl Record {
             reviewed_id: Some(expected.to_string()),
             rows: rows.to_vec(),
             refused_file: true,
+            history_bound: false,
         })
     }
 
@@ -997,7 +1002,9 @@ impl Record {
         new: NewRecord,
     ) -> Result<Record, Refusal> {
         let (expected, rows) = new_record_rows(bytes, &new).ok_or_else(test_refusal)?;
-        Record::corpus(bytes, &expected, rows)
+        let mut record = Record::corpus(bytes, &expected, rows)?;
+        record.history_bound = new.history_bound;
+        Ok(record)
     }
 
     /// The parsed advisory, as the file says.
@@ -1033,6 +1040,19 @@ impl Record {
     #[doc(hidden)]
     pub fn __test_only_damaged(&self, products: &Products) -> bool {
         record_damaged(self, products)
+    }
+
+    /// Test accessor: whether the record as a whole is uncertain (binding rule
+    /// 4's `record_uncertain`, the verdict's `uncertain` input), so a test-side
+    /// copy of the verdict fold can be given the same input.
+    #[doc(hidden)]
+    pub fn __test_only_uncertain(&self, products: &Products) -> bool {
+        record_uncertain(self, products)
+    }
+
+    /// Whether a test-local new record was marked history-bound.
+    pub(crate) fn history_bound(&self) -> bool {
+        self.history_bound
     }
 
     /// Whether the file differs from its reviewed rows.
@@ -1139,7 +1159,18 @@ impl Intake {
     #[doc(hidden)]
     pub fn __test_only_parse_as_new_corpus_record(bytes: &[u8], new: NewRecord) -> Intake {
         match new_record_rows(bytes, &new) {
-            Some((expected, rows)) => Self::corpus_with_rows(bytes, &expected, rows),
+            Some((expected, rows)) => {
+                let mut intake = Self::corpus_with_rows(bytes, &expected, rows);
+                match &mut intake.inner {
+                    IntakeInner::Parsed(record)
+                    | IntakeInner::Refused {
+                        reviewed: Some(record),
+                        ..
+                    } => record.history_bound = new.history_bound,
+                    IntakeInner::Refused { reviewed: None, .. } => {}
+                }
+                intake
+            }
             None => Intake {
                 inner: IntakeInner::Refused {
                     refusal: test_refusal(),
@@ -1515,7 +1546,7 @@ pub enum AnswerSubject {
 
 impl AnswerSubject {
     /// The product the subject is about, if any.
-    fn product(&self) -> Option<&CatalogId> {
+    pub(crate) fn product(&self) -> Option<&CatalogId> {
         match self {
             Self::Instance(i) => Some(&i.catalog),
             Self::Package { product, .. } | Self::Platform(product) | Self::Product(product) => {
@@ -2545,21 +2576,27 @@ impl Draft {
 /// Every affected entry's answers for this setup: the one entry point the
 /// scanner uses. Answers are read-only.
 pub fn version_answers(setup: &Setup, products: &Products, record: &Record) -> Vec<EntryAnswer> {
-    let ctx = Ctx::new(setup, products, record);
+    version_answers_in(&Ctx::new(setup, products, record))
+}
+
+/// [`version_answers`] in a pass that already has its context: the verdict
+/// shares one per pair with the conditions, so presence is computed once.
+pub(crate) fn version_answers_in(ctx: &Ctx) -> Vec<EntryAnswer> {
+    let record = ctx.record;
     let evaluated = record.evaluated();
     let mut answers: Vec<EntryAnswer> = Vec::new();
     if evaluated.affected.is_empty() {
         answers.push(
             Draft::new(0, None, AnswerSubject::Entry, EntryOutcome::PackageUnmapped).finish(
-                &ctx,
+                ctx,
                 evaluated,
                 EntryReading::Reviewed,
             ),
         );
     }
     for (e, entry) in evaluated.affected.iter().enumerate() {
-        for draft in entry_drafts(&ctx, evaluated, e, entry) {
-            answers.push(draft.finish(&ctx, evaluated, EntryReading::Reviewed));
+        for draft in entry_drafts(ctx, evaluated, e, entry) {
+            answers.push(draft.finish(ctx, evaluated, EntryReading::Reviewed));
         }
     }
     if record.pins_differ() {
@@ -2572,9 +2609,9 @@ pub fn version_answers(setup: &Setup, products: &Products, record: &Record) -> V
             .map(|a| a.subject.clone())
             .collect();
         for (e, entry) in parsed.affected.iter().enumerate() {
-            for draft in entry_drafts(&ctx, parsed, e, entry) {
+            for draft in entry_drafts(ctx, parsed, e, entry) {
                 if fold_of(&draft.outcome) == Fold::In && flagged.insert(draft.subject.clone()) {
-                    answers.push(draft.finish(&ctx, parsed, EntryReading::File));
+                    answers.push(draft.finish(ctx, parsed, EntryReading::File));
                 }
             }
         }

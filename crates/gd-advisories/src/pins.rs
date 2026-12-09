@@ -326,6 +326,15 @@ pub(crate) fn pins_differ(parsed: &Advisory, expected_id: &str, rows: &[Row]) ->
     false
 }
 
+/// The record's `WithheldByVendor` row (`WITHHELD_BY_VENDOR` is the view of
+/// the rows whose value is `true`): `None` when the rows have none, `Some(None)`
+/// when the key is absent, else its canonical JSON.
+pub(crate) fn withheld_row(rows: &[Row]) -> Option<Option<&str>> {
+    rows.iter()
+        .find(|r| r.place == PinPlace::Record && r.field == PinField::WithheldByVendor)
+        .map(|r| r.value.as_deref())
+}
+
 /// Whether the rows hold the reviewed seed-history condition (the only record a
 /// test may mark history-bound).
 pub(crate) fn has_seed_history_condition(rows: &[Row]) -> bool {
@@ -582,6 +591,16 @@ mod tests {
                 _ => {}
             }
         }
+        // The withheld view the verdict reads (`WITHHELD_BY_VENDOR`): x_cln alone.
+        let withheld: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| withheld_row(&reviewed_rows(id)) == Some(Some("true")))
+            .collect();
+        assert_eq!(
+            withheld,
+            vec!["x_cln-2026-v26.06.8-unspecified-vulnerabilities"]
+        );
         // The four views the condition stage reads, from the rows alone.
         let mut optional = Vec::new();
         let mut ports = Vec::new();
