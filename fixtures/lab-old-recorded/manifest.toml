@@ -16,7 +16,7 @@ version = "28.1"
 
 [[service]]
 id = "core-lightning"
-version = "25.09"
+version = "25.12.1"
 
 [[service]]
 id = "lnd"

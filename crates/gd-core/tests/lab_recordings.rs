@@ -22,7 +22,7 @@ const CALLS: [&str; 7] = [
 const CHALLENGE: &str = "bitcoind/challenge.head.toml";
 const EXPECTED_OLD: [(&str, &str); 5] = [
     ("bitcoin-core", "28.1"),
-    ("core-lightning", "25.09"),
+    ("core-lightning", "25.12.1"),
     ("lnd", "0.18.4-beta"),
     ("nutshell", "0.17.0"),
     ("strfry", "1.1.2-148-g4cd3cf6"),

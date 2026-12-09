@@ -73,7 +73,7 @@ const EXPECTED: [(&str, &str, &str, &str, &str); 5] = [
 ];
 const EXPECTED_OLD: [&str; 5] = [
     "28.1",
-    "25.09",
+    "25.12.1",
     "0.18.4-beta",
     "0.17.0",
     "1.1.2-148-g4cd3cf6",

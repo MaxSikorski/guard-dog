@@ -61,15 +61,17 @@ The mint uses Nutshell's `FakeWallet` backend: it has no real Lightning connecti
 
 `lab/up.sh --old` selects `lab/compose.old.yml` and writes `lab/.data/manifest-old.toml`. It uses the same regtest checks, narrow logins, and recording steps as the current lab. Both projects use the same isolated subnet, share one lock, and are removed by `lab/down.sh`.
 
-The old Compose file awaits the four index digests from the reserved lab run. Resolve each tag with `docker buildx imagetools inspect`, confirm that the release is at least 14 days old and the index lists both platforms, and record the index digest and date below. Copy `compose.yml` and change only the project name to `gd-lab-old`, the four image pins and version labels, and the comments.
+`lab/compose.old.yml` is a copy of `compose.yml` with only the project name (`gd-lab-old`), four image pins, their version labels and the comments changed; `lab_compose.rs` checks that nothing else differs. On 2026-12-09 each old tag was resolved with `docker buildx imagetools inspect` and pinned by its index digest. Each index lists linux/amd64 and linux/arm64, and each image was built long before the 14-day minimum (build dates below, from the image config of both platforms).
 
-| Service | Version | Tag or pinned image | Index digest and date | Platforms |
-|---|---|---|---|---|
-| `bitcoind` | 28.1 | `bitcoin/bitcoin:28.1` | Pending | linux/amd64, linux/arm64 |
-| `cln` | 25.09 | `elementsproject/lightningd:v25.09` | Pending | linux/amd64, linux/arm64 |
-| `lnd` | 0.18.4-beta | `lightninglabs/lnd:v0.18.4-beta` | Pending | linux/amd64, linux/arm64 |
-| `nutshell` | 0.17.0 | `cashubtc/nutshell:0.17.0` | Pending | linux/amd64, linux/arm64 |
-| `strfry` | 1.1.2-148-g4cd3cf6 | `ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3` | Current lab pin | linux/amd64, linux/arm64 |
+| Service | Version | Pinned image (index digest) | Resolved from tag | Pinned; image built | Platforms |
+|---|---|---|---|---|---|
+| `bitcoind` | 28.1 | `bitcoin/bitcoin@sha256:f332e1117453886b704e8f985dc21594917e79422860effe7842f2aa45a3ac6e` | `bitcoin/bitcoin:28.1` | 2026-12-09; built 2025-03-28 | linux/amd64, linux/arm64 |
+| `cln` | 25.12.1 | `elementsproject/lightningd@sha256:618eed33ba923cc459164bba38e8c554f97113f730a2f96e8423b18c0c515d9d` | `elementsproject/lightningd:v25.12.1` | 2026-12-09; built 2026-01-15 | linux/amd64, linux/arm64 |
+| `lnd` | 0.18.4-beta | `lightninglabs/lnd@sha256:e44e6296611cb60c5d8382c69ab959281f4f9b96e2249949829d90752bc0df99` | `lightninglabs/lnd:v0.18.4-beta` | 2026-12-09; built 2024-12-17 | linux/amd64, linux/arm64 |
+| `nutshell` | 0.17.0 | `cashubtc/nutshell@sha256:a1a6dd26d4354e520f144622469e3ab0c92a94d32a670a4a5256dcd1537cc7d7` | `cashubtc/nutshell:0.17.0` | 2026-12-09; built 2025-05-19 | linux/amd64, linux/arm64 |
+| `strfry` | 1.1.2-148-g4cd3cf6 | `ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3` | the current lab's pin | 2026-11-16 (current lab); built 2026-09-04 | linux/amd64, linux/arm64 |
+
+Core Lightning runs 25.12.1, not the planned 25.09. The official `v25.09` image was built without its release tag, so `lightningd --version` and clnrest's `getinfo` report the commit `23b4d99` instead of a version, and `lab/up.sh` refuses a service whose version doesn't match its label. The plan's fallback for Core Lightning is the newest 25.x release with clnrest: that is 25.12.1, which reports `v25.12.1` and is still below the 26.06.8 fix of the one Core Lightning advisory in the corpus.
 
 In the reserved lab slot, start the current lab and compare the versions in the fresh bodies with the committed bodies. Copy only the eight HTTP heads into `fixtures/lab-recorded/replies/`, then run `lab/down.sh`. Start the old lab, review every recorded file for credentials and canaries, and copy the generated manifest and all 15 reply files to `fixtures/lab-old-recorded/`. Run `lab/down.sh` and confirm both projects are empty before running the offline gate.
 
