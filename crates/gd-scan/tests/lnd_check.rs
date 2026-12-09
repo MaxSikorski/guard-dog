@@ -626,16 +626,18 @@ fn catalog_methods_and_rest_paths_stay_pinned() {
     let Some(CallKind::Grpc { method: version }) = alternative.call().call().map(Call::kind) else {
         panic!("expected a gRPC version alternative")
     };
-    assert_eq!(
-        CATALOG_REST_PATHS,
-        [
-            (state.as_str(), "/v1/state"),
-            (version.as_str(), "/v2/versioner/version")
-        ]
+    // Fixed messages: the compared values come from the catalog file and are never printed.
+    assert!(
+        CATALOG_REST_PATHS
+            == [
+                (state.as_str(), "/v1/state"),
+                (version.as_str(), "/v2/versioner/version")
+            ],
+        "lnd: the catalog's gRPC methods differ from the scan's REST paths"
     );
-    assert_eq!(
-        [state_path.as_str(), version_path.as_str()],
-        ["/v1/state", "/v2/versioner/version"]
+    assert!(
+        [state_path.as_str(), version_path.as_str()] == ["/v1/state", "/v2/versioner/version"],
+        "lnd: the catalog's REST state probe or version call path differs"
     );
 }
 
