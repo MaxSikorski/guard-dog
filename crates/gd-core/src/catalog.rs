@@ -60,16 +60,31 @@ pub use crate::catalog_scan::credential_line as raw_credential_line;
 /// Every call a catalog entry may make, exactly, as (form, descriptor): for
 /// `cli` the argv joined by spaces, for `http` the method and path, for `rpc`
 /// and `grpc` the method name. Anything else is refused, so adding a call is a
-/// reviewed edit here. All of these only read. Every pair listed must be used
-/// (pinned by a test).
-pub const READ_ONLY_CALLS: [(&str, &str); 6] = [
+/// reviewed edit here. All of these only read; the one `POST` is clnrest's
+/// `getinfo`, which reads. Every pair listed must be used (pinned by a test).
+pub const READ_ONLY_CALLS: [(&str, &str); 9] = [
     ("rpc", "getnetworkinfo"),
     ("grpc", "verrpc.Versioner/GetVersion"),
     ("grpc", "lnrpc.State/GetState"),
     ("cli", "lightning-cli getinfo"),
     ("http", "GET /"),
     ("http", "GET /v1/info"),
+    ("http", "GET /v1/state"),
+    ("http", "GET /v2/versioner/version"),
+    ("http", "POST /v1/getinfo"),
 ];
+
+/// The reply a sensor passes for a `tls-pin` probe, and only after a TLS
+/// handshake on that endpoint completed against the certificate the user pinned
+/// for this entry.
+pub const TLS_PIN_MARKER: &str = "pinned";
+
+/// The one field an `rpc-challenge` probe reads: the `WWW-Authenticate` header
+/// of the HTTP 401.
+const CHALLENGE_FIELD: &str = "www-authenticate";
+
+/// Most `[[version.alternatives]]` items in one entry.
+const MAX_ALTERNATIVES: usize = 2;
 
 /// Programs an argv may never start with, whatever `recognize.binaries` says.
 const NEVER_RUN: [&str; 22] = [
@@ -333,6 +348,33 @@ str_enum! {
         Rpc = "rpc",
         /// A gRPC method.
         Grpc = "grpc",
+        /// A JSON-RPC method sent with no credential; the reply is the
+        /// `WWW-Authenticate` header of an HTTP 401, and anything but a 401 never
+        /// matches.
+        RpcChallenge = "rpc-challenge",
+        /// The TLS handshake on the version endpoint against the certificate the
+        /// user pinned for this entry. It makes no call; its reply is
+        /// [`TLS_PIN_MARKER`].
+        TlsPin = "tls-pin",
+    }
+}
+
+impl ProbeKind {
+    /// A probe a one-request entry answers apart from its version reply: the
+    /// pinned handshake, or the 401 challenge sent with no credential.
+    fn answered_apart(self) -> bool {
+        matches!(self, Self::RpcChallenge | Self::TlsPin)
+    }
+}
+
+str_enum! {
+    /// The method of an `http` call. `POST` only for a call [`READ_ONLY_CALLS`]
+    /// lists with it, and never in a probe.
+    HttpMethod {
+        /// A GET.
+        Get = "GET",
+        /// A POST of the body `{}`.
+        Post = "POST",
     }
 }
 
@@ -389,8 +431,12 @@ pub enum CallKind {
         /// Who runs it.
         run_as: RunAs,
     },
-    /// An HTTP GET of a local path on the matched service's own endpoint.
+    /// An HTTP request of a local path on the matched service's own endpoint.
+    /// A POST always sends the body `{}` with `Content-Type: application/json`;
+    /// no catalog key can change the body.
     Http {
+        /// `GET`, or `POST` for a call [`READ_ONLY_CALLS`] lists with it.
+        method: HttpMethod,
         /// The path, like `/v1/info`.
         path: String,
         /// The `Accept` media type, if one is needed.
@@ -426,7 +472,7 @@ impl Call {
     pub fn descriptor(&self) -> (&'static str, String) {
         match &self.0 {
             CallKind::Cli { argv, .. } => ("cli", argv.join(" ")),
-            CallKind::Http { path, .. } => ("http", format!("GET {path}")),
+            CallKind::Http { method, path, .. } => ("http", format!("{} {path}", method.as_str())),
             CallKind::Rpc { method } => ("rpc", method.clone()),
             CallKind::Grpc { method } => ("grpc", method.clone()),
         }
@@ -1048,27 +1094,36 @@ pub struct Port {
     pub source: Option<String>,
 }
 
-/// One `[[recognize.probes]]` item: a read-only call that helps tell a product apart.
+/// One `[[recognize.probes]]` item: a read-only call, or the pinned TLS
+/// handshake, that helps tell a product apart.
 #[derive(Clone, Debug)]
 pub struct Probe {
     kind: ProbeKind,
-    call: Call,
+    call: Option<Call>,
     port: Option<u16>,
     field: String,
     matcher: Pattern,
 }
 
 impl Probe {
-    /// The kind of call.
+    /// The kind of probe.
     #[must_use]
     pub fn kind(&self) -> ProbeKind {
         self.kind
     }
 
-    /// The call.
+    /// The call; `None` only for a `tls-pin` probe, which makes no call.
     #[must_use]
-    pub fn call(&self) -> &Call {
-        &self.call
+    pub fn call(&self) -> Option<&Call> {
+        self.call.as_ref()
+    }
+
+    /// Is the probe made with the entry's credential? `rpc` and `grpc` probes
+    /// are; `nip11`, `http`, `rpc-challenge` and `tls-pin` probes need none, so
+    /// they can run before any credential is sent.
+    #[must_use]
+    pub fn needs_credential(&self) -> bool {
+        matches!(self.kind, ProbeKind::Rpc | ProbeKind::Grpc)
     }
 
     /// The port it goes to (default: `version.endpoint_port`).
@@ -1077,7 +1132,8 @@ impl Probe {
         self.port
     }
 
-    /// The reply field the pattern reads.
+    /// The reply field the pattern reads (`www-authenticate` for an
+    /// `rpc-challenge` probe, `tls` for a `tls-pin` probe).
     #[must_use]
     pub fn field(&self) -> &str {
         &self.field
@@ -1112,7 +1168,7 @@ pub struct Recognize {
     pub probes: Vec<Probe>,
 }
 
-/// `[version.tls]` of a gRPC source. There is no way to skip verification.
+/// `[version.tls]` of a gRPC or HTTP source. There is no way to skip verification.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Tls {
@@ -1158,6 +1214,43 @@ pub struct Example {
     pub advisory: bool,
 }
 
+/// One `[[version.alternatives]]` item: another reviewed way to read the same
+/// version, with the primary source's credential, regex, scheme and examples.
+/// Kept reviewed for later sensors; the lab scanner uses only the primary source.
+#[derive(Clone, Debug)]
+pub struct VersionAlternative {
+    source: Source,
+    endpoint_port: Option<u16>,
+    call: VersionCall,
+    tls: Option<Tls>,
+}
+
+impl VersionAlternative {
+    /// Where this alternative reads the version from.
+    #[must_use]
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// The port a network alternative goes to, one of `recognize.ports`.
+    #[must_use]
+    pub fn endpoint_port(&self) -> Option<u16> {
+        self.endpoint_port
+    }
+
+    /// The call and the field read from its reply.
+    #[must_use]
+    pub fn call(&self) -> &VersionCall {
+        &self.call
+    }
+
+    /// TLS, for a gRPC or HTTP alternative.
+    #[must_use]
+    pub fn tls(&self) -> Option<&Tls> {
+        self.tls.as_ref()
+    }
+}
+
 /// `[version]`: how to read the product's version.
 #[derive(Clone, Debug)]
 pub struct Version {
@@ -1169,6 +1262,7 @@ pub struct Version {
     endpoint_port: Option<u16>,
     tls: Option<Tls>,
     call: VersionCall,
+    alternatives: Vec<VersionAlternative>,
     examples: Vec<Example>,
     pattern: Pattern,
 }
@@ -1204,7 +1298,7 @@ impl Version {
         self.endpoint_port
     }
 
-    /// TLS, for a gRPC source.
+    /// TLS, for a gRPC or HTTP source.
     #[must_use]
     pub fn tls(&self) -> Option<&Tls> {
         self.tls.as_ref()
@@ -1214,6 +1308,13 @@ impl Version {
     #[must_use]
     pub fn call(&self) -> &VersionCall {
         &self.call
+    }
+
+    /// Other reviewed ways to read the same version, at most two. Kept reviewed
+    /// for later sensors; the lab scanner uses only the primary source.
+    #[must_use]
+    pub fn alternatives(&self) -> &[VersionAlternative] {
+        &self.alternatives
     }
 
     /// Replies and the versions they give.
@@ -1455,12 +1556,25 @@ impl Entry {
             .collect()
     }
 
+    /// The identity probes that need no credential ([`Probe::needs_credential`]),
+    /// in file order: what a sensor runs on the version endpoint before it sends
+    /// any credential there.
+    #[must_use]
+    pub fn gate_probes(&self) -> Vec<&Probe> {
+        self.identity_probes()
+            .into_iter()
+            .filter(|p| !p.needs_credential())
+            .collect()
+    }
+
     /// Does this endpoint belong to this product? `key` names the endpoint, and
     /// `replies[i]` is the field value of `identity_probes()[i]`, taken from that
     /// same connected peer, port and authority as the version call, in the
-    /// same scan. Any probe that does not match is `NoMatch`; the wrong number of
-    /// replies, no identity probe, a source with no endpoint or a one-request entry is
-    /// `Unreadable(MissingEvidence)`.
+    /// same scan: [`TLS_PIN_MARKER`] for a `tls-pin` probe (only after the pinned
+    /// handshake completed) and the `WWW-Authenticate` value of the 401 for an
+    /// `rpc-challenge` probe. Any probe that does not match is `NoMatch`; the
+    /// wrong number of replies, no identity probe, a source with no endpoint or a
+    /// one-request entry is `Unreadable(MissingEvidence)`.
     pub fn identify_endpoint(
         &self,
         key: &EndpointKey,
@@ -1513,13 +1627,19 @@ impl Entry {
     /// Identifies a one-request entry and reads its version from one whole JSON
     /// reply, at most 64 KiB and 32 levels deep, with no repeated object
     /// members. JSON-RPC replies must have an absent or null `error` and an
-    /// object `result` containing the fields. The version is read only after
+    /// object `result` containing the fields. `apart` holds one reply for each
+    /// identity probe the document cannot answer, in file order: the
+    /// `WWW-Authenticate` value of the 401 for an `rpc-challenge` probe, and
+    /// [`TLS_PIN_MARKER`] for a `tls-pin` probe (only after the pinned handshake
+    /// completed); the wrong number is `Unreadable(MissingEvidence)`. Every other
+    /// identity probe is read from the document. The version is read only after
     /// identity is proved. Other entries
     /// return `Unreadable(MissingEvidence)` and `None` and use
     /// [`Self::identify_endpoint`] and [`Identified::read_version`].
     pub fn identify_and_read_reply(
         &self,
         key: &EndpointKey,
+        apart: &[Untrusted<String>],
         document: &Untrusted<String>,
     ) -> (ReplyMatch<Identified<'_>>, Option<VersionMatch>) {
         let missing = Unreadable::MissingEvidence;
@@ -1546,14 +1666,24 @@ impl Entry {
         };
         let field_value =
             |field: &str| reply_field(fields, field).map(|value| Untrusted::new(value.to_owned()));
+        let mut apart = apart.iter();
         let Some(replies) = self
             .identity_probes()
             .iter()
-            .map(|probe| field_value(&probe.field))
+            .map(|probe| {
+                if same_request(&self.version, probe) {
+                    field_value(&probe.field)
+                } else {
+                    apart.next().cloned()
+                }
+            })
             .collect::<Option<Vec<_>>>()
         else {
             return (ReplyMatch::Unreadable(missing), None);
         };
+        if apart.next().is_some() {
+            return (ReplyMatch::Unreadable(missing), None);
+        }
         let identity = self.match_endpoint(key, &replies);
         let version = match &identity {
             ReplyMatch::Read(proof) => Some(match field_value(&self.version.call.field) {
@@ -1620,12 +1750,21 @@ impl Entry {
     }
 
     /// Every call this entry makes, as (form, descriptor), for comparing with
-    /// [`READ_ONLY_CALLS`]: the version call, then each probe.
+    /// [`READ_ONLY_CALLS`]: the version call, each version alternative's call,
+    /// then each probe's (a `tls-pin` probe makes none).
     #[must_use]
     pub fn call_descriptors(&self) -> Vec<(&'static str, String)> {
         let mut out: Vec<(&'static str, String)> = Vec::new();
         out.extend(self.version.call.call.iter().map(Call::descriptor));
-        out.extend(self.recognize.probes.iter().map(|p| p.call.descriptor()));
+        for alternative in &self.version.alternatives {
+            out.extend(alternative.call.call.iter().map(Call::descriptor));
+        }
+        out.extend(
+            self.recognize
+                .probes
+                .iter()
+                .filter_map(|p| p.call.as_ref().map(Call::descriptor)),
+        );
         out
     }
 }
@@ -1776,10 +1915,11 @@ fn check_keys(t: &Table, ctx: &str, required: &[&str], optional: &[&str]) -> R<(
 
 /// Every key the catalog format knows. Only these are ever shown in an error or
 /// a path; any other key is outside text and shows as `<key>`.
-const KNOWN_KEYS: [&str; 72] = [
+const KNOWN_KEYS: [&str; 73] = [
     "accept",
     "advisories",
     "aliases",
+    "alternatives",
     "app_id",
     "argv",
     "binaries",
@@ -2537,7 +2677,7 @@ fn call_form(kind: &str) -> &'static str {
     match kind {
         "cli" => "cli",
         "http" | "nip11" => "http",
-        "rpc" => "rpc",
+        "rpc" | "rpc-challenge" => "rpc",
         "grpc" => "grpc",
         _ => "other",
     }
@@ -2550,7 +2690,14 @@ fn all_chars(s: &str, ok: impl Fn(char) -> bool) -> bool {
 /// Checks the structured call keys (`argv`, `run_as`, `method`, `path`, `accept`)
 /// present in `t` for a call of this form, builds the call, and checks that it
 /// is in READ_ONLY_CALLS. Never a shell string. `None` for a source with no call.
-fn parse_call(t: &Table, form: &str, ctx: &str, binaries: &[String]) -> R<Option<Call>> {
+/// A `probe` never posts.
+fn parse_call(
+    t: &Table,
+    form: &str,
+    ctx: &str,
+    binaries: &[String],
+    probe: bool,
+) -> R<Option<Call>> {
     let has = |k: &str| t.contains_key(k);
     let allowed: &[&str] = match form {
         "cli" => &["argv", "run_as"],
@@ -2596,8 +2743,9 @@ fn parse_call(t: &Table, form: &str, ctx: &str, binaries: &[String]) -> R<Option
             }))
         }
         "http" => {
-            if string(t, "method", ctx)? != "GET" {
-                return Err(format!("{ctx}.method must be GET (read-only)"));
+            let method = HttpMethod::from_key(t, "method", ctx)?;
+            if probe && method == HttpMethod::Post {
+                return Err(format!("{ctx}.method must be GET: a probe never posts"));
             }
             let path = string(t, "path", ctx)?;
             let path_ok = path.starts_with('/')
@@ -2625,6 +2773,7 @@ fn parse_call(t: &Table, form: &str, ctx: &str, binaries: &[String]) -> R<Option
                 None
             };
             Some(Call(CallKind::Http {
+                method,
                 path: path.to_string(),
                 accept,
             }))
@@ -2651,6 +2800,17 @@ fn parse_call(t: &Table, form: &str, ctx: &str, binaries: &[String]) -> R<Option
     if let Some(c) = &call {
         let (f, d) = c.descriptor();
         if !READ_ONLY_CALLS.iter().any(|(rf, rd)| *rf == f && *rd == d) {
+            if matches!(
+                c.kind(),
+                CallKind::Http {
+                    method: HttpMethod::Post,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "{ctx}.method POST is only for a call READ_ONLY_CALLS lists with it; every other http call is a GET"
+                ));
+            }
             return Err(format!("{ctx}: the {f} call is not in READ_ONLY_CALLS"));
         }
     }
@@ -3462,6 +3622,60 @@ fn plain_sweep() -> Vec<String> {
 
 // ---------- one entry ----------
 
+/// Is this probe the version call's own request (same kind, method, path and
+/// `accept`, or the same RPC method; the field may differ)? Never for a probe that
+/// makes no call or is sent without the credential.
+fn same_request(version: &Version, probe: &Probe) -> bool {
+    probe.kind.as_str() == version.source.as_str()
+        && probe.call.is_some()
+        && probe.call.as_ref() == version.call.call.as_ref()
+}
+
+/// The identity rules: a product proves what it is before any credential is
+/// sent to it. Errors name the rule only.
+fn check_identity_rules(rec: &Recognize, v: &Version) -> R<()> {
+    // Rule 3 first: a pin probe means something only on the version endpoint,
+    // against the certificate `[version.tls]` names.
+    let pins = rec.probes.iter().filter(|p| p.kind == ProbeKind::TlsPin);
+    for p in pins {
+        let on_endpoint =
+            v.endpoint_port.is_some() && p.port.is_none_or(|x| Some(x) == v.endpoint_port);
+        if v.tls.is_none() || !on_endpoint {
+            return Err(
+                "identity rule 3: tls-pin needs version.tls on the version endpoint".into(),
+            );
+        }
+    }
+    let identity: Vec<&Probe> = rec
+        .probes
+        .iter()
+        .filter(|p| p.port.is_none() || p.port == v.endpoint_port)
+        .collect();
+    let credential = v.credential != "none";
+    let network = matches!(
+        v.source,
+        Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
+    );
+    if credential && network && identity.iter().all(|p| p.needs_credential()) {
+        return Err(
+            "identity rule 1: credentialed entry has no credential-free identity probe on its version endpoint"
+                .into(),
+        );
+    }
+    // NIP-11 is an HTTP GET too, and [version.tls] is never allowed for it, so a
+    // credentialed nip11 source is always refused here.
+    if credential
+        && matches!(v.source, Source::Http | Source::Nip11)
+        && (v.tls.is_none() || !identity.iter().any(|p| p.kind == ProbeKind::TlsPin))
+    {
+        return Err(
+            "identity rule 2: a credential over http needs a pinned certificate (a tls-pin identity probe and version.tls)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn parse_entry(t: &Table, stem: &str) -> R<Entry> {
     check_keys(
         t,
@@ -3538,17 +3752,21 @@ fn parse_entry(t: &Table, stem: &str) -> R<Entry> {
     let upstream = parse_upstream(id, t)?;
     let recognize = parse_recognize(id, t, &upstream, &has_todo)?;
     let version = parse_version(id, t, &upstream, &recognize, &has_todo)?;
+    check_identity_rules(&recognize, &version)?;
     let mut probes = recognize
         .probes
         .iter()
         .enumerate()
         .filter(|(_, probe)| probe.port.is_none() || probe.port == version.endpoint_port);
-    let same_request = |probe: &Probe| {
-        probe.kind.as_str() == version.source.as_str()
-            && Some(&probe.call) == version.call.call.as_ref()
-    };
-    let one_request = probes.clone().any(|(_, probe)| same_request(probe));
-    if one_request && let Some((i, _)) = probes.find(|(_, probe)| !same_request(probe)) {
+    let one_request = probes
+        .clone()
+        .any(|(_, probe)| same_request(&version, probe));
+    // In a one-request entry every other identity probe is the 401 challenge or the
+    // pinned handshake: the caller passes their replies apart from the one document.
+    if one_request
+        && let Some((i, _)) =
+            probes.find(|(_, probe)| !same_request(&version, probe) && !probe.kind.answered_apart())
+    {
         return Err(format!(
             "recognize.probes[{i}] must use the same request as version.call"
         ));
@@ -3773,12 +3991,42 @@ fn parse_recognize(
         check_keys(
             p,
             "recognize.probes",
-            &["kind", "method"],
-            &["path", "accept", "port", "field", "match"],
+            &["kind"],
+            &["method", "path", "accept", "port", "field", "match"],
         )?;
         let kind = ProbeKind::from_key(p, "kind", "recognize.probes")?;
-        let call = parse_call(p, call_form(kind.as_str()), "recognize.probes", &binaries)?
-            .ok_or("recognize.probes: a probe is a call")?;
+        let call = match kind {
+            // The handshake is the probe: there is nothing to call and nothing to read.
+            ProbeKind::TlsPin => {
+                if p.keys().any(|k| k != "kind" && k != "port") {
+                    return Err("recognize.probes: a tls-pin probe takes only kind and port".into());
+                }
+                None
+            }
+            _ => {
+                if kind == ProbeKind::RpcChallenge
+                    && (p.contains_key("path") || p.contains_key("accept"))
+                {
+                    return Err(
+                        "recognize.probes: an rpc-challenge probe takes only kind, method, field, match and port"
+                            .into(),
+                    );
+                }
+                if !p.contains_key("method") {
+                    return Err("missing key `method` in recognize.probes".into());
+                }
+                Some(
+                    parse_call(
+                        p,
+                        call_form(kind.as_str()),
+                        "recognize.probes",
+                        &binaries,
+                        true,
+                    )?
+                    .ok_or("recognize.probes: a probe is a call")?,
+                )
+            }
+        };
         let port = match p.get("port") {
             Some(Value::Integer(n))
                 if port_number(*n).is_some_and(|x| ports.iter().any(|q| q.port == x)) =>
@@ -3794,15 +4042,33 @@ fn parse_recognize(
                 );
             }
         };
-        if !p.contains_key("field") || !p.contains_key("match") {
-            return Err(
-                "recognize.probes: a probe needs both field and match (a probe with no pattern recognises nothing)"
-                    .into(),
-            );
-        }
-        let field = check_field(p, "recognize.probes")?;
-        let matcher = Pattern::new(string(p, "match", "recognize.probes")?)
-            .map_err(|e| format!("recognize.probes.match: {e}"))?;
+        let (field, matcher) = if kind == ProbeKind::TlsPin {
+            // The loader's own field and pattern: the reply is the marker or nothing.
+            let matcher = Pattern::new(&format!("^{TLS_PIN_MARKER}$"))
+                .map_err(|e| format!("recognize.probes.match: {e}"))?;
+            ("tls".to_string(), matcher)
+        } else {
+            if !p.contains_key("field") || !p.contains_key("match") {
+                return Err(
+                    "recognize.probes: a probe needs both field and match (a probe with no pattern recognises nothing)"
+                        .into(),
+                );
+            }
+            let field = if kind == ProbeKind::RpcChallenge {
+                // The 401's header, never a field of a body.
+                if string(p, "field", "recognize.probes")? != CHALLENGE_FIELD {
+                    return Err(format!(
+                        "recognize.probes.field of an rpc-challenge probe must be {CHALLENGE_FIELD}"
+                    ));
+                }
+                CHALLENGE_FIELD.to_string()
+            } else {
+                check_field(p, "recognize.probes")?
+            };
+            let matcher = Pattern::new(string(p, "match", "recognize.probes")?)
+                .map_err(|e| format!("recognize.probes.match: {e}"))?;
+            (field, matcher)
+        };
         probes.push(Probe {
             kind,
             call,
@@ -3839,23 +4105,10 @@ fn parse_version(
             "scheme",
             "examples",
         ],
-        &["channel", "endpoint_port", "tls"],
+        &["channel", "endpoint_port", "tls", "alternatives"],
     )?;
     let source = Source::from_key(v, "source", "version")?;
-    let call_table = table(v, "call", "version")?;
-    check_keys(
-        call_table,
-        "version.call",
-        &["field"],
-        &["argv", "run_as", "method", "path", "accept"],
-    )?;
-    let field = check_field(call_table, "version.call")?;
-    let call = parse_call(
-        call_table,
-        call_form(source.as_str()),
-        "version.call",
-        &rec.binaries,
-    )?;
+    let call = parse_version_call(v, "version", source, rec)?;
     let credential = line(v, "credential", "version")?.to_string();
     no_endpoint_text("version.credential", &credential, true)?;
     let scheme = Scheme::from_key(v, "scheme", "version")?;
@@ -3869,64 +4122,30 @@ fn parse_version(
     } else {
         None
     };
-    // A network source names its port, or the entry says in `todo` that ports are open.
-    let network = matches!(
-        source,
-        Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
-    );
-    let endpoint_port = if network {
-        match v.get("endpoint_port") {
-            Some(Value::Integer(p))
-                if port_number(*p).is_some_and(|x| rec.ports.iter().any(|q| q.port == x)) =>
-            {
-                port_number(*p)
-            }
-            Some(_) => return Err("version.endpoint_port must be one of recognize.ports".into()),
-            None if has_todo("ports:") => None,
-            None => {
-                return Err(
-                    "version.endpoint_port is missing and review.todo has no `ports:` item".into(),
-                );
-            }
-        }
-    } else if v.contains_key("endpoint_port") {
-        return Err("version.endpoint_port is only for network sources".into());
-    } else {
-        None
-    };
-    // A network source needs an identity check on the endpoint its version is read from.
-    if network
-        && !rec
-            .probes
-            .iter()
-            .any(|p| p.port.is_none() || p.port == endpoint_port)
-    {
-        return Err(
-            "version: a network source needs a recognize.probes item on version.endpoint_port, the identity check for the endpoint the version is read from"
-                .into(),
-        );
+    let (endpoint_port, tls) = parse_endpoint(id, v, "version", source, rec, has_todo, None)?;
+    // Alternatives: each checked exactly like the primary source, with the primary's
+    // credential, regex, scheme and examples (so none of those keys is allowed here).
+    let alternative_tables = tables(v, "alternatives", "version")?;
+    if alternative_tables.len() > MAX_ALTERNATIVES {
+        return Err(format!(
+            "version.alternatives has more than {MAX_ALTERNATIVES} items"
+        ));
     }
-    // TLS: a grpc source says where the certificate comes from and the name it must
-    // carry. There is no way to switch verification off: unknown keys fail.
-    let tls = if source == Source::Grpc {
-        let tls = table(v, "tls", "version")?;
-        check_keys(tls, "version.tls", &["cert_source", "server_name"], &[])?;
-        let cert_source = CertSource::from_key(tls, "cert_source", "version.tls")?;
-        let name = line(tls, "server_name", "version.tls")?;
-        no_endpoint_text("version.tls.server_name", name, true)?;
-        // A bare local name: `localhost` or this entry's own id, never a public DNS name.
-        if name != "localhost" && name != id {
-            return Err("version.tls.server_name must be `localhost` or the entry id".into());
-        }
-        Some(Tls {
-            cert_source,
-            server_name: name.to_string(),
-        })
-    } else if v.contains_key("tls") {
-        return Err("version.tls is only for grpc sources".into());
-    } else {
-        None
-    };
+    let mut alternatives = Vec::new();
+    for (i, a) in alternative_tables.into_iter().enumerate() {
+        let ctx = format!("version.alternatives[{i}]");
+        check_keys(a, &ctx, &["source", "call"], &["endpoint_port", "tls"])?;
+        let source = Source::from_key(a, "source", &ctx)?;
+        let call = parse_version_call(a, &ctx, source, rec)?;
+        let (endpoint_port, tls) =
+            parse_endpoint(id, a, &ctx, source, rec, has_todo, Some(endpoint_port))?;
+        alternatives.push(VersionAlternative {
+            source,
+            endpoint_port,
+            call,
+            tls,
+        });
+    }
     let regex = string(v, "regex", "version")?.to_string();
     let mut pattern = Pattern::new_version(&regex)?;
     let example_tables = tables(v, "examples", "version")?;
@@ -4055,10 +4274,115 @@ fn parse_version(
         channel,
         endpoint_port,
         tls,
-        call: VersionCall { field, call },
+        call,
+        alternatives,
         examples,
         pattern,
     })
+}
+
+/// The call table of a version source (`[version.call]`, or `call` of one
+/// `[[version.alternatives]]` item): its keys, its field and its call.
+fn parse_version_call(v: &Table, ctx: &str, source: Source, rec: &Recognize) -> R<VersionCall> {
+    let call_ctx = format!("{ctx}.call");
+    let call_table = table(v, "call", ctx)?;
+    check_keys(
+        call_table,
+        &call_ctx,
+        &["field"],
+        &["argv", "run_as", "method", "path", "accept"],
+    )?;
+    let field = check_field(call_table, &call_ctx)?;
+    let call = parse_call(
+        call_table,
+        call_form(source.as_str()),
+        &call_ctx,
+        &rec.binaries,
+        false,
+    )?;
+    Ok(VersionCall { field, call })
+}
+
+/// Where a version source connects, checked the same way for `[version]` and each
+/// `[[version.alternatives]]` item: its endpoint port, an identity probe on that
+/// port, and its TLS. `probe_default` is the port a probe with no `port` goes to
+/// (the primary `version.endpoint_port`).
+fn parse_endpoint(
+    id: &str,
+    v: &Table,
+    ctx: &str,
+    source: Source,
+    rec: &Recognize,
+    has_todo: &dyn Fn(&str) -> bool,
+    probe_default: Option<Option<u16>>,
+) -> R<(Option<u16>, Option<Tls>)> {
+    // A network source names its port, or the entry says in `todo` that ports are open.
+    let network = matches!(
+        source,
+        Source::Rpc | Source::Grpc | Source::Http | Source::Nip11
+    );
+    let endpoint_port = if network {
+        match v.get("endpoint_port") {
+            Some(Value::Integer(p))
+                if port_number(*p).is_some_and(|x| rec.ports.iter().any(|q| q.port == x)) =>
+            {
+                port_number(*p)
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{ctx}.endpoint_port must be one of recognize.ports"
+                ));
+            }
+            None if has_todo("ports:") => None,
+            None => {
+                return Err(format!(
+                    "{ctx}.endpoint_port is missing and review.todo has no `ports:` item"
+                ));
+            }
+        }
+    } else if v.contains_key("endpoint_port") {
+        return Err(format!("{ctx}.endpoint_port is only for network sources"));
+    } else {
+        None
+    };
+    // A network source needs an identity check on the endpoint its version is read from.
+    let probe_default = probe_default.unwrap_or(endpoint_port);
+    if network
+        && !rec
+            .probes
+            .iter()
+            .any(|p| p.port.or(probe_default) == endpoint_port)
+    {
+        return Err(format!(
+            "{ctx}: a network source needs a recognize.probes item on {ctx}.endpoint_port, the identity check for the endpoint the version is read from"
+        ));
+    }
+    // TLS: a grpc source says where the certificate comes from and the name it must
+    // carry, and an http source may. There is no way to switch verification off:
+    // unknown keys fail.
+    let tls_ctx = format!("{ctx}.tls");
+    let tls = if source == Source::Grpc || (source == Source::Http && v.contains_key("tls")) {
+        let tls = table(v, "tls", ctx)?;
+        check_keys(tls, &tls_ctx, &["cert_source", "server_name"], &[])?;
+        let cert_source = CertSource::from_key(tls, "cert_source", &tls_ctx)?;
+        let name = line(tls, "server_name", &tls_ctx)?;
+        no_endpoint_text(&format!("{tls_ctx}.server_name"), name, true)?;
+        // A bare local name: `localhost` or this entry's own id, never a public DNS name.
+        if name != "localhost" && name != id {
+            return Err(format!(
+                "{tls_ctx}.server_name must be `localhost` or the entry id"
+            ));
+        }
+        Some(Tls {
+            cert_source,
+            server_name: name.to_string(),
+        })
+    } else if v.contains_key("tls") {
+        return Err(format!("{tls_ctx} is only for grpc and http sources"));
+    } else {
+        None
+    };
+    Ok((endpoint_port, tls))
 }
 
 fn check_version_example(pattern: &Pattern, example: &Example, i: usize) -> R<()> {
