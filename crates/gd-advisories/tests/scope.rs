@@ -2636,6 +2636,7 @@ fn allowlist_pinned() {
         SensorId::DockerProxy,
         SensorId::OsRelease,
         SensorId::Systemd,
+        SensorId::EndpointProbe,
     ] {
         assert!(
             !CLEARING_ALLOWLIST.iter().any(|r| r.sensor == sensor),

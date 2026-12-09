@@ -33,6 +33,9 @@ use crate::Untrusted;
 
 /// Bumped on any breaking change to these types; stored with every scan.
 /// 2: a `Live` back end names the scan that read it (`Backend::Live { scan }`).
+/// Also 2: `RunsAs::Endpoint` and `SensorId::EndpointProbe`, added before
+/// anything was stored. Once facts are stored, an added variant bumps this
+/// number too, because a reader that predates it refuses the whole fact.
 pub const FACT_MODEL: u32 = 2;
 
 /// At most this many pieces of evidence per fact; more are dropped.
