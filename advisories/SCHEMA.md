@@ -31,9 +31,46 @@ reviewing and updating the coverage rules and documenting its provenance.
 | `references` | Nonempty array of the corpus's `{type, url}` web references, with `ADVISORY` references first. The Alby Hub entry starts with its `ARTICLE` reference. Supporting references retain their corpus URLs, including the XZ Utils record's HTTP archive link. |
 | `curated_by` | Name of the person or agent who prepared the feed entry for review. |
 | `questions` | One `{fact, question}` object for each corpus condition, including optional conditions, in corpus order. Use the condition's exact `fact` and ask a plain-English question ending in `?`. The order distinguishes repeated facts with different meanings. |
+| `targets` | One object per package the OSV record names, below. |
 | `playbook` | Nonempty array of plain-English steps in the order an operator should take them. Array positions give the step numbers, starting at one for display. |
 
+## Upgrade targets
+
+| Field | Value |
+|---|---|
+| `package` | The OSV package as `<ECOSYSTEM> <name>`, the way a catalog entry's `osv_packages` writes it. |
+| `track` | Coldcard firmware only: the record entry's `model`. Each model and track has its own fixed firmware, so each gets its own target. |
+| `product` | The name the playbook uses for it. |
+| `minimum_fixed` | The smallest release this record names as fixed (a `fixed` event or a `fixed_in` item) from which every later release is fixed too. For an advisory fixed on several release lines, that is the newest line's fix: an older line's fix leaves the newer lines' affected releases above it. |
+| `recommended_target` | The highest release any feed entry names as fixed for the package. No feed entry may still flag it, so following one entry's steps never lands on a release another entry warns about. |
+| `no_target_reason` | Only when both releases are `null`: why the record names no fixed release. |
+
+A step names a target as "Upgrade *product* to *recommended_target* or newer
+(at least *minimum_fixed* fixes this advisory)", without the parenthesis when
+the two are the same release. A version right after "to", "install" or "use",
+or followed by "or newer" or "or later", must be the `recommended_target` of
+the product the step names last before it (with one product, that one), and a
+version right after "at least" must be its `minimum_fixed`. Every version a
+step names comes from the record or the targets. Older lines' fixes may be
+named, but never as the target.
+
+Each package is checked in the version scheme its catalog entry names, with the
+range evaluator in `gd-advisories`. Three reviewed exceptions are pinned in
+that test:
+
+- CVE-2026-117346's entry for 32-bit systems and blocks on FAT32 has no fix.
+  The recommended target must still be affected there, and a step says that
+  upgrading alone does not remove the risk.
+- Coldcard firmware has no catalog scheme and one fix per model and track.
+  Each track's target is that track's own fixed release, compared as text and
+  never across tracks.
+- XZ Utils has no catalog scheme, and its record names no fixed release: the
+  fix is each distribution's own package. Its target is `null` with a
+  `no_target_reason`, and its steps name no version as a target.
+
 The JSON Schema and cross-file checks live in
-[`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs) and run offline.
-Questions and playbooks are operator-facing text. Guard Dog takes no action
-from them.
+[`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs), and the target
+checks in
+[`starter_feed_targets.rs`](../crates/gd-advisories/tests/starter_feed_targets.rs).
+Both run offline. Questions and playbooks are operator-facing text. Guard Dog
+takes no action from them.

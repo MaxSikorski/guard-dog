@@ -27,6 +27,8 @@ The starter feed covers all 23 reviewed corpus records. The in-repo spike d note
 
 Alby Hub is the sole secondary-source exception because the vendor announcement could not be retrieved, so its feed entry sets `primary_source` to `null`, sets `source_quality` to `secondary`, and names The Hacker News report in `secondary_source_reason`.
 
+Every entry names an upgrade target for each package: the highest release any feed entry names as fixed, checked by the range evaluator against every entry, so following one entry's steps never lands on a release another entry still flags. The entry also names the first release that fixes its own advisory on every line.
+
 ### Starter-feed curation checklist
 
 - [ ] Read the primary source and put primary references first. Record any gap in the available evidence.
@@ -34,7 +36,8 @@ Alby Hub is the sole secondary-source exception because the vendor announcement 
 - [ ] Write the conditions that affect applicability or risk in the OSV record. Add a plain-English question for each condition so an operator can resolve unknowns locally.
 - [ ] Explain the severity, name the curator, and write the reason for inclusion in the index. Keep the source-check date tied to the reviewed record.
 - [ ] Write the steps in the order an operator should take them. Where possible, verify the playbook in the regtest or signet lab and record what was exercised.
-- [ ] Have a second person review the sources, ranges, questions and playbook before merging. Run `cargo test --locked -p gd-core --test starter_feed` for the offline schema and cross-file checks.
+- [ ] Name each package's targets as [SCHEMA.md](SCHEMA.md) describes, and phrase the upgrade step around them.
+- [ ] Have a second person review the sources, ranges, questions and playbook before merging. Run `cargo test --locked -p gd-core --test starter_feed` for the offline schema and cross-file checks, and `cargo test --locked -p gd-advisories --test starter_feed_targets` for the upgrade targets.
 
 ## The vendored schema
 

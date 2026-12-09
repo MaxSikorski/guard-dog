@@ -75,10 +75,29 @@ fn feed_schema() -> jsonschema::Validator {
     let text = json!({"type": "string", "pattern": "\\S"});
     let https = json!({"type": "string", "format": "uri", "pattern": "^https://[^/]+"});
     let web_url = json!({"type": "string", "format": "uri", "pattern": "^https?://[^/]+"});
+    // A release as the record writes it: no `v`, no spaces.
+    let version = json!({"type": "string", "pattern": "^[0-9][0-9A-Za-z.+-]*$"});
+    // The release values themselves are checked by `gd-advisories`'s
+    // `starter_feed_targets` test with its range evaluator.
+    let target = json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["package", "product", "minimum_fixed", "recommended_target"],
+        "properties": {
+            "package": {"type": "string", "pattern": "^(GIT|Go|PyPI) [^ ]+$"},
+            "product": text,
+            "track": text,
+            "minimum_fixed": {"anyOf": [version, {"type": "null"}]},
+            "recommended_target": {"anyOf": [version, {"type": "null"}]},
+            "no_target_reason": text
+        },
+        "if": {"properties": {"recommended_target": {"type": "null"}}},
+        "then": {"required": ["no_target_reason"], "properties": {"minimum_fixed": {"type": "null"}}},
+        "else": {"properties": {"minimum_fixed": version, "no_target_reason": false}}
+    });
     document_schema(json!({
         "type": "object", "additionalProperties": false,
         "required": ["id", "primary_source", "source_quality", "severity", "references",
-                     "curated_by", "questions", "playbook"],
+                     "curated_by", "questions", "targets", "playbook"],
         "properties": {
             "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
             "primary_source": {"anyOf": [https, {"type": "null"}]},
@@ -100,6 +119,7 @@ fn feed_schema() -> jsonschema::Validator {
                     "question": {"type": "string", "pattern": "\\S.*\\?$"}
                 }
             }},
+            "targets": {"type": "array", "minItems": 1, "items": target},
             "playbook": {"type": "array", "minItems": 1, "items": text}
         },
         "if": {"properties": {"source_quality": {"const": "secondary"}}},
@@ -276,6 +296,47 @@ fn schema_refuses_unauditable_sources_and_other_invalid_metadata() {
     let mut broken = feed.clone();
     broken["entries"][primary]["severity"]["level"] = json!("unknown");
     assert!(!schema.is_valid(&broken));
+
+    // Targets: present, and either releases or null with a reason, never both.
+    let named = entries
+        .iter()
+        .position(|entry| entry["targets"][0]["recommended_target"].is_string())
+        .unwrap();
+    let unnamed = entries
+        .iter()
+        .position(|entry| entry["targets"][0]["recommended_target"].is_null())
+        .unwrap();
+    let mut broken = feed.clone();
+    broken["entries"][named]
+        .as_object_mut()
+        .unwrap()
+        .remove("targets")
+        .unwrap();
+    assert!(!schema.is_valid(&broken), "missing targets accepted");
+    for (position, field, value) in [
+        (named, "recommended_target", json!(null)),
+        (named, "minimum_fixed", json!(null)),
+        (named, "recommended_target", json!("v1.0.0")),
+        (named, "minimum_fixed", json!("1.0 or later")),
+        (named, "no_target_reason", json!("No fix.")),
+        (named, "package", json!("crates.io gd-core")),
+        (unnamed, "minimum_fixed", json!("5.6.2")),
+        (unnamed, "no_target_reason", json!(null)),
+    ] {
+        let mut broken = feed.clone();
+        broken["entries"][position]["targets"][0][field] = value;
+        assert!(!schema.is_valid(&broken), "{field} accepted");
+    }
+    let mut broken = feed.clone();
+    broken["entries"][unnamed]["targets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("no_target_reason")
+        .unwrap();
+    assert!(
+        !schema.is_valid(&broken),
+        "a target with no release and no reason accepted"
+    );
 
     let mut index = load_index();
     let schema = index_schema();
