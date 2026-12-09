@@ -1461,7 +1461,10 @@ fn setup_rows_refuse_a_malformed_service() {
     assert_eq!(as_written.subject, svc("bitcoin-core"));
     for edit in [
         &(|r: &mut toml::Table| {
-            r.insert("service".into(), toml::Value::Array(vec!["bitcoin-core".into()]));
+            r.insert(
+                "service".into(),
+                toml::Value::Array(vec!["bitcoin-core".into()]),
+            );
         }) as &dyn Fn(&mut toml::Table),
         &|r: &mut toml::Table| {
             r.insert("subject".into(), toml::Value::Integer(7));
