@@ -45,6 +45,7 @@ mod fix;
 mod presence;
 
 pub use fix::{VerifiedFix, fix_for_subject};
+pub(crate) use presence::instances_in_scope;
 pub use presence::{presence, rc_evidence};
 
 // ------------------------------------------------------------ the allowlist
@@ -879,6 +880,8 @@ pub struct Record {
     reviewed_id: Option<String>,
     rows: Vec<Row>,
     refused_file: bool,
+    /// A test-local new record marked history-bound (`NewRecord::history_bound`).
+    history_bound: bool,
 }
 
 /// The source and the reviewed id only: never record text.
@@ -899,8 +902,8 @@ pub struct NewRecord<'a> {
     /// The bytes its rows come from; the record's own bytes when `None`.
     pub reviewed: Option<&'a [u8]>,
     /// Asks for a history-bound record: refused unless the record's conditions
-    /// hold the reviewed seed-history key. The history gate that reads the mark
-    /// arrives with the verdict (M8a); R7 reads no history.
+    /// hold the reviewed seed-history key. The history gate reads the mark with
+    /// `HISTORY_BOUND`.
     pub history_bound: bool,
 }
 
@@ -927,6 +930,7 @@ impl Record {
             reviewed_id: None,
             rows: Vec::new(),
             refused_file: false,
+            history_bound: false,
         })
     }
 
@@ -947,6 +951,7 @@ impl Record {
             reviewed_id: Some(expected.to_string()),
             rows,
             refused_file: false,
+            history_bound: false,
         })
     }
 
@@ -969,6 +974,7 @@ impl Record {
             reviewed_id: Some(expected.to_string()),
             rows: rows.to_vec(),
             refused_file: true,
+            history_bound: false,
         })
     }
 
@@ -996,7 +1002,9 @@ impl Record {
         new: NewRecord,
     ) -> Result<Record, Refusal> {
         let (expected, rows) = new_record_rows(bytes, &new).ok_or_else(test_refusal)?;
-        Record::corpus(bytes, &expected, rows)
+        let mut record = Record::corpus(bytes, &expected, rows)?;
+        record.history_bound = new.history_bound;
+        Ok(record)
     }
 
     /// The parsed advisory, as the file says.
@@ -1018,6 +1026,33 @@ impl Record {
     /// replaced by the reviewed ones for a corpus record.
     pub(crate) fn evaluated(&self) -> &Advisory {
         &self.evaluated
+    }
+
+    /// The reviewed rows this record is read against: the `REVIEWED_FIELDS`
+    /// slice of a corpus record, the rows of a test-local new record's own
+    /// bytes, none for `External`. Every view of the conditions reads these.
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// Test accessor: whether the record is damaged (design section 6.2's
+    /// `record_damaged`), so a judge can assert it without a finding.
+    #[doc(hidden)]
+    pub fn __test_only_damaged(&self, products: &Products) -> bool {
+        record_damaged(self, products)
+    }
+
+    /// Test accessor: whether the record as a whole is uncertain (binding rule
+    /// 4's `record_uncertain`, the verdict's `uncertain` input), so a test-side
+    /// copy of the verdict fold can be given the same input.
+    #[doc(hidden)]
+    pub fn __test_only_uncertain(&self, products: &Products) -> bool {
+        record_uncertain(self, products)
+    }
+
+    /// Whether a test-local new record was marked history-bound.
+    pub(crate) fn history_bound(&self) -> bool {
+        self.history_bound
     }
 
     /// Whether the file differs from its reviewed rows.
@@ -1124,7 +1159,18 @@ impl Intake {
     #[doc(hidden)]
     pub fn __test_only_parse_as_new_corpus_record(bytes: &[u8], new: NewRecord) -> Intake {
         match new_record_rows(bytes, &new) {
-            Some((expected, rows)) => Self::corpus_with_rows(bytes, &expected, rows),
+            Some((expected, rows)) => {
+                let mut intake = Self::corpus_with_rows(bytes, &expected, rows);
+                match &mut intake.inner {
+                    IntakeInner::Parsed(record)
+                    | IntakeInner::Refused {
+                        reviewed: Some(record),
+                        ..
+                    } => record.history_bound = new.history_bound,
+                    IntakeInner::Refused { reviewed: None, .. } => {}
+                }
+                intake
+            }
             None => Intake {
                 inner: IntakeInner::Refused {
                     refusal: test_refusal(),
@@ -1204,6 +1250,63 @@ fn curation_missing(record: &Record) -> bool {
     // expose_untrusted: read only for `is_empty()`; never printed or stored.
     record.source == Source::GuardDogCorpus
         && record.advisory.extensions.expose_untrusted().is_empty()
+}
+
+/// The top-level non-object case the curation predicates share: an
+/// unreadable (`null` or non-object) `database_specific`, or a corpus record
+/// with none at all.
+fn database_specific_unreadable(record: &Record) -> bool {
+    curation_missing(record)
+        || record.advisory.gaps.iter().any(|g| {
+            g.kind == GapKind::UnreadableField
+                && g.at.is_empty()
+                && gap_named(g, "database_specific")
+        })
+}
+
+/// Whether gap `g` names the reviewed key `key`.
+fn gap_named(g: &crate::osv::Gap, key: &str) -> bool {
+    // expose_untrusted: exact match against reviewed literals; never printed or stored.
+    g.name
+        .as_ref()
+        .is_some_and(|n| n.expose_untrusted().as_str() == key)
+}
+
+/// Whether Guard Dog's curation could not be read: an unreadable `guard_dog`
+/// or anything under it, or the top-level non-object case. This also catches
+/// an unreadable `playbook`, `source_checked` or `conditions_format`; the
+/// record's conditions then read as one `Unreadable` call, which is noisy but
+/// fails safe.
+pub(crate) fn curation_unreadable(record: &Record) -> bool {
+    database_specific_unreadable(record)
+        || record.advisory.gaps.iter().any(|g| {
+            g.kind == GapKind::UnreadableField
+                && ((g.at == "database_specific" && gap_named(g, "guard_dog"))
+                    || g.at.starts_with("database_specific.guard_dog"))
+        })
+}
+
+/// Whether the vendor's withheld mark could not be read: an unreadable
+/// `details_withheld_by_vendor`, or the top-level non-object case.
+pub(crate) fn withheld_unreadable(record: &Record) -> bool {
+    database_specific_unreadable(record)
+        || record.advisory.gaps.iter().any(|g| {
+            g.kind == GapKind::UnreadableField
+                && g.at == "database_specific"
+                && gap_named(g, "details_withheld_by_vendor")
+        })
+}
+
+/// Binding rule 4 for deliveries (design section 6.2): whether anything Guard
+/// Dog needs from the record could not be read as reviewed: record-wide
+/// uncertainty, unreadable curation, any structural fault in a corpus record's
+/// conditions (the one shape reader `read_condition_shapes` decides it), or an
+/// unreadable withheld mark. Damage never makes a delivery quieter.
+pub(crate) fn record_damaged(record: &Record, products: &Products) -> bool {
+    record_uncertain(record, products)
+        || curation_unreadable(record)
+        || crate::condition::read_condition_shapes(record).damaged
+        || withheld_unreadable(record)
 }
 
 /// Binding rule 4: whether the record as a whole is uncertain, so no answer
@@ -1443,7 +1546,7 @@ pub enum AnswerSubject {
 
 impl AnswerSubject {
     /// The product the subject is about, if any.
-    fn product(&self) -> Option<&CatalogId> {
+    pub(crate) fn product(&self) -> Option<&CatalogId> {
         match self {
             Self::Instance(i) => Some(&i.catalog),
             Self::Package { product, .. } | Self::Platform(product) | Self::Product(product) => {
@@ -1602,6 +1705,10 @@ impl Located {
     /// Set when a fork or bundler instance stands in for the product.
     pub fn via(&self) -> Option<&Component> {
         self.via.as_ref()
+    }
+    /// The state facts that made it present.
+    pub(crate) fn present_by(&self) -> &[DecidingFact] {
+        &self.present_by
     }
 }
 
@@ -1941,27 +2048,43 @@ pub(crate) fn evaluate(
     })
 }
 
-/// Three values. AND: any False is False, else any Unknown is Unknown, else True.
+/// Three values: whether a condition (or a scope) holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tri {
+pub enum Tri {
+    /// It holds.
     True,
+    /// It does not hold, and a witness says so.
     False,
+    /// Guard Dog can't tell.
     Unknown,
 }
 
 impl Tri {
-    fn and(self, other: Tri) -> Tri {
+    /// AND: any False is False, else any Unknown is Unknown, else True (an
+    /// empty AND is True; every rule states its non-empty requirement itself).
+    pub fn and(self, other: Tri) -> Tri {
         match (self, other) {
             (Tri::False, _) | (_, Tri::False) => Tri::False,
             (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
             _ => Tri::True,
         }
     }
-    fn or(self, other: Tri) -> Tri {
+
+    /// OR: any True is True, else any Unknown is Unknown, else False.
+    pub fn or(self, other: Tri) -> Tri {
         match (self, other) {
             (Tri::True, _) | (_, Tri::True) => Tri::True,
             (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
             _ => Tri::False,
+        }
+    }
+
+    /// Judge B's condition label: `met`, `not-met` or `unknown`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tri::True => "met",
+            Tri::False => "not-met",
+            Tri::Unknown => "unknown",
         }
     }
 }
@@ -2000,7 +2123,7 @@ fn host_word_sizes(setup: &Setup, size: gd_core::WordSize) -> Vec<DecidingFact> 
 
 /// The word-size half: True when any host fact reads `flag` (any source: it
 /// flags); False only with a `WordSize` witness of the other size.
-fn word_size(
+pub(crate) fn word_size(
     setup: &Setup,
     flag: gd_core::WordSize,
 ) -> (Tri, Vec<DecidingFact>, Vec<DecidingFact>) {
@@ -2036,7 +2159,7 @@ fn word_size(
 /// The FAT32 half: True when any block-storage fact reads FAT32 (any subject,
 /// any source); False only with a `BlockStorage` witness of a recognised other
 /// file system bound to the item.
-fn fat32(
+pub(crate) fn fat32(
     setup: &Setup,
     instance: Option<&InstanceRef>,
 ) -> (Tri, Vec<DecidingFact>, Vec<DecidingFact>) {
@@ -2138,7 +2261,7 @@ fn reviewed_scope_text(entry: &AffectedEntry) -> bool {
 
 // ------------------------------------------------------------ questions
 
-fn name_of<'a>(products: &'a Products, id: &CatalogId) -> &'a str {
+pub(crate) fn name_of<'a>(products: &'a Products, id: &CatalogId) -> &'a str {
     products.get(id).map_or("this product", |p| p.name.as_str())
 }
 
@@ -2187,55 +2310,7 @@ pub(crate) fn question_for(
         EntryOutcome::RecordUncertain => format!(
             "Guard Dog could not read all of this advisory. Is {pname} installed here, and which version?"
         ),
-        EntryOutcome::PresenceUnknown(gap) => {
-            let kind = p.and_then(|id| products.get(id)).map(|p| p.kind);
-            match gap {
-                PresenceGap::NotChecked => match kind {
-                    Some(ProductKind::Package) => format!(
-                        "Is {pname} installed where these services run, or on the host itself, and which version?"
-                    ),
-                    Some(ProductKind::Platform) => format!(
-                        "Guard Dog did not check which system the host itself runs. Is this host running {pname}, and which version?"
-                    ),
-                    Some(ProductKind::Device) => format!(
-                        "Guard Dog does not look for hardware devices. Do you use a {pname} with this setup?"
-                    ),
-                    _ => format!("Is {pname} running here? Guard Dog did not check for it."),
-                },
-                PresenceGap::Unidentified => format!(
-                    "Something answered on a port {pname} uses but did not identify itself. Is it {pname}, and which version?"
-                ),
-                PresenceGap::IncompleteCoverage => format!(
-                    "Guard Dog could not look everywhere {pname} might be. Is it here, and which version?"
-                ),
-                PresenceGap::Conflict => match subject {
-                    AnswerSubject::Package { inside, product } => format!(
-                        "Guard Dog got conflicting readings of {} inside {}. Which version, if any, is installed in that container?",
-                        package_label(products, product),
-                        name_of(products, &inside.catalog)
-                    ),
-                    _ => format!(
-                        "Guard Dog got conflicting answers about {pname}. Is it running here, and which version?"
-                    ),
-                },
-                PresenceGap::NoPermission
-                | PresenceGap::NoReply
-                | PresenceGap::Unparsable
-                | PresenceGap::NotSupportedHere => {
-                    format!("Is {pname} running here? Guard Dog could not tell.")
-                }
-                PresenceGap::HostUnchecked => format!(
-                    "Guard Dog did not check the host itself for {pname}. Which {pname} version, if any, is installed on the host?"
-                ),
-                PresenceGap::ComponentUnchecked { component } => {
-                    let cname = name_of(products, component);
-                    let pname = name(product);
-                    format!(
-                        "{cname} can contain {pname}, and Guard Dog could not check whether {cname} is here. Is it running here, and which version?"
-                    )
-                }
-            }
-        }
+        EntryOutcome::PresenceUnknown(gap) => presence_question(products, subject, product, gap),
         EntryOutcome::ScopeUnknown { model: true } => {
             String::from("This advisory applies only to some hardware models. Which model is it?")
         }
@@ -2263,6 +2338,67 @@ pub(crate) fn question_for(
             contain_question(products, bundled, bundle, shown_component)
         }
     })
+}
+
+/// The fixed-template question for an item whose presence is unknown: the
+/// answer's `subject`, for the entry's `product`, with `gap`.
+pub(crate) fn presence_question(
+    products: &Products,
+    subject: &AnswerSubject,
+    product: Option<&CatalogId>,
+    gap: &PresenceGap,
+) -> String {
+    let name =
+        |id: Option<&CatalogId>| id.map_or("the software it names", |id| name_of(products, id));
+    let p = product.or(subject.product());
+    let pname = name(p);
+    let kind = p.and_then(|id| products.get(id)).map(|p| p.kind);
+    match gap {
+        PresenceGap::NotChecked => match kind {
+            Some(ProductKind::Package) => format!(
+                "Is {pname} installed where these services run, or on the host itself, and which version?"
+            ),
+            Some(ProductKind::Platform) => format!(
+                "Guard Dog did not check which system the host itself runs. Is this host running {pname}, and which version?"
+            ),
+            Some(ProductKind::Device) => format!(
+                "Guard Dog does not look for hardware devices. Do you use a {pname} with this setup?"
+            ),
+            _ => format!("Is {pname} running here? Guard Dog did not check for it."),
+        },
+        PresenceGap::Unidentified => format!(
+            "Something answered on a port {pname} uses but did not identify itself. Is it {pname}, and which version?"
+        ),
+        PresenceGap::IncompleteCoverage => format!(
+            "Guard Dog could not look everywhere {pname} might be. Is it here, and which version?"
+        ),
+        PresenceGap::Conflict => match subject {
+            AnswerSubject::Package { inside, product } => format!(
+                "Guard Dog got conflicting readings of {} inside {}. Which version, if any, is installed in that container?",
+                package_label(products, product),
+                name_of(products, &inside.catalog)
+            ),
+            _ => format!(
+                "Guard Dog got conflicting answers about {pname}. Is it running here, and which version?"
+            ),
+        },
+        PresenceGap::NoPermission
+        | PresenceGap::NoReply
+        | PresenceGap::Unparsable
+        | PresenceGap::NotSupportedHere => {
+            format!("Is {pname} running here? Guard Dog could not tell.")
+        }
+        PresenceGap::HostUnchecked => format!(
+            "Guard Dog did not check the host itself for {pname}. Which {pname} version, if any, is installed on the host?"
+        ),
+        PresenceGap::ComponentUnchecked { component } => {
+            let cname = name_of(products, component);
+            let pname = name(product);
+            format!(
+                "{cname} can contain {pname}, and Guard Dog could not check whether {cname} is here. Is it running here, and which version?"
+            )
+        }
+    }
 }
 
 fn contain_question(
@@ -2440,21 +2576,27 @@ impl Draft {
 /// Every affected entry's answers for this setup: the one entry point the
 /// scanner uses. Answers are read-only.
 pub fn version_answers(setup: &Setup, products: &Products, record: &Record) -> Vec<EntryAnswer> {
-    let ctx = Ctx::new(setup, products, record);
+    version_answers_in(&Ctx::new(setup, products, record))
+}
+
+/// [`version_answers`] in a pass that already has its context: the verdict
+/// shares one per pair with the conditions, so presence is computed once.
+pub(crate) fn version_answers_in(ctx: &Ctx) -> Vec<EntryAnswer> {
+    let record = ctx.record;
     let evaluated = record.evaluated();
     let mut answers: Vec<EntryAnswer> = Vec::new();
     if evaluated.affected.is_empty() {
         answers.push(
             Draft::new(0, None, AnswerSubject::Entry, EntryOutcome::PackageUnmapped).finish(
-                &ctx,
+                ctx,
                 evaluated,
                 EntryReading::Reviewed,
             ),
         );
     }
     for (e, entry) in evaluated.affected.iter().enumerate() {
-        for draft in entry_drafts(&ctx, evaluated, e, entry) {
-            answers.push(draft.finish(&ctx, evaluated, EntryReading::Reviewed));
+        for draft in entry_drafts(ctx, evaluated, e, entry) {
+            answers.push(draft.finish(ctx, evaluated, EntryReading::Reviewed));
         }
     }
     if record.pins_differ() {
@@ -2467,9 +2609,9 @@ pub fn version_answers(setup: &Setup, products: &Products, record: &Record) -> V
             .map(|a| a.subject.clone())
             .collect();
         for (e, entry) in parsed.affected.iter().enumerate() {
-            for draft in entry_drafts(&ctx, parsed, e, entry) {
+            for draft in entry_drafts(ctx, parsed, e, entry) {
                 if fold_of(&draft.outcome) == Fold::In && flagged.insert(draft.subject.clone()) {
-                    answers.push(draft.finish(&ctx, parsed, EntryReading::File));
+                    answers.push(draft.finish(ctx, parsed, EntryReading::File));
                 }
             }
         }

@@ -6,7 +6,10 @@
 //! files, no clock, no subprocess, no AI. Range evaluation ([`evaluate_entry`]) and the
 //! SemVer, Go tag, Bitcoin Core, channel, CalVer, git-describe and PEP 440
 //! schemes are here; the product dispatch ([`version_answers`], [`pair_version`])
-//! is the one entry point the scanner uses; no public function accepts an
+//! is the one entry point the scanner uses, the conditions of Guard Dog's own
+//! advisories are read in three values ([`evaluate_conditions`]), and the
+//! verdict says affected, possibly affected or not affected, per subject and
+//! for the pair ([`match_pair`], [`verdicts`]); no public function accepts an
 //! outcome.
 //!
 //! Outcomes are read-only: nothing outside this crate can build one, edit one,
@@ -81,13 +84,65 @@
 //! ```
 //!
 //! ```compile_fail
+//! // A condition call can't be built with a literal.
+//! let c = gd_advisories::ConditionCall { index: 0 };
+//! ```
+//!
+//! ```compile_fail
+//! // A condition report's verdict can't be assigned.
+//! fn edit(mut r: gd_advisories::ConditionReport) { r.required = gd_advisories::Tri::True; }
+//! ```
+//!
+//! ```compile_fail
+//! // A condition call's value can't be assigned.
+//! fn edit(mut c: gd_advisories::ConditionCall) { c.value = gd_advisories::Tri::False; }
+//! ```
+//!
+//! ```compile_fail
+//! // The verdict fold is crate-private.
+//! let _ = gd_advisories::combine;
+//! ```
+//!
+//! ```compile_fail
+//! // A fold result can't be built with a literal.
+//! let c = gd_advisories::Combined { result: gd_advisories::Verdict::NotAffected };
+//! ```
+//!
+//! ```compile_fail
+//! // A fold result's verdict can't be assigned.
+//! fn edit(mut c: gd_advisories::Combined) { c.result = gd_advisories::Verdict::NotAffected; }
+//! ```
+//!
+//! ```compile_fail
+//! // A history gate can't be built with a literal.
+//! let h = gd_advisories::HistoryGate { state: todo!() };
+//! ```
+//!
+//! ```compile_fail
+//! // A subject verdict can't be built with a literal.
+//! let v = gd_advisories::SubjectVerdict { cleared_by: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! // A pair verdict can't be built with a literal.
+//! let v = gd_advisories::PairVerdict { questions: Vec::new() };
+//! ```
+//!
+//! ```compile_fail
+//! // A pair verdict's result can't be assigned.
+//! fn edit(mut v: gd_advisories::PairVerdict) { v.result = gd_advisories::Verdict::NotAffected; }
+//! ```
+//!
+//! ```compile_fail
 //! // A borrowed scan is not a scan.
 //! let id = gd_core::SetupId::parse("lab-regtest").unwrap();
 //! let scan = gd_core::Scan::begin(id);
 //! let a = gd_advisories::Setup::for_scan(&scan, Vec::new());
 //! ```
 
+mod condition;
 pub mod corpus;
+mod matcher;
 mod osv;
 mod package;
 mod pins;
@@ -95,6 +150,14 @@ mod range;
 mod scope;
 mod version;
 
+pub use condition::{
+    CONDITION_NAMES, ConditionCall, ConditionName, ConditionReport, ConditionScope, SUBJECTS,
+    SubjectRow, condition_setting, evaluate_conditions, setting_key,
+};
+pub use matcher::{
+    Combined, HISTORY_BOUND, HistoryGate, PairVerdict, SubjectVerdict, Verdict, WITHHELD_BY_VENDOR,
+    history_gate, match_pair, verdicts, withheld,
+};
 pub use osv::{
     Advisory, AdvisoryId, AffectedEntry, Curation, Event, Gap, GapKind, MAX_AFFECTED, MAX_DEPTH,
     MAX_GAPS, MAX_RANGES_AND_EVENTS, MAX_RECORD_BYTES, MAX_VERSION_BYTES, MAX_VERSIONS, OsvError,
@@ -107,8 +170,9 @@ pub use scope::{
     AllowRow, AnswerSubject, CLEARING_ALLOWLIST, ClearingClaim, Component, DecidingFact,
     EntryAnswer, EntryFix, EntryOutcome, FactRef, FixAdvice, FixVersion, GATE_FIELDS, Intake,
     Located, NewRecord, PairVersion, PresenceGap, Product, ProductKind, ProductPresence, Products,
-    Record, SchemeChoice, ScopeError, Setup, UncorroboratedReason, VerifiedFix, display_shaped,
-    fix_for_subject, may_clear, pair_version, presence, rc_evidence, version_answers,
+    Record, SchemeChoice, ScopeError, Setup, Tri, UncorroboratedReason, VerifiedFix,
+    display_shaped, fix_for_subject, may_clear, pair_version, presence, rc_evidence,
+    version_answers,
 };
 pub use version::{
     BitcoinCore, Calver, Candidate, Channel, ChannelScheme, ChannelVersion, ClnVersion, Commit,

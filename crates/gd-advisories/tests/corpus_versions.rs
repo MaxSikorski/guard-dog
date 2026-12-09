@@ -21,7 +21,7 @@ use gd_advisories::{
     AnswerSubject, EntryAnswer, EntryOutcome, PresenceGap, Products, Record, Setup,
     UncorroboratedReason, VersionEvidence, pair_version, version_answers,
 };
-use gd_core::{Claim, Fact, Observed, SensorId, ServiceState, setup_view};
+use gd_core::{Claim, Fact, Observed, SensorId, ServiceState};
 use proptest::prelude::*;
 
 // ------------------------------------------------------------ Judge B
@@ -280,103 +280,6 @@ fn judged() -> Vec<Judged> {
     out
 }
 
-/// Whether any decision's consulted facts disagree: two seen values that differ
-/// or a recorded disagreement on one subject's version, state, package, chain,
-/// storage or setting; a seen platform or word size that differs; an absence
-/// beside a fact that says the instance answered; or a disagreement note.
-fn has_disagreement(s: &Setup) -> bool {
-    fn seen<T: serde::Serialize>(o: &Observed<T>) -> Option<String> {
-        match o {
-            Observed::Seen(v) => Some(serde_json::to_string(v).unwrap()),
-            Observed::Unknown(_) => None,
-        }
-    }
-    fn conflict<T>(o: &Observed<T>) -> bool {
-        matches!(o, Observed::Unknown(u) if u.reason.records_disagreement())
-    }
-    let facts = s.facts();
-    let mut values: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut put = |kind: &str, at: String, value: Option<String>| {
-        if let Some(v) = value {
-            values.entry((kind.to_string(), at)).or_default().insert(v);
-        }
-    };
-    let mut recorded = false;
-    for f in facts {
-        let at = serde_json::to_string(&f.subject).unwrap();
-        match &f.claim {
-            Claim::Service { state, version, .. } => {
-                recorded |= conflict(state) || conflict(version);
-                put("version", at.clone(), seen(version));
-                let state = match state {
-                    Observed::Seen(ServiceState::NotFound(_)) => Some("not-found".to_string()),
-                    other => seen(other),
-                };
-                put("state", at, state);
-            }
-            Claim::Package {
-                product,
-                presence,
-                version,
-            } => {
-                recorded |= conflict(presence) || conflict(version);
-                let at = format!("{at}/{}", product.as_str());
-                let presence = match presence {
-                    Observed::Seen(gd_core::Presence::Absent(_)) => Some("absent".to_string()),
-                    other => seen(other),
-                };
-                put("presence", at.clone(), presence);
-                put("package-version", at, seen(version));
-            }
-            Claim::Chain(c) => {
-                recorded |= conflict(c);
-                put("chain", at, seen(c));
-            }
-            Claim::BlockStorage(b) => {
-                recorded |= conflict(b);
-                put("storage", at, seen(b));
-            }
-            Claim::Setting { key, value } => {
-                recorded |= conflict(value);
-                put("setting", format!("{at}/{}", key.as_str()), seen(value));
-            }
-            Claim::Platform { id, version } => {
-                recorded |= conflict(version);
-                put("platform", String::new(), Some(id.as_str().to_string()));
-                put("platform-version", id.as_str().to_string(), seen(version));
-            }
-            Claim::Host { arch, .. } => {
-                recorded |= conflict(arch);
-                let size = match arch {
-                    Observed::Seen(a) => Some(format!("{:?}", a.word_size())),
-                    Observed::Unknown(_) => None,
-                };
-                put("word", String::new(), size);
-            }
-            Claim::BlindSpot { what, .. } => recorded |= what.records_disagreement(),
-            _ => {}
-        }
-    }
-    let differ = values.values().any(|v| v.len() > 1);
-    // An absence beside a fact on the same instance that says it answered.
-    let absence_blocked = facts.iter().any(|f| {
-        matches!(
-            &f.claim,
-            Claim::Service {
-                state: Observed::Seen(ServiceState::NotFound(_)),
-                ..
-            }
-        ) && facts
-            .iter()
-            .any(|g| g.subject == f.subject && !g.claim.compatible_with_absence())
-    });
-    let view_note = setup_view(facts)
-        .blind_spots
-        .iter()
-        .any(|b| b.what.records_disagreement());
-    recorded || differ || absence_blocked || view_note
-}
-
 const DISAGREEING: [&str; 3] = ["K3", "K3b", "K6"];
 
 fn short(name: &str) -> &str {
@@ -462,20 +365,6 @@ fn stays_flagged(_before: &str, after: &str, _pin: Option<&str>) -> bool {
 
 // ------------------------------------------------------------ monotonicity
 
-/// Every single loss of sight of one fact, and every group drop.
-fn losses(facts: &[Fact]) -> Vec<(String, Vec<Fact>)> {
-    let mut out = Vec::new();
-    for i in 0..facts.len() {
-        for (k, blur) in blurs(facts, i).iter().enumerate() {
-            out.push((format!("fact {i} blur {k}"), apply(facts, i, blur)));
-        }
-    }
-    for (g, group) in drop_groups(facts).iter().enumerate() {
-        out.push((format!("group {g}"), apply_drop(facts, group)));
-    }
-    out
-}
-
 #[test]
 fn version_unknown_never_moves_toward_clear() {
     let mut failures = Vec::new();
@@ -542,34 +431,6 @@ fn drops_keep_what_a_single_loss_keeps() {
     }
 }
 
-fn config() -> ProptestConfig {
-    ProptestConfig {
-        cases: 1024,
-        failure_persistence: None,
-        rng_algorithm: proptest::test_runner::RngAlgorithm::ChaCha,
-        rng_seed: proptest::test_runner::RngSeed::Fixed(0x0000_0000_2026_1117),
-        ..ProptestConfig::default()
-    }
-}
-
-/// Applies a random subset of losses, one fact at a time, to a judged setup.
-fn random_loss(facts: &[Fact], picks: &[(usize, usize)]) -> Vec<Fact> {
-    let mut out = facts.to_vec();
-    for (i, k) in picks {
-        if out.is_empty() {
-            break;
-        }
-        let i = i % out.len();
-        let options = blurs(&out, i);
-        if options.is_empty() {
-            continue;
-        }
-        let blur = &options[k % options.len()];
-        out = apply(&out, i, blur);
-    }
-    out
-}
-
 fn random_run(seed: Option<u64>) {
     let judged = judged();
     let open: Vec<(usize, BTreeMap<String, String>)> = judged
@@ -578,7 +439,7 @@ fn random_run(seed: Option<u64>) {
         .filter(|(_, j)| !DISAGREEING.contains(&short(&j.name)))
         .map(|(i, j)| (i, j.labels(j.facts.clone())))
         .collect();
-    let mut cfg = config();
+    let mut cfg = random_config();
     if let Some(s) = seed {
         cfg.rng_seed = proptest::test_runner::RngSeed::Fixed(s);
     }
