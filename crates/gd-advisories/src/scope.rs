@@ -3156,3 +3156,7 @@ mod fix_reader {
         );
     }
 }
+
+/// The stage and allowlist-row mutants (design R7, Appendix K.1 and K.2).
+#[cfg(test)]
+mod mutants;

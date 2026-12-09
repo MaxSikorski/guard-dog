@@ -100,3 +100,8 @@ pub use version::{
     CoreVersion, Described, GitDescribe, GoTag, Pep440, Pep440Version, RcEvidence, SemVer,
     SemVerVersion, TagVersion, VersionError, VersionScheme, evaluate_channel_entry,
 };
+
+// The stage mutants (`scope::mutants`, unit tests only) read the Judge B
+// fixture through the integration tests' own reader, which names this crate.
+#[cfg(test)]
+extern crate self as gd_advisories;
