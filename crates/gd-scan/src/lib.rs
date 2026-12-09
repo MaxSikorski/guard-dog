@@ -16,6 +16,7 @@ pub mod lnd;
 pub mod lnd_rest;
 /// Builds and sends private alerts for the scan findings.
 pub mod notify;
+pub mod preflight;
 /// Renders a plain-English scan report.
 pub mod report;
 

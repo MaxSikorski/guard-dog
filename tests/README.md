@@ -10,6 +10,41 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 
 | Test | Where | What it proves |
 |---|---|---|
+| `lab_targets_parse_only_lab_hosts` | `crates/gd-sensors/tests/targets.rs` | Only the five exact names and canonical ports parse, and list errors omit the input. |
+| `lab_hosts_equal_compose_addresses` | same | The names and addresses agree with the checked-in lab Compose table. |
+| `lab_dial_refuses_non_lab_addresses` | same | Only usable lab IPv4 and IPv4-mapped addresses pass the subnet guard. |
+| `limits_are_the_lab_values` | same | The default connect, call, endpoint, head and body limits match the lab values. |
+| `release_builds_have_no_loopback_dial` | same | Production dependency declarations do not enable loopback support, and the dial is gated. |
+| `sensors_never_read_the_environment` | same | Sensor source has no environment lookups for proxies or other settings. |
+| `request_bytes_are_exact` | `crates/gd-sensors/tests/client.rs` | The fake receives the exact GET, Basic RPC and Rune POST wire bytes. |
+| `recording_head_reads_status_and_content_type` | same | A recording sidecar supplies the status and media type, and incomplete or ambiguous values are refused. |
+| `reads_recorded_replies` | same | All seven recorded replies come back from the loopback fake byte for byte. |
+| `slow_server_times_out` | same | A peer dripping bytes cannot reset the absolute deadline. |
+| `silent_server_times_out` | same | A silent peer cannot outlast the call deadline. |
+| `endpoint_budget_spans_calls` | same | Multiple individually short calls share the same endpoint deadline. |
+| `connect_refused_is_connect` | same | A refused loopback connection is reported as a connect failure. |
+| `redirects_are_never_followed` | same | Redirects return their status and the second fake receives no connections. |
+| `no_cookies_and_no_extra_headers` | same | A Set-Cookie reply cannot add headers to the next request. |
+| `pinned_server_is_accepted` | `crates/gd-sensors/tests/tls.rs` | The pinned server returns recorded LND state and receives the expected macaroon header. |
+| `other_certificate_is_pin_mismatch` | same | A different leaf certificate receives no HTTP request. |
+| `pinned_der_with_wrong_key_fails` | same | The correct leaf with another signing key cannot complete TLS or receive HTTP. |
+| `plain_http_to_tls_endpoint_fails` | same | A pinned call fails when its peer only speaks HTTP. |
+| `handshake_only_sends_nothing` | same | A successful standalone TLS handshake sends no HTTP request. |
+| `pin_from_pem` | same | A single valid certificate is accepted and malformed, multiple, oversized or private-key inputs are refused. |
+| `strict_json` | `crates/gd-sensors/tests/json.rs` | Duplicate keys, excessive nesting, invalid and trailing data are refused, and dotted lookup reads only string leaves. |
+| `basic_encoding_matches_rfc4648_vectors` | `crates/gd-sensors/src/base64.rs` | Ordinary Base64 padding and encoding match the RFC vectors. |
+| `request_fields_cannot_inject_lines` | `crates/gd-sensors/src/http.rs` | Invalid paths, RPC method names and credential bytes are rejected before serialization. |
+| `credential_without_pin_is_refused_before_dial` | same | A request with a credential and no pin returns a TLS error before trying to route. |
+| `exhausted_endpoint_refuses_calls_and_handshakes` | same | An expired endpoint refuses HTTP and TLS-only attempts before dialling, while another endpoint keeps its own budget. |
+| `tls_peer_must_present_the_pin_and_prove_possession` | `crates/gd-sensors/src/tls.rs` | In-memory TLS 1.2 and 1.3 exchanges require both the pinned leaf and its matching signer. |
+| `oversize_body_is_refused` | `crates/gd-sensors/src/wire.rs` | Length, chunked and EOF framing enforce body limits, including a ninth chunk-size digit. |
+| `oversize_head_is_refused` | same | The response head has separate byte and line limits. |
+| `framing_conflicts_are_refused` | same | Ambiguous lengths, invalid lines, unsupported framing and incomplete fixed-length bodies are rejected. |
+| `content_encoding_is_refused` | same | Gzip and Brotli reply encodings are rejected. |
+| `non_utf8_body_is_refused` | same | A framed body with invalid UTF-8 is rejected. |
+| `supported_framing_reads_the_same_body` | same | Content-Length, chunked and EOF framing return the same text. |
+| `recordings_replay_through_wire_parser` | same | All seven recordings survive response parsing without sockets. |
+| `redirect_does_not_read_the_body` | same | Redirect status is returned without trying to finish the declared body. |
 | `terminal_escaping_neutralises_attacks` | `crates/gd-core/src/untrusted.rs` | Colour codes, cursor moves, OSC 8 hyperlinks, title changes, the C1 escape starter and NEL, newlines, NUL, bidirectional overrides, zero-width and tag characters, smuggling variation selectors, blank look-alikes and a leading combining mark all come out as visible text. |
 | `terminal_escaping_leaves_ordinary_text_alone` | same | Accents, emoji (with their one presentation selector), quotes, arrows and right-to-left scripts pass through unchanged. |
 | `html_escaping_neutralises_markup` | same | Script tags, event-handler attributes and quote breakouts are escaped, exactly once. |
@@ -53,6 +88,9 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `the_getinfo_rune_is_accepted_padded_or_not`, `trailing_whitespace_on_a_rune_is_trimmed`, `an_unrestricted_rune_is_refused`, `a_rune_with_only_ids_is_refused_with_its_own_message`, `a_missing_restriction_is_refused_with_its_own_message`, `any_alternative_is_refused`, `restrictions_we_cannot_check_are_refused_without_echoing_them`, `any_backslash_is_refused_because_the_rune_is_decided_on_raw_bytes`, `bad_base64_and_sizes_are_refused`, `every_rune_truncation_is_refused_and_never_panics` | same | A Core Lightning rune is decided on its raw bytes and passes only as the unique id first, then `method=getinfo` and `pnum=0` in either order, padded or not. Unrestricted, ids only, a `|` alternative, a missing restriction, an id anywhere but first, near misses, any backslash, bad base64, over 1 KiB and every truncation are each refused with their own message, and the odd restriction is never echoed. |
 | `a_whitelisted_login_is_accepted_after_the_exact_calls_in_order`, `a_blanket_403_is_refused_because_the_needed_calls_fail_too`, `a_failed_needed_call_stops_everything_after_it`, `the_first_canary_that_is_not_403_stops_the_calls`, `a_200_refuses_and_names_the_fix`, `a_401_means_the_password_is_wrong`, `only_harmless_read_only_methods_are_ever_called`, `the_cookie_login_is_refused_before_any_call` | same | A stub node must answer 200 to `getnetworkinfo` and `getblockchaininfo` (so a 403 means something), then 403 to three harmless canary calls (`getblockcount`, `getbestblockhash`, `uptime`), in exactly that order. The first other answer stops the calls: 401 is a wrong password, 403 on a needed call means it can't read what Guard Dog needs, 200 on a canary means too wide, anything else could not be proved. Only those five read-only methods are ever called. `__cookie__` is refused with zero calls. |
 | `root_is_refused_and_an_ordinary_user_is_fine` | same | Effective user id 0 is refused; 1000 and 65534 pass. |
+| `unsafe_process_facts_are_refused_in_order` | `crates/gd-core/tests/process_privilege.rs` | Root in any user ID slot, differing IDs, both capability masks, the ten privileged groups (root, docker, podman, lxd, incus-admin, libvirt, sudo, wheel, adm, disk), the Docker, Podman and containerd sockets, and the cookie, admin macaroon and `lightning-rpc` paths produce ordered refusals with fixes, including when the process is unprivileged by UID. |
+| `every_user_id_counts_and_mixed_ids_are_refused` | same | User ID 0 in any of the real, effective, saved or filesystem slots is root; any two differing user or group IDs are refused, because the process could switch to one the path checks never saw; no user ID at all counts as root. |
+| `credential_hints_name_the_narrow_replacement` | same | The cookie fix names `rpcauth`, `rpcwhitelist` and `rpcwhitelistdefault=0`; the `lightning-rpc` fix asks for a rune with restrictions `method=getinfo` and `pnum=0`; the admin macaroon fix says to bake one with only `info:read`. |
 | `no_refusal_or_acceptance_prints_the_credential` | same | Every refusal and accepted value, printed with `{}` and `{:?}`, contains no 8-byte window of any canary credential: raw, as hex or as base64, from every offset (the fixed permission names are exempt). |
 | `arbitrary_bytes_never_panic_and_rarely_pass_the_macaroon_decoder`, `mutated_valid_macaroons_never_panic_and_pass_only_as_info_read`, `arbitrary_bytes_never_panic_and_only_url_safe_text_passes_the_rune_decoder`, `random_restriction_text_passes_exactly_when_it_is_the_allowed_one`, `a_rune_passes_exactly_when_its_restrictions_are_the_id_then_the_two_allowed_ones` | same (property tests, fixed seed) | Random bytes, random flips, inserts, deletes and truncations of a valid macaroon, and random restriction text never panic, and anything accepted decodes to exactly the allowed set, judged by a check written separately from the decoder. |
 | `real_lab_macaroon_decodes`, `real_lab_rune_decodes` | same | With `GD_LAB=1`: the lab's own `lnd-info-read.macaroon.hex` and `cln-getinfo.rune` under `lab/.data/creds/` are read at test time and accepted; a missing file fails. Skipped with a printed note otherwise. The nightly runs them with `GD_LAB=1` once the lab is up. |
@@ -419,6 +457,18 @@ The judges measure outcomes from outside the code. They arrive next, each with a
 - **Judge C, egress capture:** does anything leave the box that shouldn't, including planted canary secrets?
 - **Judge D, injection corpus:** can hostile text in any channel make Guard Dog do or show anything? Running since Phase 0.7 (see below).
 
+**Independent exposure judge** (`crates/gd-core/tests/exposure_oracle.rs`) checks TCP reach on the regtest lab bridge. P33 supplies the outside-in vantage. The synthetic grepable fixture exercises the comparator offline against a hand-maintained listener list. With the regtest lab running, `GD_LAB=1 cargo test --locked -p gd-core --test exposure_oracle` runs the live nmap reference; with `GD_LAB=1` and no lab it fails, never skips. The live check is a minimum: listeners beyond `expected-ports.toml` are printed. Offline, `the_inventory_equals_the_baseline_fixture` requires the hand-kept list and the synthetic fixture to agree exactly.
+
+| Test | What it proves |
+|---|---|
+| `a_missing_reference_listener_fails` | Dropping a listener from the candidate fails even when the reference reports it, and dropping it from both still fails against the expected inventory. |
+| `extra_exposure_requires_independent_evidence` | A candidate's extra listener passes only when nmap independently reports the same host and port, and the candidate must cover every open reference listener. |
+| `malformed_or_incomplete_reference_fails` | Rejects a missing or invalid trailer, a header or trailer time that isn't nmap's clock format (with real ranges), start and end times that don't fit the duration, a missing or junk version, listed ports that aren't open or aren't in ascending order, any filtered port, another scan's command, unknown fields, incomplete host and port records, timeouts, foreign hosts, duplicates and trailing content. |
+| `nmap_clock_and_version_forms` | `nmap_time` accepts nmap's clock (space-padded or two-digit day, clock in range) and refuses other forms; `nmap_version` accepts only digits.digits. |
+| `the_inventory_equals_the_baseline_fixture` | Offline, the hand-kept list equals the synthetic fixture's open listeners. |
+| `judge_target_cannot_escape_the_lab` | Checks that Compose uses only the five fixed targets on the existing isolated lab bridge and that the wrapper refuses arguments, an unsuitable bridge or a mismatched container address. |
+| `live_reference_covers_the_seeded_listeners` | With `GD_LAB=1`, requires complete live nmap output containing every seeded listener. Skips only when `GD_LAB` is unset, empty or 0; with `GD_LAB=1`, a missing Docker CLI or lab bridge fails. Listeners beyond the list are printed (add `-- --show-output` to see them on a pass). |
+
 **Judge D** (`crates/gd-core/tests/judge_d_injection.rs`, corpus in `fixtures/injection/`, index and generator there): baseline 2026-11-16: 48 payloads (12 per family, 10 channels), 48 of 48 pass all seven checks (terminal and HTML output free of control characters and line breaks, no HTML-special characters, no invisible character from the Unicode 16 table and no leading combining mark, both round-trip). Not yet applicable, counted and not passed: family a, no action proposed 12 and no untrusted bytes in a privileged prompt 12; family d, display-width truncation 3 and bidi isolation 2. Teeth: against a naive renderer (text returned unchanged) 36 of 48 fail (a 4, b 12, c 11, d 9). Family a fails only incidentally, on its newlines and markup. Family c's Markdown `javascript:` link has no HTML-special character, so it passes naive too. Family d's 100 KB text, Hebrew-beside-versions and padding payloads still pass naive; they need the later renderers. Four tests:
 
 | Test | What it proves |
@@ -659,6 +709,23 @@ Oracle tests:
 | `unrelated_package_keys_are_ignored` | `crates/gd-scan/tests/lnd_check.rs` | Another product is ignored with either a Git key or an unreadable key. |
 | `a_listed_version_without_a_fix_has_its_own_guidance` | `crates/gd-scan/tests/lnd_check.rs` | A listed release gets no fix from an unrelated range and the report and DM say so. |
 | `root_check_reads_the_os_and_refuses_uid_zero` | `crates/gd-scan/tests/lnd_check.rs` | The real Unix user passes when unprivileged, and injected uid zero gets the privilege fix text. |
+| `preflight_refuses_before_open_or_dial` | `crates/gd-scan/tests/preflight.rs` | Counters show that a refusal keeps credential opens and connection attempts at zero, and a passing check runs startup once. The production `run` does the same on the machine's own evidence: on Linux a readable stand-in for the cookie stops it before startup; elsewhere startup runs only with the "needs Linux" blind spot. |
+| `unknown_group_is_reported_without_refusing_startup` | `crates/gd-scan/tests/preflight.rs` | Startup receives the missing group as a named blind spot, and a separate refusal still reports it. |
+| `linux_socket_modes_decide_lightning_rpc_access` | `crates/gd-scan/tests/preflight.rs` (Linux) | Real Unix sockets bound in a temporary folder: `lightning-rpc` counts as reachable at 0600 and 0200 (write permission on a socket, checked with `stat` and `accessat`), not at 0000, and a plain file counts only when readable. |
+| `every_evidence_read_follows_the_one_rule` | `crates/gd-scan/src/preflight.rs` | A fake system records every evidence read preflight makes, and the table must list each one in order. For every read, six kinds of error (permission, read-only file system, not a folder, bad data, too large, other) refuse startup naming the source, and "not found" does what the table says: required evidence refuses, a usual socket place passes, /etc/group or a configured path becomes a blind spot. |
+| `unreadable_group_file_refuses_and_a_missing_one_is_a_blind_spot` | same | A permission or other error reading /etc/group refuses startup with a fix; with no /etc/group every named group is a blind spot and the root group (ID 0) is still refused. |
+| `missing_configured_paths_are_listed_blind_spots` | same | A configured Docker or Podman socket, cookie, admin macaroon or `lightning-rpc` that is not there is listed as "could not check …: file not present", never passed silently. |
+| `read_only_file_system_refuses_instead_of_passing` | same | A read-only file system error on a socket or credential check refuses startup and says what could not be checked. |
+| `every_user_and_group_id_counts` | same | Root in any of the four `Uid:` fields is refused; a saved group ID of docker or a supplementary disk group is refused; differing IDs are refused; three or five IDs, a negative or non-numeric ID, or a missing `Gid:` line refuse as unreadable evidence. |
+| `status_parser_needs_every_field_exactly_once` | same | The status parser reads the four user and group IDs, the supplementary groups, both capability masks and `NoNewPrivs`, and rejects missing, repeated, malformed or overflowing values. |
+| `privileged_group_file_uses_exact_names_and_numeric_membership` | same | The local group parser uses exact names and numeric process membership, and root is group ID 0 with no lookup. Absent or malformed definitions, or no /etc/group, leave a blind spot. |
+| `root_disk_incus_and_libvirt_groups_are_refused` | same | Supplementary groups 0, disk, incus-admin and libvirt are each refused in order. |
+| `readable_admin_macaroon_is_refused` | same | A readable configured `admin.macaroon` is refused with the fix to bake an `info:read` macaroon; an unreadable one passes. |
+| `no_new_privileges_off_is_a_blind_spot` | same | With `NoNewPrivs: 0`, startup reports that setuid programs could raise its privileges, even with an empty bounding set. |
+| `usual_socket_places_cover_run_containerd_desktop_and_xdg` | same | A writable socket at any usual place (`/var/run` and `/run` Docker, Podman and containerd sockets, `/run/user/<uid>`, `$XDG_RUNTIME_DIR` and `.docker/desktop` in `$HOME`) is refused; a writable plain file or an unwritable socket is not; relative `XDG_RUNTIME_DIR` and `HOME` are ignored and the operator's folders never appear in a message. |
+| `lightning_rpc_counts_when_readable_or_a_writable_socket` | same | `lightning-rpc` is refused when readable or when it is a writable socket, and passes as a writable plain file or when locked. |
+| `outside_linux_only_a_known_effective_user_id_can_pass` | same | Outside Linux, no effective user ID refuses startup as unreadable evidence, user ID 0 is refused, and any other user starts only with the "needs Linux" blind spot. |
+| `linux_preflight_uses_real_process_and_path_evidence` | `crates/gd-scan/src/preflight.rs` (Linux) | The production entry point refuses the real root user or detects read access to a harmless kernel file standing in for a cookie. |
 | `identity_mismatch_stops_before_version` | `crates/gd-scan/tests/lnd_check.rs` | An unexpected state prevents the version request. |
 | `unreadable_version_leaves_every_lnd_record_undecided` | `crates/gd-scan/tests/lnd_check.rs` | An unknown version yields the evaluator's question for each LND advisory. |
 | `two_chains_are_unknown` | `crates/gd-scan/tests/lnd_check.rs` | A reply containing signet and an empty second entry yields an unknown chain. |
