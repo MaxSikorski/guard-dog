@@ -1485,7 +1485,7 @@ impl Call<'_, '_, '_> {
         let name = self.parsed.name;
         match name {
             N::ServiceRunning => return self.service_running(scope),
-            N::PackageInstalled => return self.package_installed(),
+            N::PackageInstalled => return self.package_installed(scope),
             N::SeedGeneratedOnFirmwareInRange => return self.seed_history(),
             N::Unreadable => return ask(GENERIC.to_string()),
             _ => {}
@@ -1601,7 +1601,7 @@ impl Call<'_, '_, '_> {
 
     fn setting(&self, key: &SettingId, b: Bound) -> Outcome {
         let setup = self.setup();
-        let consults = |f: &Fact| self.consults(b, &f.subject) && setting_reading(f, key).is_some();
+        let consults = |f: &Fact| self.consults(b, &f.subject);
         let on = facts_where(setup, ClearingClaim::Setting, |f| {
             consults(f) && enabled(f, key)
         });
@@ -1683,7 +1683,7 @@ impl Call<'_, '_, '_> {
             self.v.witnesses(
                 ClearingClaim::Chain,
                 setup,
-                |f| b.consults(&f.subject) && matches!(f.claim, Claim::Chain(_)),
+                |f| b.consults(&f.subject),
                 |f| !matches!(b, Bound::Nothing) && b.consults(&f.subject),
                 |f| match &f.claim {
                     Claim::Chain(c) => Some(reading(c)),
@@ -1857,13 +1857,31 @@ impl Call<'_, '_, '_> {
         ask(self.running_question())
     }
 
-    fn package_installed(&self) -> Outcome {
+    fn package_installed(&self, scope: ConditionScope) -> Outcome {
         let row = self.row();
         let Some(id) = row.and_then(|r| CatalogId::parse(r.slug).ok()) else {
             return ask(GENERIC.to_string());
         };
         let presence = self.ctx.presence(&id);
-        if !presence.present().is_empty() {
+        let container = match scope {
+            ConditionScope::Subject(
+                AnswerSubject::Instance(r) | AnswerSubject::Package { inside: r, .. },
+            ) => Some(r),
+            ConditionScope::Subject(_) | ConditionScope::Setup => None,
+        };
+        if let Some(r) = container {
+            let own: Vec<&[DecidingFact]> = presence
+                .present()
+                .iter()
+                .filter(
+                    |l| matches!(l.subject(), AnswerSubject::Package { inside, .. } if inside == r),
+                )
+                .map(Located::present_by)
+                .collect();
+            if !own.is_empty() {
+                return holds(merged(&own));
+            }
+        } else if !presence.present().is_empty() {
             return holds(presence.present_by().to_vec());
         }
         if presence.proved_absent() {

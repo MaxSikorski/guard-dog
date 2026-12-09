@@ -658,6 +658,13 @@ impl<'a> Bound<'a> {
             Bound::SetupOnly | Bound::Nothing => *s == Subject::Setup,
         }
     }
+    /// The selector a bound call hands `clearing_witnesses`: every fact on a
+    /// consulted subject, whatever its claim (the call's reader picks the
+    /// claim), so a disagreement note on any consulted subject is read even
+    /// where that subject holds no fact of the claim (section 2.1, step 1).
+    fn consults_fact(self, f: &Fact) -> bool {
+        self.consults(&f.subject)
+    }
     /// Whether a fact on `s` may be a witness.
     fn binds(self, s: &Subject) -> bool {
         !matches!(self, Bound::Nothing) && self.consults(s)
@@ -821,7 +828,7 @@ impl Call<'_, '_> {
         let name = self.parsed.name;
         match name {
             N::ServiceRunning => return self.service_running(scope),
-            N::PackageInstalled => return self.package_installed(),
+            N::PackageInstalled => return self.package_installed(scope),
             N::SeedGeneratedOnFirmwareInRange => return self.seed_history(),
             N::Unreadable => return Outcome::ask(GENERIC.to_string()),
             _ => {}
@@ -915,9 +922,8 @@ impl Call<'_, '_> {
     /// absent where its row allows it.
     fn setting(&self, key: &SettingId, b: Bound) -> Outcome {
         let setup = self.setup();
-        let consults = |f: &Fact| b.consults(&f.subject) && setting_reading(f, key).is_some();
         let on = facts_where(setup, ClearingClaim::Setting, |f| {
-            consults(f) && enabled(f, key)
+            b.consults_fact(f) && enabled(f, key)
         });
         let absent = self.absent_by();
         if !on.is_empty() {
@@ -933,7 +939,7 @@ impl Call<'_, '_> {
         match clearing_witnesses(
             ClearingClaim::Setting,
             setup,
-            consults,
+            |f| b.consults_fact(f),
             |f| b.binds(&f.subject),
             |f| setting_reading(f, key),
             |v| *v == SettingValue::Disabled,
@@ -996,7 +1002,7 @@ impl Call<'_, '_> {
             clearing_witnesses(
                 ClearingClaim::Chain,
                 setup,
-                |f| b.consults(&f.subject) && matches!(f.claim, Claim::Chain(_)),
+                |f| b.consults_fact(f),
                 |f| b.binds(&f.subject),
                 |f| match &f.claim {
                     Claim::Chain(c) => Some(reading(c)),
@@ -1165,17 +1171,40 @@ impl Call<'_, '_> {
         Outcome::ask(self.running_question())
     }
 
-    /// `package_installed`: True when the package is installed anywhere it was
-    /// looked for. Its False arm (the package proved absent) is unreachable
-    /// until a host package claim exists (design section 7): nothing examines
-    /// the host, so a package is never proved absent.
-    fn package_installed(&self) -> Outcome {
+    /// `package_installed`: True when the package is installed where the call
+    /// looks. A subject with a container (an instance, or a package inside
+    /// one) looks only in that container, whose own package facts are the
+    /// only ones that speak for its files (section 5.2: `Package { inside: r }`
+    /// reads as `Instance(r)`; section 2.2); the setup-wide report and the
+    /// subjects with no container look at every present item. Its False arm
+    /// (the package proved absent) is unreachable until a host package claim
+    /// exists (design section 7): nothing examines the host, so a package is
+    /// never proved absent.
+    fn package_installed(&self, scope: ConditionScope) -> Outcome {
         let row = self.row();
         let Some(id) = row.and_then(|r| CatalogId::parse(r.slug).ok()) else {
             return Outcome::ask(GENERIC.to_string());
         };
         let presence = self.ctx.presence(&id);
-        if !presence.present().is_empty() {
+        let container = match scope {
+            ConditionScope::Subject(
+                AnswerSubject::Instance(r) | AnswerSubject::Package { inside: r, .. },
+            ) => Some(r),
+            ConditionScope::Subject(_) | ConditionScope::Setup => None,
+        };
+        if let Some(r) = container {
+            let own: Vec<&[DecidingFact]> = presence
+                .present()
+                .iter()
+                .filter(
+                    |l| matches!(l.subject(), AnswerSubject::Package { inside, .. } if inside == r),
+                )
+                .map(Located::present_by)
+                .collect();
+            if !own.is_empty() {
+                return Outcome::holds(merged(&own));
+            }
+        } else if !presence.present().is_empty() {
             return Outcome::holds(presence.present_by().to_vec());
         }
         if presence.proved_absent() {

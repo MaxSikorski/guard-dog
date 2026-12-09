@@ -2601,17 +2601,18 @@ fn partial_readings_and_disagreement_notes_block() {
     };
     // LX: a partial xz reading inside Lightning Terminal (a seen version, an
     // unknown presence) keeps it in the search beside its recorded absence.
-    // CVE-2024-3094 on LX: the design's hand derivation says it stays
-    // possibly affected with version `in-range`, but its own section 5.2 rule
-    // makes `package_installed` True when a present item is `Installed`, and
-    // the 5.6.1 reading inside Lightning Terminal is one; in range with a True
-    // condition is affected (step 3). Pinned as the written rules give it:
-    // louder, never quieter (noted for the reviewers).
+    // CVE-2024-3094 on LX stays possibly affected with version `in-range`, as
+    // the design derives it by hand: the 5.6.1 reading flags Lightning
+    // Terminal's container, but that container's own package reading is not
+    // `Installed`, and a subject's `package_installed` reads only its own
+    // container (section 5.2: `Package { inside: r }` reads as `Instance(r)`),
+    // so the other containers' xz never makes it affected (Astra M2 r1). The
+    // setup-wide condition stays `met`.
     let mut lx_pins = lnd_open();
     lx_pins.push(VerdictPin {
         version: Some(IN),
         condition: Some(MET),
-        ..pin(XZ, AFFECTED)
+        ..pin(XZ, POSSIBLY)
     });
     let lx = lab_regtest_form(
         "LX",
@@ -2700,12 +2701,23 @@ fn partial_readings_and_disagreement_notes_block() {
         )
         .contains(&unchecked)
     );
-    assert!(
-        pair(&lx, XZ)
-            .subjects()
-            .iter()
-            .any(|s| s.subject() == &lit_xz)
-    );
+    // Lightning Terminal's container is in range, and its own call is
+    // Unknown; the containers with an installed reading keep theirs True.
+    let xz = pair(&lx, XZ);
+    let lit_verdict = subject_of(&xz, &lit_xz);
+    assert_eq!(lit_verdict.version(), PairVersion::InRange);
+    assert_eq!(lit_verdict.conditions().required(), Tri::Unknown);
+    assert_eq!(lit_verdict.combined().result(), Verdict::PossiblyAffected);
+    for container in ["bitcoin-core", "core-lightning", "nutshell"] {
+        let s = subject_of(
+            &xz,
+            &AnswerSubject::Package {
+                inside: inst(container, ""),
+                product: cid("xz-utils"),
+            },
+        );
+        assert_eq!(s.conditions().required(), Tri::True, "{container}");
+    }
     assert!(answers_for(&pair(&lx, TAPD), &lit).contains(&gap(PresenceGap::Conflict)));
     // LM: lnd's own version can't clear past the note.
     assert!(
@@ -2749,6 +2761,52 @@ fn partial_readings_and_disagreement_notes_block() {
     assert_eq!(
         asked,
         "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?"
+    );
+}
+
+/// lab-old-synthetic with its synthetic regtest statement moved onto lnd's
+/// instance, and a methods-disagree note on `Setup` in the chain area (Astra
+/// M1 r1): the DNS advisory's chain call consults `Setup`, so the note blocks
+/// lnd's own regtest and the pair asks the chain question; without the note
+/// lnd's regtest clears it.
+fn chain_on_lnd(note: bool) -> Vec<Fact> {
+    use gd_core::{Area, BlindSpotKind, HintId};
+    let mut facts = base_facts(OLD);
+    let i = facts
+        .iter()
+        .position(|f| f.subject == Subject::Setup && matches!(f.claim, Claim::Chain(_)))
+        .unwrap();
+    facts[i].subject = svc("lnd");
+    if note {
+        facts.push(fact(
+            Subject::Setup,
+            Claim::BlindSpot {
+                area: Area::Chain,
+                what: BlindSpotKind::MethodsDisagree,
+                hint: HintId::parse("methods-disagree").unwrap(),
+            },
+            fixture_src(OLD),
+        ));
+    }
+    facts
+}
+
+#[test]
+fn setup_wide_chain_notes_reach_the_verdict() {
+    let p = judge_b_products();
+    let chain = "Which chain is this node on: main, testnet3, testnet4, signet or regtest?";
+    let v = match_pair(&setup(OLD, chain_on_lnd(true)), &p, &record(DNS));
+    contract(&v);
+    assert_eq!(labels_of(&v), (POSSIBLY.into(), IN.into(), UNKNOWN.into()));
+    assert!(
+        v.questions().iter().any(|q| q == chain),
+        "the chain question is not asked"
+    );
+    let v = match_pair(&setup(OLD, chain_on_lnd(false)), &p, &record(DNS));
+    contract(&v);
+    assert_eq!(
+        labels_of(&v),
+        (NOT_AFFECTED.into(), IN.into(), NOT_MET.into())
     );
 }
 

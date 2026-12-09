@@ -23,8 +23,9 @@ use gd_advisories::{
     setting_key,
 };
 use gd_core::{
-    Arch, Chain, Claim, Fact, FsKind, Method, Observed, OutsideText, Proto, Reach, SensorId,
-    ServiceState, SettingId, SettingValue, Source as FactSource, Subject,
+    Arch, Area, BlindSpotKind, Chain, Claim, Fact, FsKind, HintId, Method, Observed, OutsideText,
+    Proto, Reach, SensorId, ServiceState, SettingId, SettingValue, Source as FactSource, Subject,
+    UnknownReason as FactUnknown,
 };
 use serde_json::{Value, json};
 
@@ -35,6 +36,7 @@ const GENERIC: &str =
     "This advisory has a condition Guard Dog can't check yet. Does it apply to this setup?";
 const HISTORY: &str = "Was any wallet seed used in this setup created on a Coldcard Mk2, Mk3, Mk4, Mk5 or Q with affected firmware, at any time, even if that device is gone?";
 const INTERCEPTOR: &str = "Does any program use LND's invoice HTLC interceptor here (tapd, Lightning Terminal or any other HtlcModifier client)?";
+const CHAIN: &str = "Which chain is this node on: main, testnet3, testnet4, signet or regtest?";
 
 fn products() -> Products {
     judge_b_products()
@@ -927,6 +929,65 @@ fn cond_chain() {
     is(&c, Tri::Unknown);
 }
 
+/// A methods-disagree note on any subject a chain call consults blocks its
+/// clearance (design section 2.1, step 1: the subject and the subject of
+/// every consulted fact; section 2.2: an instance's chain call consults its
+/// own facts and the setup-wide ones), even when no chain fact sits on that
+/// subject: a setup-wide note beside lnd's own regtest (Astra M1 r1, the class
+/// of R7's storage case).
+#[test]
+fn chain_notes_on_every_consulted_subject_block() {
+    let lnd = instance("lnd");
+    let scope = ConditionScope::Subject(&lnd);
+    let note = |on: Subject, area: Area, what: BlindSpotKind| {
+        ff(
+            on,
+            Claim::BlindSpot {
+                area,
+                what,
+                hint: HintId::parse("methods-disagree").unwrap(),
+            },
+        )
+    };
+    let with = |extra: Vec<Fact>| {
+        let mut facts = vec![run("lnd"), chain(svc("lnd"), Chain::Regtest)];
+        facts.extend(extra);
+        unit(facts)
+    };
+    // lnd's own regtest clears alone.
+    let s = with(vec![]);
+    is(&call(&s, DNS, 2, scope), Tri::False);
+    is(&call(&s, DNS, 2, ConditionScope::Setup), Tri::False);
+    // A setup-wide note in the chain area blocks it, for the subject and setup-wide.
+    let s = with(vec![note(
+        Subject::Setup,
+        Area::Chain,
+        BlindSpotKind::MethodsDisagree,
+    )]);
+    for scope in [scope, ConditionScope::Setup] {
+        let c = call(&s, DNS, 2, scope);
+        is(&c, Tri::Unknown);
+        assert_eq!(c.question(), Some(CHAIN));
+    }
+    // A note on another instance, in another area, or of a kind that records
+    // no disagreement leaves the clearance.
+    for n in [
+        note(
+            svc("bitcoin-core"),
+            Area::Chain,
+            BlindSpotKind::MethodsDisagree,
+        ),
+        note(
+            Subject::Setup,
+            Area::Services,
+            BlindSpotKind::MethodsDisagree,
+        ),
+        note(Subject::Setup, Area::Chain, BlindSpotKind::NoReply),
+    ] {
+        is(&call(&with(vec![n]), DNS, 2, scope), Tri::False);
+    }
+}
+
 #[test]
 fn cond_package_installed() {
     let scope = ConditionScope::Setup;
@@ -956,6 +1017,58 @@ fn cond_package_installed() {
     let c = call(&unit(none), XZ, 0, scope);
     is(&c, Tri::Unknown);
     assert_eq!(c.question(), Some(question));
+}
+
+/// A subject with a container reads only that container's own package facts
+/// (design section 5.2: `Package { inside: r }` reads as `Instance(r)`, only
+/// facts on `Service(r)`; section 2.2: a package fact speaks for its own
+/// container's files only): lnd's installed xz never makes the call True for
+/// Bitcoin Core's container, where only a partial reading exists (Astra M2 r1,
+/// the LX case). The setup-wide report and the subjects with no container
+/// still read every present item.
+#[test]
+fn package_installed_reads_the_subjects_own_container() {
+    let question = "Which xz-utils or liblzma version, if any, is installed where these services run, or on the host?";
+    let mut facts = all_absent_but(&["lnd", "bitcoin-core"]);
+    facts.push(run("lnd"));
+    facts.push(run("bitcoin-core"));
+    facts.push(ff(
+        svc("lnd"),
+        package_claim("xz-utils", "5.4.1", "a listing"),
+    ));
+    facts.push(ff(
+        svc("bitcoin-core"),
+        Claim::Package {
+            product: cid("xz-utils"),
+            presence: unknown(FactUnknown::NotChecked),
+            version: Observed::Seen(v("5.6.1")),
+        },
+    ));
+    let s = unit(facts);
+    let package = |catalog: &str| AnswerSubject::Package {
+        inside: inst(catalog, ""),
+        product: cid("xz-utils"),
+    };
+    let lnd_xz = package("lnd");
+    let lnd_installed = call(&s, XZ, 0, ConditionScope::Subject(&lnd_xz));
+    is(&lnd_installed, Tri::True);
+    let xz_product = AnswerSubject::Product(cid("xz-utils"));
+    for scope in [ConditionScope::Setup, ConditionScope::Subject(&xz_product)] {
+        is(&call(&s, XZ, 0, scope), Tri::True);
+    }
+    let core_xz = package("bitcoin-core");
+    let core = instance("bitcoin-core");
+    for subject in [&core_xz, &core] {
+        let c = call(&s, XZ, 0, ConditionScope::Subject(subject));
+        is(&c, Tri::Unknown);
+        assert_eq!(c.question(), Some(question));
+    }
+    // What makes lnd's container True is its own present reading.
+    assert_eq!(
+        refs(&lnd_installed),
+        index_of(&s, |f| f.subject == svc("lnd")
+            && matches!(f.claim, Claim::Package { .. }))
+    );
 }
 
 #[test]
