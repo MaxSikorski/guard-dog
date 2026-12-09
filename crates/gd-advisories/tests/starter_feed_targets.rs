@@ -17,6 +17,13 @@
 //! packages have no catalog scheme and are reviewed exceptions: Coldcard
 //! firmware (one fix per model and track, checked by identity, never across
 //! tracks) and XZ Utils (the record names no fixed release).
+//!
+//! A product whose catalog entry `bundles` others ships its own copies of
+//! them. Where a feed entry flags a bundled package, no reviewed record names
+//! which of its versions a release ships, so the evaluator cannot clear any
+//! release of the product: its target has no `recommended_target`, keeps the
+//! `minimum_fixed` its record names, and a step says plainly that no clean
+//! release is known yet.
 
 // Test-only crate: helper functions build data and check it, and a panic there
 // is a failed check (clippy.toml exempts only `#[test]` functions).
@@ -67,6 +74,12 @@ const DNS: &str = "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic"
 const TAPD: &str = "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled";
 const COLDCARD: &str = "x_coinkite-2026-07-coldcard-weak-seed-entropy";
 const CLN: &str = "x_cln-2026-v26.06.8-unspecified-vulnerabilities";
+const TERMINAL: &str = "Go github.com/lightninglabs/lightning-terminal";
+const BTCPAY: &str = "GIT https://github.com/btcpayserver/btcpayserver";
+
+/// Each package whose catalog entry bundles other entries, with each bundled
+/// entry's id and OSV packages.
+type Bundles = BTreeMap<PackageKey, Vec<(String, Vec<PackageKey>)>>;
 
 /// The catalog's scheme for a package, as this crate evaluates it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +202,56 @@ fn orders() -> BTreeMap<PackageKey, Order> {
         }
     }
     orders
+}
+
+/// The catalog's bundle relations (Lightning Terminal bundles LND and tapd).
+fn bundles() -> Bundles {
+    let catalog = catalog::embedded().unwrap();
+    let mut bundling = Bundles::new();
+    for entry in catalog.entries() {
+        let bundled: Vec<(String, Vec<PackageKey>)> = entry
+            .bundles()
+            .iter()
+            .map(|id| {
+                let packages = catalog
+                    .get(id)
+                    .unwrap()
+                    .osv_packages()
+                    .iter()
+                    .map(|package| key(package).unwrap())
+                    .collect();
+                (id.clone(), packages)
+            })
+            .collect();
+        if bundled.is_empty() {
+            continue;
+        }
+        for package in entry.osv_packages() {
+            bundling.insert(key(package).unwrap(), bundled.clone());
+        }
+    }
+    bundling
+}
+
+/// Each package that bundles a package some feed entry flags, with those
+/// bundled entries' ids: no release of it can be shown to clear the feed.
+fn unclearable<'b>(entries: &[Entry], bundles: &'b Bundles) -> BTreeMap<PackageKey, Vec<&'b str>> {
+    let flagged: BTreeSet<PackageKey> = entries
+        .iter()
+        .flat_map(|entry| packages_of(&entry.record.raw))
+        .flatten()
+        .collect();
+    bundles
+        .iter()
+        .filter_map(|(package, bundled)| {
+            let ids: Vec<&str> = bundled
+                .iter()
+                .filter(|(_, packages)| packages.iter().any(|package| flagged.contains(package)))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            (!ids.is_empty()).then(|| (package.clone(), ids))
+        })
+        .collect()
 }
 
 fn key_of(affected: &Value) -> Option<PackageKey> {
@@ -425,6 +488,22 @@ fn grounded_versions(value: &Value, found: &mut BTreeSet<String>) {
     }
 }
 
+/// The wording a step must carry for a target with a first fix but no
+/// recommended release: a product that bundles packages other entries flag.
+fn no_target_phrase(target: &Target) -> Option<String> {
+    if target.recommended.is_some() {
+        return None;
+    }
+    let minimum = target.minimum.as_deref()?;
+    let product = &target.product;
+    Some(
+        format!(
+            "with {product}, at least {minimum} fixes this advisory, but no {product} release is known yet"
+        )
+        .to_lowercase(),
+    )
+}
+
 /// The wording a step must carry for a target.
 fn upgrade_phrase(target: &Target) -> Option<String> {
     let recommended = target.recommended.as_deref()?;
@@ -453,6 +532,7 @@ fn target_problems(
     feed: &Value,
     corpus: &BTreeMap<String, Record>,
     orders: &BTreeMap<PackageKey, Order>,
+    bundles: &Bundles,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut entries = Vec::new();
@@ -479,8 +559,9 @@ fn target_problems(
             steps,
         });
     }
+    let unclearable = unclearable(&entries, bundles);
     for entry in &entries {
-        entry_problems(entry, orders, &mut problems);
+        entry_problems(entry, orders, &unclearable, &mut problems);
         step_problems(entry, &entries, orders, &mut problems);
     }
     recommended_problems(&entries, orders, &mut problems);
@@ -489,7 +570,12 @@ fn target_problems(
 
 /// One target per package the record names (one per track for Coldcard), and
 /// each minimum checked against this advisory.
-fn entry_problems(entry: &Entry, orders: &BTreeMap<PackageKey, Order>, problems: &mut Vec<String>) {
+fn entry_problems(
+    entry: &Entry,
+    orders: &BTreeMap<PackageKey, Order>,
+    unclearable: &BTreeMap<PackageKey, Vec<&str>>,
+    problems: &mut Vec<String>,
+) {
     let Entry {
         id,
         record,
@@ -531,7 +617,8 @@ fn entry_problems(entry: &Entry, orders: &BTreeMap<PackageKey, Order>, problems:
         } else {
             match (mine.as_slice(), orders.get(&package)) {
                 ([target], Some(order)) if target.track.is_none() => {
-                    minimum_problems(entry, &package, target, *order, problems);
+                    let bundled = unclearable.get(&package).map(Vec::as_slice);
+                    minimum_problems(entry, &package, target, *order, bundled, problems);
                 }
                 ([_], None) => problems.push(format!(
                     "{id}: {} has no catalog version scheme to check it with",
@@ -628,21 +715,31 @@ fn fixes_every_line(
 
 /// `minimum_fixed`: a fixed release the record names, fixing every line from
 /// there up, the smallest such release, and not above `recommended_target`.
+/// `recommended_target` is missing exactly when the package bundles packages
+/// other entries flag (`bundled`, their catalog ids).
 fn minimum_problems(
     entry: &Entry,
     package: &PackageKey,
     target: &Target,
     order: Order,
+    bundled: Option<&[&str]>,
     problems: &mut Vec<String>,
 ) {
     let Entry { id, record, .. } = entry;
-    let (Some(minimum), Some(recommended)) =
-        (target.minimum.as_deref(), target.recommended.as_deref())
-    else {
-        problems.push(format!(
-            "{id}: {} needs minimum_fixed and recommended_target",
+    match (target.recommended.as_deref(), bundled) {
+        (Some(_), Some(bundled)) => problems.push(format!(
+            "{id}: {} bundles {}, which feed entries flag, and no reviewed record names the versions its releases ship, so no release of it can be recommended; give it no recommended_target, with a reason",
+            show(package),
+            bundled.join(" and ")
+        )),
+        (None, None) => problems.push(format!(
+            "{id}: {} needs a recommended_target",
             show(package)
-        ));
+        )),
+        _ => {}
+    }
+    let Some(minimum) = target.minimum.as_deref() else {
+        problems.push(format!("{id}: {} needs minimum_fixed", show(package)));
         return;
     };
     let named = named_fixes(&record.raw, package);
@@ -670,9 +767,10 @@ fn minimum_problems(
             ));
         }
     }
-    if order
-        .cmp(recommended, minimum)
-        .is_none_or(|ordering| ordering == Ordering::Less)
+    if let Some(recommended) = target.recommended.as_deref()
+        && order
+            .cmp(recommended, minimum)
+            .is_none_or(|ordering| ordering == Ordering::Less)
     {
         problems.push(format!(
             "{id}: recommended_target {recommended} is not at or above minimum_fixed {minimum}"
@@ -778,7 +876,7 @@ fn step_problems(
     }
     let text = steps.join("\n").to_lowercase();
     for target in targets {
-        if let Some(phrase) = upgrade_phrase(target)
+        if let Some(phrase) = upgrade_phrase(target).or_else(|| no_target_phrase(target))
             && !text.contains(&phrase)
         {
             problems.push(format!("{id}: no step says \"{phrase}\""));
@@ -906,7 +1004,7 @@ fn steps_mut<'a>(feed: &'a mut Value, id: &str) -> &'a mut Vec<Value> {
 fn named_targets_clear_every_feed_entry() {
     let corpus = corpus();
     let orders = orders();
-    let problems = target_problems(&feed(), &corpus, &orders);
+    let problems = target_problems(&feed(), &corpus, &orders, &bundles());
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -914,10 +1012,11 @@ fn named_targets_clear_every_feed_entry() {
 fn named_target_mutations_are_refused() {
     let corpus = corpus();
     let orders = orders();
+    let bundles = bundles();
     let base = feed();
-    assert!(target_problems(&base, &corpus, &orders).is_empty());
+    assert!(target_problems(&base, &corpus, &orders, &bundles).is_empty());
     let refused = |feed: &Value, needle: &str| {
-        let problems = target_problems(feed, &corpus, &orders);
+        let problems = target_problems(feed, &corpus, &orders, &bundles);
         assert!(
             problems.iter().any(|problem| problem.contains(needle)),
             "not refused: {needle}\ngot:\n{}",
@@ -1031,6 +1130,18 @@ fn named_target_mutations_are_refused() {
     target_mut(&mut feed, COLDCARD, PER_TRACK, 4)["recommended_target"] = json!("6.6.0X");
     refused(&feed, "be that track's own fixed release");
 
+    // XZ Utils' target given a first fix, and a recommended target dropped from
+    // a product that bundles nothing.
+    let mut feed = base.clone();
+    target_mut(&mut feed, "CVE-2024-3094", NO_NAMED_FIX, 0)["minimum_fixed"] = json!("5.6.2");
+    refused(&feed, "is listed as having no named fix");
+    let mut feed = base.clone();
+    target_mut(&mut feed, "CVE-2026-119757", BTCPAY, 0)["recommended_target"] = Value::Null;
+    refused(
+        &feed,
+        "CVE-2026-119757: GIT https://github.com/btcpayserver/btcpayserver needs a recommended_target",
+    );
+
     // A target named in the XZ Utils steps, which have none.
     let mut feed = base.clone();
     steps_mut(&mut feed, "CVE-2024-3094").push(json!("Upgrade XZ Utils to 5.6.2 or newer."));
@@ -1107,4 +1218,71 @@ fn target_words_are_found_where_they_stand() {
     assert_eq!(owners, [Some("LND"), Some("tapd")]);
     assert!(owner(&versions_in("Move to 0.5.1 or newer.")[0], &targets).is_none());
     assert!(owner(&versions_in("Move to 0.5.1 or newer.")[0], &targets[1..]).is_some());
+}
+
+#[test]
+fn bundled_products_get_no_recommended_target() {
+    let corpus = corpus();
+    let orders = orders();
+    let bundles = bundles();
+    let terminal = key(TERMINAL).unwrap();
+    let bundled: Vec<&str> = bundles[&terminal]
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(bundled, ["lnd", "tapd"], "the catalog's bundle relation");
+    let base = feed();
+    assert!(target_problems(&base, &corpus, &orders, &bundles).is_empty());
+    let refused = |feed: &Value, needle: &str| {
+        let problems = target_problems(feed, &corpus, &orders, &bundles);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+
+    // Lightning Terminal 0.15.0-alpha recommended: the first release with this
+    // advisory's fixes, but no reviewed record names the LND it bundles, and
+    // the brontide, DNS bootstrap and gossip entries flag the 0.19 line it
+    // carries LND's fix from.
+    let mut feed = base.clone();
+    target_mut(&mut feed, TAPD, TERMINAL, 0)["recommended_target"] = json!("0.15.0-alpha");
+    refused(
+        &feed,
+        "Go github.com/lightninglabs/lightning-terminal bundles lnd and tapd, which feed entries flag",
+    );
+    // The step that recommended it.
+    let mut feed = base.clone();
+    steps_mut(&mut feed, TAPD).push(json!(
+        "With Lightning Terminal, upgrade Lightning Terminal to 0.15.0-alpha or newer, which bundles both."
+    ));
+    refused(
+        &feed,
+        "0.15.0-alpha is named as the upgrade target for Lightning Terminal, which is none",
+    );
+    // The plain statement that no clean release is known, dropped.
+    let mut feed = base.clone();
+    steps_mut(&mut feed, TAPD).retain(|step| {
+        !step
+            .as_str()
+            .unwrap()
+            .starts_with("With Lightning Terminal")
+    });
+    refused(
+        &feed,
+        "no step says \"with lightning terminal, at least 0.15.0-alpha fixes this advisory, but no lightning terminal release is known yet\"",
+    );
+    // Without the bundle relation the same target would pass, so the rule is
+    // the catalog's, not a list in this test.
+    let mut feed = base.clone();
+    target_mut(&mut feed, TAPD, TERMINAL, 0)["recommended_target"] = json!("0.15.0-alpha");
+    let mut unbundled = bundles.clone();
+    unbundled.remove(&terminal);
+    let problems = target_problems(&feed, &corpus, &orders, &unbundled);
+    assert!(
+        !problems.iter().any(|problem| problem.contains("bundles")),
+        "{}",
+        problems.join("\n")
+    );
 }

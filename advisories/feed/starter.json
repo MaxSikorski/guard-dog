@@ -1301,13 +1301,15 @@
           "package": "Go github.com/lightninglabs/lightning-terminal",
           "product": "Lightning Terminal",
           "minimum_fixed": "0.15.0-alpha",
-          "recommended_target": "0.15.0-alpha"
+          "recommended_target": null,
+          "no_target_reason": "No reviewed record names the LND and tapd releases a Lightning Terminal release bundles, so no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory in this feed."
         }
       ],
       "playbook": [
         "If you rely on the tapd invoice interceptor or any other HtlcModifier client, do not release goods or credit on invoice state alone until you have upgraded: confirm the payment arrived in your balance.",
         "Check the versions: LND 0.18.4-beta and 0.18.5-beta, tapd 0.5.0 and older, and Lightning Terminal before 0.15.0-alpha are affected.",
-        "Upgrade LND to 0.21.1-beta or newer (at least 0.19.0-beta fixes this advisory) and upgrade tapd to 0.5.1 or newer; both fixes are needed. With Lightning Terminal, upgrade Lightning Terminal to 0.15.0-alpha or newer, which bundles both."
+        "Upgrade LND to 0.21.1-beta or newer (at least 0.19.0-beta fixes this advisory) and upgrade tapd to 0.5.1 or newer; both fixes are needed.",
+        "With Lightning Terminal, at least 0.15.0-alpha fixes this advisory, but no Lightning Terminal release is known yet to bundle an LND that clears every LND advisory Guard Dog lists. Check which LND version your Lightning Terminal runs, and treat that LND as affected by those advisories until it is 0.21.1-beta or newer."
       ]
     }
   ]

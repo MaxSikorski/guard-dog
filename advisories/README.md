@@ -27,7 +27,7 @@ The starter feed covers all 23 reviewed corpus records. The in-repo spike d note
 
 Alby Hub is the sole secondary-source exception because the vendor announcement could not be retrieved, so its feed entry sets `primary_source` to `null`, sets `source_quality` to `secondary`, and names The Hacker News report in `secondary_source_reason`.
 
-Every entry names an upgrade target for each package: the highest release any feed entry names as fixed, checked by the range evaluator against every entry, so following one entry's steps never lands on a release another entry still flags. The entry also names the first release that fixes its own advisory on every line.
+Every entry names an upgrade target for each package: the highest release any feed entry names as fixed, checked by the range evaluator against every entry, so following one entry's steps never lands on a release another entry still flags. The exception is a product that bundles packages other entries flag: Lightning Terminal ships its own LND, and no reviewed record names which LND a release carries, so the feed recommends no Lightning Terminal release and its step says plainly that no clean one is known yet. The entry also names the first release that fixes its own advisory on every line.
 
 ### Starter-feed curation checklist
 

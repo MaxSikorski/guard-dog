@@ -43,17 +43,20 @@ reviewing and updating the coverage rules and documenting its provenance.
 | `track` | Coldcard firmware only: the record entry's `model`. Each model and track has its own fixed firmware, so each gets its own target. |
 | `product` | The name the playbook uses for it. |
 | `minimum_fixed` | The smallest release this record names as fixed (a `fixed` event or a `fixed_in` item) from which every later release is fixed too. For an advisory fixed on several release lines, that is the newest line's fix: an older line's fix leaves the newer lines' affected releases above it. |
-| `recommended_target` | The highest release any feed entry names as fixed for the package. No feed entry may still flag it, so following one entry's steps never lands on a release another entry warns about. |
-| `no_target_reason` | Only when both releases are `null`: why the record names no fixed release. |
+| `recommended_target` | The highest release any feed entry names as fixed for the package. No feed entry may still flag it, so following one entry's steps never lands on a release another entry warns about. `null` for a product that bundles packages other entries flag (below). |
+| `no_target_reason` | Only when `recommended_target` is `null`: why no release is recommended. Where the record names no fixed release (XZ Utils), `minimum_fixed` is `null` too; a product that bundles others keeps the `minimum_fixed` its record names. |
 
 A step names a target as "Upgrade *product* to *recommended_target* or newer
 (at least *minimum_fixed* fixes this advisory)", without the parenthesis when
-the two are the same release. A version right after "to", "install" or "use",
-or followed by "or newer" or "or later", must be the `recommended_target` of
-the product the step names last before it (with one product, that one), and a
-version right after "at least" must be its `minimum_fixed`. Every version a
-step names comes from the record or the targets. Older lines' fixes may be
-named, but never as the target.
+the two are the same release. A target with a `minimum_fixed` but no
+`recommended_target` is named as "With *product*, at least *minimum_fixed*
+fixes this advisory, but no *product* release is known yet ...", and the step
+goes on to say what to check instead. A version right after "to", "install"
+or "use", or followed by "or newer" or "or later", must be the
+`recommended_target` of the product the step names last before it (with one
+product, that one), and a version right after "at least" must be its
+`minimum_fixed`. Every version a step names comes from the record or the
+targets. Older lines' fixes may be named, but never as the target.
 
 Each package is checked in the version scheme its catalog entry names, with the
 range evaluator in `gd-advisories`. Three reviewed exceptions are pinned in
@@ -68,6 +71,17 @@ that test:
 - XZ Utils has no catalog scheme, and its record names no fixed release: the
   fix is each distribution's own package. Its target is `null` with a
   `no_target_reason`, and its steps name no version as a target.
+
+A product whose catalog entry `bundles` others ships its own copies of them:
+Lightning Terminal bundles LND and tapd. The test reads that relation from the
+catalog. Where a feed entry flags a bundled package, no reviewed record names
+which of its versions a release ships, so the evaluator cannot clear any
+release of the product. Its target has no `recommended_target` and gives a
+`no_target_reason`, it keeps the `minimum_fixed` its record names, and a step
+says plainly that no clean release is known yet. Lightning Terminal
+0.15.0-alpha is the first release with the tapd advisory's fixes, but nothing
+reviewed says which LND it bundles beyond carrying LND's 0.19.0-beta fix, and
+other entries still flag every LND release before 0.20.2-beta.
 
 ## What steps and questions may say
 

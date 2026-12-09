@@ -173,8 +173,12 @@ fn feed_schema() -> jsonschema::Validator {
             "recommended_target": {"anyOf": [version, {"type": "null"}]},
             "no_target_reason": text
         },
+        // A target with no recommended release needs a reason. Its
+        // `minimum_fixed` stays where the record names this advisory's fix (a
+        // product that bundles others); `gd-advisories` checks which packages
+        // may go without a recommended release.
         "if": {"properties": {"recommended_target": {"type": "null"}}},
-        "then": {"required": ["no_target_reason"], "properties": {"minimum_fixed": {"type": "null"}}},
+        "then": {"required": ["no_target_reason"]},
         "else": {"properties": {"minimum_fixed": version, "no_target_reason": false}}
     });
     // `editorial` marks a rating Guard Dog made itself; the reason says why.
@@ -921,7 +925,7 @@ fn schema_refuses_unauditable_sources_and_other_invalid_metadata() {
         (named, "minimum_fixed", json!("1.0 or later")),
         (named, "no_target_reason", json!("No fix.")),
         (named, "package", json!("crates.io gd-core")),
-        (unnamed, "minimum_fixed", json!("5.6.2")),
+        (unnamed, "minimum_fixed", json!("v5.6.2")),
         (unnamed, "no_target_reason", json!(null)),
     ] {
         let mut broken = feed.clone();
