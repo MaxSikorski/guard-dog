@@ -468,32 +468,56 @@ fn state_at<V: Ord>(groups: &[Group<V>], candidate: &V) -> (bool, Option<usize>)
     (open, decided_by)
 }
 
-fn eval_range<S: VersionScheme + ?Sized>(
+/// A range as the evaluator reads it before it looks at any installed version:
+/// its openings and closings with ties settled, its limits, and whether a `*`
+/// limit lifts them.
+struct ReadRange<V> {
+    groups: Vec<Group<V>>,
+    limits: Vec<V>,
+    unbounded: bool,
+}
+
+/// Crate-private: why the evaluator can't read `range` in `scheme` whatever the
+/// installed version, or `None` when it reads it. The one reader of "the
+/// evaluator could not read this range": `eval_range` stops at the same
+/// answer, and the `External` record check asks it, so a fault that a sibling
+/// range's positive hides in the union is still seen.
+pub(crate) fn range_problem<S: VersionScheme + ?Sized>(
     scheme: &S,
     range_index: usize,
     range: &Range,
-    candidate: Option<&Candidate<S::Version>>,
-) -> Outcome {
+) -> Option<(UnknownReason, Place)> {
+    read_range(scheme, range_index, range).err()
+}
+
+/// Reads `range` the way the evaluator does before any comparison: its kind,
+/// the scheme's order, every event, and its shape (closings after openings,
+/// ties, limits). `Err` is the smallest problem, the one the evaluator reports.
+fn read_range<S: VersionScheme + ?Sized>(
+    scheme: &S,
+    range_index: usize,
+    range: &Range,
+) -> Result<ReadRange<S::Version>, (UnknownReason, Place)> {
     let shape = Place::Range {
         range: range_index,
         event: None,
     };
     match range.kind {
-        RangeKind::Git => return Outcome::Unknown(UnknownReason::NoCommitGraph, shape),
+        RangeKind::Git => return Err((UnknownReason::NoCommitGraph, shape)),
         RangeKind::Semver if !scheme.reads_semver_ranges() => {
-            return Outcome::Unknown(UnknownReason::SchemeMismatch, shape);
+            return Err((UnknownReason::SchemeMismatch, shape));
         }
         RangeKind::Ecosystem if !scheme.reads_ecosystem_ranges() => {
-            return Outcome::Unknown(UnknownReason::SchemeMismatch, shape);
+            return Err((UnknownReason::SchemeMismatch, shape));
         }
         RangeKind::Semver | RangeKind::Ecosystem => {}
-        _ => return Outcome::Unknown(UnknownReason::UnsupportedRangeType, shape),
+        _ => return Err((UnknownReason::UnsupportedRangeType, shape)),
     }
     if !scheme.orders() {
-        return Outcome::Unknown(UnknownReason::SchemeDoesNotOrder, shape);
+        return Err((UnknownReason::SchemeDoesNotOrder, shape));
     }
     if range.events.is_empty() {
-        return Outcome::Unknown(UnknownReason::MalformedRange, shape);
+        return Err((UnknownReason::MalformedRange, shape));
     }
 
     // Read every event first; the smallest problem is reported, so the order of
@@ -648,10 +672,34 @@ fn eval_range<S: VersionScheme + ?Sized>(
             }
         }
     }
-    if let Some((reason, place)) = problem {
-        return Outcome::Unknown(reason, place);
+    match problem {
+        Some(found) => Err(found),
+        None => Ok(ReadRange {
+            groups,
+            limits,
+            unbounded,
+        }),
     }
+}
 
+fn eval_range<S: VersionScheme + ?Sized>(
+    scheme: &S,
+    range_index: usize,
+    range: &Range,
+    candidate: Option<&Candidate<S::Version>>,
+) -> Outcome {
+    let shape = Place::Range {
+        range: range_index,
+        event: None,
+    };
+    let ReadRange {
+        groups,
+        limits,
+        unbounded,
+    } = match read_range(scheme, range_index, range) {
+        Ok(read) => read,
+        Err((reason, place)) => return Outcome::Unknown(reason, place),
+    };
     let Some(candidate) = candidate else {
         return Outcome::Unknown(UnknownReason::InstalledVersionUnparseable, shape);
     };
@@ -740,23 +788,29 @@ mod boundary_reader {
         let mut read = 0;
         for (stem, bytes) in FILES {
             let adv = parse_advisory_from(bytes, Source::GuardDogCorpus).unwrap();
-            for entry in &adv.affected {
+            for (e, entry) in adv.affected.iter().enumerate() {
                 let ecosystem = entry.package.ecosystem.expose_untrusted();
                 let name = entry.package.name.expose_untrusted();
-                for range in &entry.ranges {
-                    for event in &range.events {
+                for (r, range) in entry.ranges.iter().enumerate() {
+                    for (k, event) in range.events.iter().enumerate() {
+                        // A failure names the place, never the file's text.
                         let raw = match event {
                             Event::Introduced(v)
                             | Event::Fixed(v)
                             | Event::LastAffected(v)
                             | Event::Limit(v) => v.expose_untrusted().trim_ascii(),
-                            Event::Unrecognised => panic!("{stem}: an unknown event"),
+                            Event::Unrecognised => {
+                                panic!("{stem}: entry {e} range {r} event {k} is unknown")
+                            }
                         };
                         if raw == "0" || raw == "*" {
                             continue;
                         }
                         if let Some(ok) = reads(name, ecosystem, &range.kind, raw) {
-                            assert!(ok, "{stem}: boundary {raw} does not read in its scheme");
+                            assert!(
+                                ok,
+                                "{stem}: entry {e} range {r} event {k} does not read in its scheme"
+                            );
                             read += 1;
                         }
                     }
@@ -764,6 +818,72 @@ mod boundary_reader {
             }
         }
         assert!(read > 20, "the corpus boundaries were read ({read})");
+    }
+
+    /// One `ECOSYSTEM` Go-tag range with these events, as the only range.
+    fn one_range(events: &str) -> crate::osv::Advisory {
+        let json = format!(
+            r#"{{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{{"package":{{"ecosystem":"Go","name":"example.com/x"}},"ranges":[{{"type":"ECOSYSTEM","events":{events}}}]}}]}}"#
+        );
+        parse_advisory_from(json.as_bytes(), Source::External).unwrap()
+    }
+
+    #[test]
+    fn range_problem_is_the_evaluators_own_answer() {
+        // Every one of these reads boundary by boundary, or skips an empty one;
+        // the evaluator still answers the range unknown for any installed version.
+        let cases = [
+            (
+                r#"[{"introduced":"0"},{"fixed":""}]"#,
+                UnknownReason::UnparseableBoundary,
+            ),
+            (
+                r#"[{"introduced":"0"},{"last_affected":"  "}]"#,
+                UnknownReason::UnparseableBoundary,
+            ),
+            (
+                r#"[{"introduced":"1.2.0"},{"fixed":"1.1.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+            (
+                r#"[{"introduced":"1.1.0"},{"fixed":"1.1.0"}]"#,
+                UnknownReason::ConflictingEvents,
+            ),
+            (
+                r#"[{"introduced":"0"},{"fixed":"2.0.0"},{"limit":"1.0.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+            (
+                r#"[{"introduced":"0"},{"fixed":"1.0.0"},{"fixed":"2.0.0"}]"#,
+                UnknownReason::MalformedRange,
+            ),
+        ];
+        for (events, reason) in cases {
+            let adv = one_range(events);
+            let range = &adv.affected[0].ranges[0];
+            let (found, place) = range_problem(&GoTag, 0, range).expect(events);
+            assert_eq!(found, reason, "{events}");
+            for installed in ["0.5.0", "1.1.0", "1.5.0", "3.0.0"] {
+                assert_eq!(
+                    crate::range::evaluate_entry(&GoTag, &adv, 0, Some(installed)),
+                    unknown(0, place, reason),
+                    "{events} at {installed}"
+                );
+            }
+        }
+        // A range the evaluator reads has no problem, whatever it answers.
+        for events in [
+            r#"[{"introduced":"0"},{"fixed":"1.2.0"}]"#,
+            r#"[{"introduced":"1.0.0"},{"last_affected":"1.2.0"}]"#,
+            r#"[{"introduced":"0"},{"fixed":"2.0.0"},{"limit":"*"}]"#,
+        ] {
+            let adv = one_range(events);
+            assert_eq!(range_problem(&GoTag, 0, &adv.affected[0].ranges[0]), None);
+            assert!(!matches!(
+                crate::range::evaluate_entry(&GoTag, &adv, 0, Some("1.1.0")),
+                VersionEvidence::Unknown { .. }
+            ));
+        }
     }
 
     #[test]

@@ -157,14 +157,17 @@ fn named_fixes<S: VersionScheme + ?Sized>(
     out
 }
 
-/// Every fixed boundary of `entries`, above `installed` when it is given,
-/// ascending, deduplicated.
+/// Every fixed boundary of `entries`, ascending, deduplicated: only those above
+/// the installed value's lowest version when `installed` is given and the
+/// scheme reads it. The flag says whether that floor filtered them; it is the
+/// one test of "a version Guard Dog may act on", so an installed value the
+/// scheme can't read never filters and never lets a fix be verified.
 fn candidate_list<S: VersionScheme + ?Sized>(
     scheme: &S,
     read: Read<S::Version>,
     entries: &[&AffectedEntry],
     installed: Option<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let floor = installed.and_then(|i| low(scheme, i));
     let mut all: Vec<(String, S::Version)> = entries
         .iter()
@@ -178,7 +181,7 @@ fn candidate_list<S: VersionScheme + ?Sized>(
             out.push(text);
         }
     }
-    out
+    (out, floor.is_some())
 }
 
 /// The smallest last-affected boundary named by the in-range answers, each
@@ -345,7 +348,8 @@ pub fn fix_for_subject(
     let rc = located.map_or(RcEvidence::Reported, super::Located::rc);
 
     // Only a version Guard Dog may act on filters the candidates: an in-range
-    // answer's flagged version, or a witnessed located version.
+    // answer's flagged version, or a witnessed located version, and only when
+    // the product's scheme reads it (`candidate_list` says whether it did).
     let hit = answers
         .iter()
         .find(|a| fold_of(&a.outcome) == Fold::In)
@@ -354,7 +358,7 @@ pub fn fix_for_subject(
         (Ok(_), Observed::Seen(v)) => Some(v.clone()),
         _ => None,
     });
-    let (installed, filtered) = match (hit, witnessed) {
+    let (installed, acted_on) = match (hit, witnessed) {
         (Some(v), _) | (None, Some(v)) => (Some(v), true),
         (None, None) => (answers.iter().find_map(|a| a.reported.clone()), false),
     };
@@ -375,8 +379,9 @@ pub fn fix_for_subject(
         .iter()
         .filter(|e| maps_to_product(e))
         .collect();
-    let floor = filtered.then_some(installed.as_str());
-    let candidates = in_scheme!(scheme, rc, candidate_list(&own, floor)).unwrap_or_default();
+    let floor = acted_on.then_some(installed.as_str());
+    let (candidates, filtered) =
+        in_scheme!(scheme, rc, candidate_list(&own, floor)).unwrap_or_default();
     let owners = [&product.id];
     let wrap = |texts: &[String]| -> Vec<FixVersion> {
         texts
