@@ -246,15 +246,40 @@ fn setting_cases(id: &str, index: usize, key: &str, catalog: &str, question: &st
 
 // ------------------------------------------------------------ the names
 
+/// The conditions of a corpus file whose name this version does not read,
+/// each named by the reviewed id and its index (never the file's text).
+fn unread_condition_names(id: &str, j: &mut Value) -> Vec<String> {
+    conditions_of(j)
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !CONDITION_NAMES.contains(&c["fact"].as_str().unwrap_or_default()))
+        .map(|(i, _)| format!("{id}: condition {i} has a name this version does not read"))
+        .collect()
+}
+
+/// The conditions of a corpus file whose `service` no product resolves, each
+/// named by the reviewed id and its index.
+fn unresolved_condition_services(id: &str, j: &mut Value, p: &Products) -> Vec<String> {
+    conditions_of(j)
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.get("service")
+                .is_some_and(|s| p.resolve(s.as_str().unwrap_or_default()).is_none())
+        })
+        .map(|(i, _)| format!("{id}: condition {i} names a service no product resolves"))
+        .collect()
+}
+
 #[test]
 fn every_condition_name_in_the_corpus_is_handled() {
     let mut names = BTreeSet::new();
     for id in ALL_IDS {
         let mut j = corpus_json(id);
+        let unread = unread_condition_names(id, &mut j);
+        assert!(unread.is_empty(), "{unread:#?}");
         for c in conditions_of(&mut j).iter() {
-            let name = c["fact"].as_str().unwrap().to_string();
-            assert!(CONDITION_NAMES.contains(&name.as_str()), "{id}: {name}");
-            names.insert(name);
+            names.insert(c["fact"].as_str().unwrap().to_string());
         }
     }
     let distinct: BTreeSet<&str> = CONDITION_NAMES.iter().copied().collect();
@@ -276,7 +301,12 @@ fn every_condition_name_in_the_corpus_is_handled() {
             );
             for (c, w) in report.calls().iter().zip(&written) {
                 assert_ne!(c.name(), ConditionName::Unreadable, "{c:?}");
-                assert_eq!(Some(c.name().as_str()), w["fact"].as_str());
+                assert!(
+                    Some(c.name().as_str()) == w["fact"].as_str(),
+                    "{:?}: condition {} reads as another name",
+                    rec.reviewed_id(),
+                    c.index()
+                );
             }
         }
     }
@@ -681,15 +711,33 @@ fn corpus_condition_services_resolve() {
     let mut seen = 0;
     for id in ALL_IDS {
         let mut j = corpus_json(id);
-        for c in conditions_of(&mut j).iter() {
-            if let Some(service) = c.get("service") {
-                let service = service.as_str().unwrap();
-                assert!(p.resolve(service).is_some(), "{id}: {service}");
-                seen += 1;
-            }
-        }
+        let unresolved = unresolved_condition_services(id, &mut j, &p);
+        assert!(unresolved.is_empty(), "{unresolved:#?}");
+        seen += conditions_of(&mut j)
+            .iter()
+            .filter(|c| c.get("service").is_some())
+            .count();
     }
     assert!(seen > 20, "{seen}");
+}
+
+/// The corpus judges name a record by its reviewed id and a condition by its
+/// index, never by the file's own text (Astra M3 r1; the rule R7's round 1
+/// set for the pin judge): a copy whose condition name and service are a
+/// marker is reported, and no report repeats the marker.
+#[test]
+fn condition_judges_name_places_not_text() {
+    const MARKER: &str = "review-marker";
+    let mut j = corpus_json(DNS);
+    conditions_of(&mut j)[0]["fact"] = json!(MARKER);
+    conditions_of(&mut j)[1]["service"] = json!(MARKER);
+    let names = unread_condition_names(DNS, &mut j);
+    let services = unresolved_condition_services(DNS, &mut j, &products());
+    assert_eq!((names.len(), services.len()), (1, 1));
+    assert!(
+        names.iter().chain(&services).all(|m| !m.contains(MARKER)),
+        "a judge's report repeats the file's text"
+    );
 }
 
 #[test]

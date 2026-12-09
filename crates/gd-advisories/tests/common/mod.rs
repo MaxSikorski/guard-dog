@@ -371,10 +371,9 @@ fn check_manifest(t: &toml::Table) {
     let text = std::fs::read_to_string(repo().join("fixtures/lab-recorded/manifest.toml")).unwrap();
     let m: toml::Table = toml::from_str(&text).unwrap();
     for k in ["platform", "chain", "arch", "block_storage", "exposure"] {
-        assert_eq!(
-            s(&m, k),
-            s(t, k),
-            "the answer key's lab setup differs from the recorded manifest"
+        assert!(
+            s(&m, k) == s(t, k),
+            "the answer key's lab setup differs from the recorded manifest in `{k}`"
         );
     }
     let pairs = |rows: Vec<&toml::Table>| {
@@ -385,10 +384,9 @@ fn check_manifest(t: &toml::Table) {
         v.sort();
         v
     };
-    assert_eq!(
-        pairs(tables(&m, "service")),
-        pairs(tables(t, "service")),
-        "the answer key's lab setup differs from the recorded manifest"
+    assert!(
+        pairs(tables(&m, "service")) == pairs(tables(t, "service")),
+        "the answer key's lab setup differs from the recorded manifest in its services"
     );
 }
 
@@ -398,17 +396,16 @@ fn check_manifest(t: &toml::Table) {
 /// read, and the oracle author's hand rows are `(Fixture, Recorded)`.
 pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Vec<Fact> {
     let id = s(t, "id");
+    // The id is a checked slug before any message names it.
+    assert!(
+        SetupId::parse(id).is_ok(),
+        "a [[setup]] id is not a setup id"
+    );
     let lab = s(t, "source") == "lab" && reading == Reading::AsWritten;
     if lab {
         check_manifest(t);
-        assert_eq!(
-            s(t, "exposure"),
-            "none",
-            "row 2's premises do not hold for {id}"
-        );
-        assert_eq!(
-            s(t, "block_storage"),
-            "tmpfs",
+        assert!(
+            s(t, "exposure") == "none" && s(t, "block_storage") == "tmpfs",
             "row 2's premises do not hold for {id}"
         );
     }
@@ -450,11 +447,13 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
             ));
         }
     }
+    // A value the harness does not read is refused by its field's name, never
+    // printed: fixture text stays out of failure logs (Astra M3 r1).
     let chain = match s(t, "chain") {
         "regtest" => Chain::Regtest,
         "signet" => Chain::Signet,
         "main" => Chain::Main,
-        other => panic!("chain {other}"),
+        _ => panic!("{id}: `chain` is not regtest, signet or main"),
     };
     if lab {
         for node in ["bitcoin-core", "lnd", "core-lightning"] {
@@ -489,7 +488,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
     let arch = match s(t, "arch") {
         "64-bit" => Arch::X86_64,
         "32-bit" => Arch::X86,
-        other => panic!("arch {other}"),
+        _ => panic!("{id}: `arch` is not 64-bit or 32-bit"),
     };
     facts.push(fact(
         Subject::Host,
@@ -500,7 +499,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
         "tmpfs" => FsKind::Tmpfs,
         "fat32" => FsKind::Fat32,
         "ext4" => FsKind::Ext4,
-        other => panic!("block_storage {other}"),
+        _ => panic!("{id}: `block_storage` is not tmpfs, fat32 or ext4"),
     };
     if lab {
         for sid in &listed {
@@ -517,7 +516,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
             writer.clone(),
         ));
     }
-    assert_eq!(s(t, "exposure"), "none", "exposure {}", s(t, "exposure"));
+    assert!(s(t, "exposure") == "none", "{id}: `exposure` is not none");
     for sid in &listed {
         let p = products.get(&cid(sid)).expect("a listed product");
         for (port, proto) in &p.ports {
@@ -594,7 +593,7 @@ pub fn row_value(value: &str) -> Observed<SettingValue> {
         "true" => Observed::Seen(SettingValue::Enabled),
         "false" => Observed::Seen(SettingValue::Disabled),
         "unknown" => unknown(FactUnknown::NotChecked),
-        other => panic!("value {other}"),
+        _ => panic!("a [[setup.fact]] row's `value` is not true, false or unknown"),
     }
 }
 

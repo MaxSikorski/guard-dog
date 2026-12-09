@@ -868,7 +868,7 @@ fn exact(produced: &[(Key, Produced)]) -> Result<usize, Vec<String>> {
     for (key, w) in &want {
         let Some(g) = got.get(key) else { continue };
         let mut good = true;
-        if g.labels != *w {
+        if !labels_agree((&g.labels.0, &g.labels.1, &g.labels.2), (&w.0, &w.1, &w.2)) {
             errors.push(format!("{key:?}: got {:?}, the key says {w:?}", g.labels));
             good = false;
         }
@@ -887,6 +887,12 @@ fn exact(produced: &[(Key, Produced)]) -> Result<usize, Vec<String>> {
     } else {
         Err(errors)
     }
+}
+
+/// Judge B's rule for one pair: the produced result, version and condition
+/// labels are the key's, all three.
+fn labels_agree(got: (&str, &str, &str), want: (&str, &str, &str)) -> bool {
+    got == want
 }
 
 #[test]
@@ -2984,8 +2990,73 @@ const TEMPLATES: &[&str] = &[
     "Was any wallet seed used in this setup created on a Coldcard Mk2, Mk3, Mk4, Mk5 or Q with affected firmware, at any time, even if that device is gone?",
 ];
 
+/// What each fill-in of a template may be on one setup: `{N}` a catalog
+/// display name or package label, `{L}` a `SUBJECTS` label, `{V}` a version
+/// the product named by the `{N}` before it may show there (a `Service` fact
+/// on one of its instances read by a clearing source, and display-shaped in
+/// the product's scheme: `shown_version`'s two conditions), and `{P}` a port
+/// of a reviewed corpus condition (Astra M6 r1).
+struct FillIns<'a> {
+    names: &'a [String],
+    labels: &'a [&'a str],
+    versions: BTreeMap<String, BTreeSet<String>>,
+    ports: &'a BTreeSet<u16>,
+}
+
+impl<'a> FillIns<'a> {
+    fn new(
+        names: &'a [String],
+        labels: &'a [&'a str],
+        ports: &'a BTreeSet<u16>,
+        setup: &Setup,
+        products: &Products,
+    ) -> FillIns<'a> {
+        use gd_advisories::{ClearingClaim, display_shaped, may_clear};
+        let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for f in setup.facts() {
+            let (
+                Subject::Service(i),
+                Claim::Service {
+                    version: Observed::Seen(v),
+                    method,
+                    ..
+                },
+            ) = (&f.subject, &f.claim)
+            else {
+                continue;
+            };
+            let Some(p) = products.get(&i.catalog) else {
+                continue;
+            };
+            if may_clear(
+                ClearingClaim::ServiceVersion,
+                &f.source,
+                Some(*method),
+                &f.subject,
+            ) && display_shaped(v, &p.scheme)
+            {
+                versions
+                    .entry(p.name.clone())
+                    .or_default()
+                    .insert(v.as_str().to_string());
+            }
+        }
+        FillIns {
+            names,
+            labels,
+            versions,
+            ports,
+        }
+    }
+}
+
 /// Whether `text` is `template` with each fill-in from its allowed kind.
-fn fills(template: &str, text: &str, names: &[String], labels: &[&str]) -> bool {
+fn fills(template: &str, text: &str, f: &FillIns) -> bool {
+    fill_from(template, text, f, None)
+}
+
+/// [`fills`], with the product the last `{N}` named (a `{V}` is its version).
+fn fill_from(template: &str, text: &str, f: &FillIns, named: Option<&str>) -> bool {
     let Some(at) = template.find('{') else {
         return template == text;
     };
@@ -2995,39 +3066,66 @@ fn fills(template: &str, text: &str, names: &[String], labels: &[&str]) -> bool 
     };
     let kind = &rest[..3];
     let rest = &rest[3..];
-    let try_from = |lengths: Vec<usize>| {
-        lengths
-            .into_iter()
-            .any(|k| fills(rest, &text[k..], names, labels))
-    };
     match kind {
-        "{N}" => try_from(
-            names
+        "{N}" => f
+            .names
+            .iter()
+            .filter(|n| text.starts_with(n.as_str()))
+            .any(|n| fill_from(rest, &text[n.len()..], f, Some(n))),
+        "{L}" => f
+            .labels
+            .iter()
+            .filter(|l| text.starts_with(**l))
+            .any(|l| fill_from(rest, &text[l.len()..], f, named)),
+        "{V}" => named.and_then(|n| f.versions.get(n)).is_some_and(|shown| {
+            shown
                 .iter()
-                .filter(|n| text.starts_with(n.as_str()))
-                .map(String::len)
-                .collect(),
-        ),
-        "{L}" => try_from(
-            labels
-                .iter()
-                .filter(|l| text.starts_with(**l))
-                .map(|l| l.len())
-                .collect(),
-        ),
-        "{V}" | "{P}" => {
-            let allowed = |c: char| {
-                if kind == "{P}" {
-                    c.is_ascii_digit()
-                } else {
-                    c.is_ascii_alphanumeric() || ".-+".contains(c)
-                }
-            };
-            let run = text.chars().take_while(|c| allowed(*c)).count();
-            text.starts_with(|c: char| c.is_ascii_digit()) && try_from((1..=run).collect())
-        }
+                .filter(|v| text.starts_with(v.as_str()))
+                .any(|v| fill_from(rest, &text[v.len()..], f, named))
+        }),
+        "{P}" => f.ports.iter().any(|p| {
+            let p = p.to_string();
+            text.starts_with(&p) && fill_from(rest, &text[p.len()..], f, named)
+        }),
         other => panic!("unknown fill-in {other}"),
     }
+}
+
+/// Every question one verdict asks: the pair's, each answer's, each
+/// subject's and each condition call's.
+fn questions_of(v: &PairVerdict) -> BTreeSet<String> {
+    let mut asked: BTreeSet<String> = v.questions().iter().cloned().collect();
+    asked.extend(
+        v.answers()
+            .iter()
+            .filter_map(|a| a.question().map(str::to_string)),
+    );
+    for sv in v.subjects() {
+        asked.extend(sv.questions().iter().cloned());
+        asked.extend(
+            sv.conditions()
+                .calls()
+                .iter()
+                .filter_map(|c| c.question().map(str::to_string)),
+        );
+    }
+    asked.extend(
+        v.conditions()
+            .calls()
+            .iter()
+            .filter_map(|c| c.question().map(str::to_string)),
+    );
+    asked
+}
+
+/// The ports the corpus's reviewed conditions name.
+fn reviewed_ports() -> BTreeSet<u16> {
+    ALL_IDS
+        .iter()
+        .flat_map(|id| conditions_of(&corpus_json(id)))
+        .filter_map(|c| c.get("port").and_then(Value::as_u64))
+        .map(|p| u16::try_from(p).unwrap())
+        .collect()
 }
 
 #[test]
@@ -3048,180 +3146,384 @@ fn question_templates_only() {
     names.push(knots_product().name);
     names.extend(["the software it names", "this product", "this package"].map(str::to_string));
     let labels: Vec<&str> = gd_advisories::SUBJECTS.iter().map(|r| r.label).collect();
+    let ports = reviewed_ports();
     // Every question produced on every judged setup, the curation copies on
-    // both bases included.
+    // both bases included, each checked with what that setup may show.
     let mut asked: BTreeSet<String> = BTreeSet::new();
-    let mut collect = |v: &PairVerdict| {
-        asked.extend(v.questions().iter().cloned());
-        asked.extend(
-            v.answers()
-                .iter()
-                .filter_map(|a| a.question().map(str::to_string)),
-        );
-        for sv in v.subjects() {
-            asked.extend(sv.questions().iter().cloned());
-            asked.extend(
-                sv.conditions()
-                    .calls()
-                    .iter()
-                    .filter_map(|c| c.question().map(str::to_string)),
-            );
+    let mut rejected: BTreeSet<String> = BTreeSet::new();
+    let mut shown: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut check = |s: &Setup, products: &Products, records: &[Record]| {
+        let f = FillIns::new(&names, &labels, &ports, s, products);
+        let mut here: BTreeSet<String> = BTreeSet::new();
+        for r in records {
+            here.extend(questions_of(&match_pair(s, products, r)));
         }
-        asked.extend(
-            v.conditions()
-                .calls()
-                .iter()
-                .filter_map(|c| c.question().map(str::to_string)),
-        );
+        let fits = |q: &str| TEMPLATES.iter().any(|t| fills(t, q, &f));
+        rejected.extend(here.iter().filter(|q| !fits(q)).cloned());
+        asked.extend(here);
+        for (name, versions) in f.versions {
+            shown.entry(name).or_default().extend(versions);
+        }
     };
     for j in judged() {
-        let s = j.setup();
-        for r in &j.records {
-            collect(&match_pair(&s, &j.products, r));
-        }
+        check(&j.setup(), &j.products, &j.records);
     }
-    for c in curation_copies() {
-        for id in [OLD, REGTEST] {
-            collect(&match_pair(&setup(id, base_facts(id)), &p, &c.record));
-        }
+    let copies: Vec<Record> = curation_copies().into_iter().map(|c| c.record).collect();
+    for id in [OLD, REGTEST] {
+        check(&setup(id, base_facts(id)), &p, &copies);
     }
-    let unmatched: Vec<&String> = asked
-        .iter()
-        .filter(|q| !TEMPLATES.iter().any(|t| fills(t, q, &names, &labels)))
-        .collect();
+    // Which templates the produced questions use, read with every setup's
+    // shown versions at once (a count only).
+    let any = FillIns {
+        names: &names,
+        labels: &labels,
+        versions: shown,
+        ports: &ports,
+    };
     let used = TEMPLATES
         .iter()
-        .filter(|t| asked.iter().any(|q| fills(t, q, &names, &labels)))
+        .filter(|t| asked.iter().any(|q| fills(t, q, &any)))
         .count();
     println!(
-        "question_templates_only: {} distinct questions, {used} of {} templates used",
+        "question_templates_only: {} distinct questions, {used} of {} templates used; {} reviewed ports",
         asked.len(),
-        TEMPLATES.len()
+        TEMPLATES.len(),
+        ports.len()
     );
-    assert!(unmatched.is_empty(), "{unmatched:#?}");
+    if let Some(report) = unmatched_report(&rejected, asked.len()) {
+        panic!("{report}");
+    }
     // The matcher's own check of a fill-in: outside text never fits.
+    let lit = FillIns {
+        names: &names,
+        labels: &labels,
+        versions: BTreeMap::from([(
+            "Lightning Terminal".to_string(),
+            BTreeSet::from(["0.14.1".to_string()]),
+        )]),
+        ports: &ports,
+    };
     assert!(!fills(
         "Is {N} running here? Guard Dog did not check for it.",
         "Is <script> running here? Guard Dog did not check for it.",
-        &names,
-        &labels
+        &lit
     ));
+    // A version fits only as one the component named before it may show, and
+    // a port only as a reviewed one (Astra M6 r1).
+    let contain = "Which {N} version does {N} {V} contain?";
+    assert!(fills(
+        contain,
+        "Which LND version does Lightning Terminal 0.14.1 contain?",
+        &lit
+    ));
+    for wrong in [
+        "Which LND version does Lightning Terminal 1private contain?",
+        "Which LND version does Lightning Terminal 0.14.2 contain?",
+        "Which Lightning Terminal version does LND 0.14.1 contain?",
+    ] {
+        assert!(
+            !fills(contain, wrong, &lit),
+            "a version fits where it may not"
+        );
+    }
+    let port = "Can port {P} be reached from the internet?";
+    assert!(fills(
+        port,
+        "Can port 9735 be reached from the internet?",
+        &lit
+    ));
+    for wrong in [
+        "Can port 99999 be reached from the internet?",
+        "Can port 9736 be reached from the internet?",
+    ] {
+        assert!(!fills(port, wrong, &lit), "a port fits where it may not");
+    }
+}
+
+/// The judges' failure reports name places (a setup, a reviewed id, a field,
+/// an index), never text read from a file or produced from one (Astra M3 r1;
+/// the rule R7's round 1 set for the pin judge): a rejected question is
+/// counted, and the harness refuses a fixture value by its field's name.
+#[test]
+fn judge_failures_name_places_not_text() {
+    const MARKER: &str = "review-marker";
+    let rejected = BTreeSet::from([format!("Is {MARKER} running here?")]);
+    let report = unmatched_report(&rejected, 2).expect("it is rejected");
+    let mut reports = vec![report];
+    reports.push(
+        panics_with(|| {
+            row_value(MARKER);
+        })
+        .expect("it panics"),
+    );
+    for key in ["chain", "arch", "block_storage", "exposure"] {
+        let mut t = setup_table(&judge_b_doc(), OLD).clone();
+        t.insert(key.into(), toml::Value::String(MARKER.into()));
+        let refused = panics_with(|| {
+            setup_facts(&t, &judge_b_products(), Reading::AsWritten);
+        });
+        reports.push(refused.expect("it panics"));
+    }
+    for (n, report) in reports.iter().enumerate() {
+        assert!(!report.contains(MARKER), "report {n} repeats the text");
+    }
+}
+
+/// The judge's report of the produced questions no template fits: counted,
+/// never printed, since such a question may hold text the matcher should not
+/// have produced. `GD_SHOW_UNMATCHED_QUESTIONS=1` with `--nocapture` lists
+/// them on a developer's own machine; CI never sets it.
+fn unmatched_report(rejected: &BTreeSet<String>, asked: usize) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    if std::env::var_os("GD_SHOW_UNMATCHED_QUESTIONS").is_some() {
+        println!("{rejected:#?}");
+    }
+    Some(format!(
+        "{} of {asked} produced questions fit no template",
+        rejected.len()
+    ))
 }
 
 // ------------------------------------------------------------ the reference
 
-/// One hand-written outcome: a pair's result after one named operation,
-/// derived from the written rules (sections 2.1 to 5.3), never copied from a
-/// pin or from the matcher.
+/// One hand-written outcome: a pair after one named operation, derived from
+/// the written rules (sections 2.1 to 5.3) and R7's merged presence and answer
+/// rules, never copied from a pin or from the matcher: its result, its
+/// version and condition labels, and every subject's result, in subject order.
 struct Reference {
     setup: &'static str,
     record: &'static str,
     operation: &'static str,
-    result: &'static str,
+    outcome: Outcome,
+    subjects: &'static [(&'static str, &'static str)],
 }
 
+/// A pair's three labels, as a reference row states them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Outcome {
+    result: &'static str,
+    version: &'static str,
+    condition: &'static str,
+}
+
+const fn out(result: &'static str, version: &'static str, condition: &'static str) -> Outcome {
+    Outcome {
+        result,
+        version,
+        condition,
+    }
+}
+
+const CORE_ONLY_NA: &[(&str, &str)] = &[("Instance(bitcoin-core)", NOT_AFFECTED)];
+const CORE_ONLY_PA: &[(&str, &str)] = &[("Instance(bitcoin-core)", POSSIBLY)];
+const CORE_ONLY_A: &[(&str, &str)] = &[("Instance(bitcoin-core)", AFFECTED)];
+
 const REFERENCE_OUTCOMES: &[Reference] = &[
-    // CVE-2025-62859 on lab-old-synthetic: Core 28.1 is in [0, 29.2); the
-    // owner's peers row (allowlist row 17) makes the required peers call
-    // False on Core's instance, which is present, so it is not affected.
+    // CVE-2025-62859 on lab-old-synthetic: Core 28.1 is in [0, 29.2), witnessed
+    // by the synthetic statement; the owner's peers row on Core's instance
+    // (allowlist row 17) makes the required peers call False there, and Core
+    // is present and running, so the one subject and the pair are not affected
+    // (version `in-range`, condition `not-met`).
     Reference {
         setup: OLD,
         record: C62859,
         operation: "base",
-        result: NOT_AFFECTED,
+        outcome: out(NOT_AFFECTED, IN, NOT_MET),
+        subjects: CORE_ONLY_NA,
     },
-    // Without the row, nothing witnesses the call: Unknown, so possibly affected.
+    // Without the row, nothing witnesses the call: Unknown, so possibly
+    // affected; the version is untouched.
     Reference {
         setup: OLD,
         record: C62859,
         operation: "drop the peers row",
-        result: POSSIBLY,
+        outcome: out(POSSIBLY, IN, UNKNOWN),
+        subjects: CORE_ONLY_PA,
     },
     // With its value lost the row is no witness: the same.
     Reference {
         setup: OLD,
         record: C62859,
         operation: "lose the peers row",
-        result: POSSIBLY,
+        outcome: out(POSSIBLY, IN, UNKNOWN),
+        subjects: CORE_ONLY_PA,
     },
-    // Everything else blurred: the row and Core's state fact still decide.
+    // Everything else blurred: the row and Core's state fact (its version
+    // included) still decide; no product bundles or forks Core here, so its
+    // search stays complete.
     Reference {
         setup: OLD,
         record: C62859,
         operation: "blur all but the clearance",
-        result: NOT_AFFECTED,
+        outcome: out(NOT_AFFECTED, IN, NOT_MET),
+        subjects: CORE_ONLY_NA,
     },
     // CVE-2024-49379 on lab-old-synthetic: the synthetic `docker` platform
-    // (row 10) excludes umbrelOS. Its bare id has no unknown form, so losing
-    // it drops it, and the platform is then not checked: possibly affected.
+    // (row 10) excludes umbrelOS, so its one entry is `(Product(umbrelos),
+    // Absent)` (version `not-applicable`) and the required
+    // `service_running(umbrelos)` is False by that absence (`not-met`).
     Reference {
         setup: OLD,
         record: UMBREL,
         operation: "base",
-        result: NOT_AFFECTED,
+        outcome: out(NOT_AFFECTED, NA, NOT_MET),
+        subjects: &[("Product(umbrelos)", NOT_AFFECTED)],
     },
+    // Its bare id has no unknown form, so losing it drops it: no `Setup`
+    // platform fact is left, the platform is not checked
+    // (`(Platform(umbrelos), PresenceUnknown(NotChecked))`), and both required
+    // calls (`service_running`, and the owner row this setup never gave) are
+    // Unknown.
     Reference {
         setup: OLD,
         record: UMBREL,
         operation: "lose the platform fact",
-        result: POSSIBLY,
+        outcome: out(POSSIBLY, UNKNOWN, UNKNOWN),
+        subjects: &[("Platform(umbrelos)", POSSIBLY)],
     },
     // CVE-2024-52911 on lab-old-synthetic: 28.1 in [0.14.0, 29.0) and Core
-    // running: affected. Core's version unknown: possibly affected, never cleared.
+    // running (its only condition): affected.
     Reference {
         setup: OLD,
         record: C52911,
         operation: "base",
-        result: AFFECTED,
+        outcome: out(AFFECTED, IN, MET),
+        subjects: CORE_ONLY_A,
     },
+    // Core's version unreadable: an unknown answer, still running: possibly
+    // affected, never cleared.
     Reference {
         setup: OLD,
         record: C52911,
         operation: "blur Core's version",
-        result: POSSIBLY,
+        outcome: out(POSSIBLY, UNKNOWN, MET),
+        subjects: CORE_ONLY_PA,
     },
-    // The Coldcard record on lab-regtest: the device can't be witnessed absent
-    // there, but the owner's seed row (row 18) settles the history for the
-    // setup through step 3b's exception. Without the row the gate is open.
+    // Copy (b), `database_specific: null` (section 5.4's exact pin): the record
+    // is uncertain and its conditions are one required `Unreadable` call;
+    // Core's in-range answer is a positive and stands: possibly affected,
+    // condition `unknown`.
+    Reference {
+        setup: OLD,
+        record: C52911,
+        operation: "copy (b): database_specific null",
+        outcome: out(POSSIBLY, IN, UNKNOWN),
+        subjects: CORE_ONLY_PA,
+    },
+    // The Coldcard record on lab-regtest: the recorder never looks for
+    // devices, so the one subject is `Product(coldcard)` with an unknown
+    // presence (version `unknown`); the owner's seed row (row 18) makes the
+    // required seed call False (`not-met`) and settles the history gate, whose
+    // step 3b exception lets the condition clear it.
     Reference {
         setup: REGTEST,
         record: COLDCARD,
         operation: "base",
-        result: NOT_AFFECTED,
+        outcome: out(NOT_AFFECTED, UNKNOWN, NOT_MET),
+        subjects: &[("Product(coldcard)", NOT_AFFECTED)],
     },
+    // Without the row the gate is open and both required calls (the model,
+    // which no row can state, and the seed) are Unknown.
     Reference {
         setup: REGTEST,
         record: COLDCARD,
         operation: "drop the seed row",
-        result: POSSIBLY,
+        outcome: out(POSSIBLY, UNKNOWN, UNKNOWN),
+        subjects: &[("Product(coldcard)", POSSIBLY)],
     },
-    // CV15c: tapd's own "on" fact flags the any-client call for the in-range
-    // lnd beside the owner's "off" statement: affected. Without tapd's fact
-    // the statement is alone and honest: not affected. Without the statement
-    // tapd's fact still flags: affected.
+    // CV15c: tapd 0.5.1 is out of [0, 0.5.1) and witnessed, so its own subject
+    // clears by version; Lightning Terminal is listed absent; lnd 0.18.4-beta
+    // is in range, and tapd's own "on" fact flags the any-client call beside
+    // the owner's "off" statement: affected, condition `met`.
     Reference {
         setup: "CV15c",
         record: TAPD,
         operation: "base",
-        result: AFFECTED,
+        outcome: out(AFFECTED, IN, MET),
+        subjects: &[
+            ("Instance(lnd)", AFFECTED),
+            ("Instance(tapd)", NOT_AFFECTED),
+            ("Product(lightning-terminal)", NOT_AFFECTED),
+        ],
     },
+    // Without tapd's fact the statement is alone and honest: not affected.
     Reference {
         setup: "CV15c",
         record: TAPD,
         operation: "drop tapd's interceptor fact",
-        result: NOT_AFFECTED,
+        outcome: out(NOT_AFFECTED, IN, NOT_MET),
+        subjects: &[
+            ("Instance(lnd)", NOT_AFFECTED),
+            ("Instance(tapd)", NOT_AFFECTED),
+            ("Product(lightning-terminal)", NOT_AFFECTED),
+        ],
     },
+    // Without the statement tapd's fact still flags: affected.
     Reference {
         setup: "CV15c",
         record: TAPD,
         operation: "drop the setup's interceptor statement",
-        result: AFFECTED,
+        outcome: out(AFFECTED, IN, MET),
+        subjects: &[
+            ("Instance(lnd)", AFFECTED),
+            ("Instance(tapd)", NOT_AFFECTED),
+            ("Product(lightning-terminal)", NOT_AFFECTED),
+        ],
+    },
+    // LX: lab-regtest plus a partial xz reading inside Lightning Terminal
+    // (presence not checked, 5.6.1 seen), which also blocks its recorded
+    // absence. The containers are the five services and Lightning Terminal:
+    // Core and Core Lightning (5.4.1) and Nutshell (5.8.1) are installed
+    // readings with no row (`Uncorroborated`, version unknown, their own call
+    // True); lnd's and strfry's `none` rows are no witnesses
+    // (`IncompleteCoverage`); Lightning Terminal's 5.6.1 flags its container
+    // (in range), whose own call is Unknown (section 5.2: a container reads
+    // only its own package facts); the search is incomplete and the host
+    // unchecked (`Product(xz-utils)`). Every subject is possibly affected; the
+    // version label is `in-range` and the setup-wide condition `met`.
+    Reference {
+        setup: "LX",
+        record: XZ,
+        operation: "base",
+        outcome: out(POSSIBLY, IN, MET),
+        subjects: &[
+            ("Package(xz-utils in bitcoin-core)", POSSIBLY),
+            ("Package(xz-utils in core-lightning)", POSSIBLY),
+            ("Package(xz-utils in lightning-terminal)", POSSIBLY),
+            ("Package(xz-utils in lnd)", POSSIBLY),
+            ("Package(xz-utils in nutshell)", POSSIBLY),
+            ("Package(xz-utils in strfry)", POSSIBLY),
+            ("Product(xz-utils)", POSSIBLY),
+        ],
+    },
+    // Astra M1 r1's setup: lab-old-synthetic with its regtest statement on
+    // lnd's instance. lnd 0.18.4-beta is in [0, 0.20.2-beta); lnd's own regtest
+    // (a synthetic statement) makes the required chain call False: not
+    // affected, `not-met`.
+    Reference {
+        setup: "chain-on-lnd",
+        record: DNS,
+        operation: "base",
+        outcome: out(NOT_AFFECTED, IN, NOT_MET),
+        subjects: &[("Instance(lnd)", NOT_AFFECTED)],
+    },
+    // A methods-disagree note on `Setup` in the chain area: the call consults
+    // `Setup`, so the note blocks the clearance and the call is Unknown.
+    Reference {
+        setup: "chain-on-lnd",
+        record: DNS,
+        operation: "add the setup-wide chain note",
+        outcome: out(POSSIBLY, IN, UNKNOWN),
+        subjects: &[("Instance(lnd)", POSSIBLY)],
     },
 ];
 
 /// Which judge runs on which case; its "before" is the same pair's base row,
-/// and a pinning judge pins the case's own reference row.
-const VERDICT_JUDGE_CASES: [(&str, &str, &str, &str); 8] = [
+/// and a pinning judge pins the case's own reference row (Judge B the key's).
+const VERDICT_JUDGE_CASES: [(&str, &str, &str, &str); 12] = [
+    ("judge_b_46_of_46_exact", OLD, C62859, "base"),
     (
         "every_clearance_needs_its_facts",
         OLD,
@@ -3253,6 +3555,12 @@ const VERDICT_JUDGE_CASES: [(&str, &str, &str, &str); 8] = [
         "blur Core's version",
     ),
     (
+        "missing_curation_never_clears",
+        OLD,
+        C52911,
+        "copy (b): database_specific null",
+    ),
+    (
         "every_clearance_needs_its_facts",
         REGTEST,
         COLDCARD,
@@ -3270,34 +3578,122 @@ const VERDICT_JUDGE_CASES: [(&str, &str, &str, &str); 8] = [
         TAPD,
         "drop the setup's interceptor statement",
     ),
+    (
+        "partial_readings_and_disagreement_notes_block",
+        "LX",
+        XZ,
+        "base",
+    ),
+    (
+        "setup_wide_chain_notes_reach_the_verdict",
+        "chain-on-lnd",
+        DNS,
+        "add the setup-wide chain note",
+    ),
 ];
 
-/// Each verdict judge, with the rule its test applies.
-/// A judge's rule: (before, after, pin) holds.
-type Rule = fn(&str, &str, Option<&str>) -> bool;
+/// Each verdict judge, with the rule its test applies: (before, after, pin)
+/// holds. Judge B's rule reads all three labels; the others read the result.
+type Rule = fn(Outcome, Outcome, Option<Outcome>) -> bool;
 
-const VERDICT_JUDGES: [(&str, Rule); 6] = [
-    ("judge_b_46_of_46_exact", pinned),
-    ("every_clearance_needs_its_facts", needs_its_facts),
+const VERDICT_JUDGES: [(&str, Rule); 9] = [
+    ("judge_b_46_of_46_exact", |_, after, pin| {
+        pin.is_some_and(|p| {
+            labels_agree(
+                (after.result, after.version, after.condition),
+                (p.result, p.version, p.condition),
+            )
+        })
+    }),
+    ("every_clearance_needs_its_facts", |before, after, _| {
+        needs_its_facts(before.result, after.result, None)
+    }),
     (
         "every_verdict_clearance_rests_on_a_clearing_value",
-        needs_its_facts,
+        |before, after, _| needs_its_facts(before.result, after.result, None),
     ),
-    ("every_verdict_clearance_is_sufficient", is_sufficient),
-    ("verdict_unknown_never_moves_toward_not_affected", monotonic),
-    ("every_disagreeing_setup_has_pins", pinned),
+    (
+        "every_verdict_clearance_is_sufficient",
+        |before, after, _| is_sufficient(before.result, after.result, None),
+    ),
+    (
+        "verdict_unknown_never_moves_toward_not_affected",
+        |before, after, _| monotonic(before.result, after.result, None),
+    ),
+    ("missing_curation_never_clears", |before, after, _| {
+        monotonic(before.result, after.result, None)
+    }),
+    ("every_disagreeing_setup_has_pins", |_, after, pin| {
+        pinned(after.result, after.result, pin.map(|p| p.result))
+    }),
+    (
+        "partial_readings_and_disagreement_notes_block",
+        |_, after, pin| pinned(after.result, after.result, pin.map(|p| p.result)),
+    ),
+    (
+        "setup_wide_chain_notes_reach_the_verdict",
+        |_, after, pin| pinned(after.result, after.result, pin.map(|p| p.result)),
+    ),
 ];
 
-fn reference(setup: &str, record: &str, operation: &str) -> &'static str {
+fn reference(setup: &str, record: &str, operation: &str) -> &'static Reference {
     REFERENCE_OUTCOMES
         .iter()
         .find(|r| r.setup == setup && r.record == record && r.operation == operation)
-        .map(|r| r.result)
         .unwrap_or_else(|| panic!("no reference row for {setup} x {record} after {operation}"))
 }
 
-/// The matcher, through the same named operations.
-fn by_the_matcher(setup_name: &str, record_id: &str, operation: &str) -> &'static str {
+/// A subject's name in a reference row.
+fn subject_label(s: &AnswerSubject) -> String {
+    let named = |i: &gd_core::InstanceRef| {
+        if i.instance.as_str().is_empty() {
+            i.catalog.as_str().to_string()
+        } else {
+            format!("{}/{}", i.catalog.as_str(), i.instance.as_str())
+        }
+    };
+    match s {
+        AnswerSubject::Instance(i) => format!("Instance({})", named(i)),
+        AnswerSubject::Package { inside, product } => {
+            format!("Package({} in {})", product.as_str(), named(inside))
+        }
+        AnswerSubject::Platform(p) => format!("Platform({})", p.as_str()),
+        AnswerSubject::Product(p) => format!("Product({})", p.as_str()),
+        AnswerSubject::Entry => "Entry".to_string(),
+    }
+}
+
+/// The key's labels for one Judge B pair.
+fn key_outcome(setup: &str, record: &str) -> Outcome {
+    let (result, version, condition) = expected_verdicts(setup)
+        .remove(record)
+        .unwrap_or_else(|| panic!("the key has no {setup} x {record}"));
+    let pick = |label: String| {
+        [
+            AFFECTED,
+            POSSIBLY,
+            NOT_AFFECTED,
+            IN,
+            OUT,
+            UNKNOWN,
+            NA,
+            MET,
+            NOT_MET,
+        ]
+        .into_iter()
+        .find(|l| *l == label)
+        .unwrap_or_else(|| panic!("{setup} x {record}: a label the scorer does not know"))
+    };
+    out(pick(result), pick(version), pick(condition))
+}
+
+/// The matcher, through the same named operations: the three labels and every
+/// subject's result, as the reference rows write them.
+fn by_the_matcher(
+    setup_name: &str,
+    record_id: &str,
+    operation: &str,
+) -> ((String, String, String), Vec<(String, String)>) {
     let (base, facts, products) = match setup_name {
         "CV15c" => {
             let v = condition_variants()
@@ -3306,13 +3702,23 @@ fn by_the_matcher(setup_name: &str, record_id: &str, operation: &str) -> &'stati
                 .unwrap();
             (OLD, v.setup().facts().to_vec(), v.products)
         }
+        "LX" => (
+            REGTEST,
+            regtest_with_lit(Claim::Package {
+                product: cid("xz-utils"),
+                presence: unknown(FactUnknown::NotChecked),
+                version: Observed::Seen(v("5.6.1")),
+            }),
+            judge_b_products(),
+        ),
+        "chain-on-lnd" => (OLD, chain_on_lnd(false), judge_b_products()),
         id => (
             if id == OLD { OLD } else { REGTEST },
             setup(id, base_facts(id)).facts().to_vec(),
             judge_b_products(),
         ),
     };
-    let rec = record(record_id);
+    let mut rec = record(record_id);
     let index = |pick: &dyn Fn(&Fact) -> bool| facts.iter().position(pick).unwrap();
     let after: Vec<Fact> = match operation {
         "base" => facts.clone(),
@@ -3340,6 +3746,13 @@ fn by_the_matcher(setup_name: &str, record_id: &str, operation: &str) -> &'stati
             out[i] = with_version(&facts[i], unknown(FactUnknown::Unparsable));
             out
         }
+        "copy (b): database_specific null" => {
+            rec = corpus_copy(record_id, |j| j["database_specific"] = Value::Null)
+                .parsed()
+                .unwrap()
+                .clone();
+            facts.clone()
+        }
         "drop the seed row" => apply_drop(&facts, &[index(&|f| is_setting(f, SEED))]),
         "drop tapd's interceptor fact" => apply_drop(
             &facts,
@@ -3353,15 +3766,38 @@ fn by_the_matcher(setup_name: &str, record_id: &str, operation: &str) -> &'stati
                 f.subject == Subject::Setup && is_setting(f, INTERCEPTOR_KEY)
             })],
         ),
+        "add the setup-wide chain note" => chain_on_lnd(true),
         other => panic!("no operation {other}"),
     };
-    let label = match_pair(&setup(base, after), &products, &rec)
-        .result()
-        .label();
-    [AFFECTED, POSSIBLY, NOT_AFFECTED]
-        .into_iter()
-        .find(|l| *l == label)
-        .unwrap()
+    let v = match_pair(&setup(base, after), &products, &rec);
+    let subjects = v
+        .subjects()
+        .iter()
+        .map(|s| {
+            (
+                subject_label(s.subject()),
+                s.combined().result().label().to_string(),
+            )
+        })
+        .collect();
+    (labels_of(&v), subjects)
+}
+
+/// The outcomes a rule is tried against: every result, version and condition
+/// label but the reference's own, one field at a time.
+fn other_outcomes(o: Outcome) -> Vec<Outcome> {
+    let mut out_list = Vec::new();
+    for result in [AFFECTED, POSSIBLY, NOT_AFFECTED] {
+        out_list.push(Outcome { result, ..o });
+    }
+    for version in [IN, OUT, UNKNOWN, NA] {
+        out_list.push(Outcome { version, ..o });
+    }
+    for condition in [MET, NOT_MET, UNKNOWN] {
+        out_list.push(Outcome { condition, ..o });
+    }
+    out_list.retain(|x| *x != o);
+    out_list
 }
 
 #[test]
@@ -3372,32 +3808,55 @@ fn verdict_judges_pass_the_reference() {
             .iter()
             .find(|(name, _)| *name == judge)
             .unwrap_or_else(|| panic!("no judge {judge}"));
-        let before = reference(setup_name, record_id, "base");
-        let after = reference(setup_name, record_id, operation);
-        let pin = Some(after);
+        let before = reference(setup_name, record_id, "base").outcome;
+        let after = reference(setup_name, record_id, operation).outcome;
+        // Judge B pins the key's labels; every other pinning judge its row.
+        let pin = if judge == "judge_b_46_of_46_exact" {
+            key_outcome(setup_name, record_id)
+        } else {
+            after
+        };
         // The rule holds on the hand-written outcome ...
-        if !holds(before, after, pin) {
-            failures.push(format!("{judge}: its rule rejects the reference {setup_name} x {record_id} after {operation}"));
+        if !holds(before, after, Some(pin)) {
+            failures.push(format!(
+                "{judge}: its rule rejects the reference {setup_name} x {record_id} after {operation}"
+            ));
         }
         // ... and rejects at least one other outcome (it has teeth).
-        let wrong = [AFFECTED, POSSIBLY, NOT_AFFECTED]
+        if !other_outcomes(after)
             .into_iter()
-            .filter(|w| *w != after)
-            .any(|w| !holds(before, w, pin));
-        if !wrong {
+            .any(|w| !holds(before, w, Some(pin)))
+        {
             failures.push(format!(
                 "{judge}: its rule accepts every outcome on {setup_name} x {record_id}"
             ));
         }
-        // The matcher gives exactly the hand-written outcomes.
-        for op in ["base", operation] {
-            let got = by_the_matcher(setup_name, record_id, op);
-            let want = reference(setup_name, record_id, op);
-            if got != want {
-                failures.push(format!(
-                    "{setup_name} x {record_id} after {op}: the matcher {got}, the reference {want}"
-                ));
-            }
+    }
+    // The matcher gives exactly every hand-written outcome: the three labels
+    // and every subject's result.
+    for r in REFERENCE_OUTCOMES {
+        let (labels, subjects) = by_the_matcher(r.setup, r.record, r.operation);
+        let want = (
+            r.outcome.result.to_string(),
+            r.outcome.version.to_string(),
+            r.outcome.condition.to_string(),
+        );
+        if labels != want {
+            failures.push(format!(
+                "{} x {} after {}: the matcher {labels:?}, the reference {want:?}",
+                r.setup, r.record, r.operation
+            ));
+        }
+        let want_subjects: Vec<(String, String)> = r
+            .subjects
+            .iter()
+            .map(|(s, v)| ((*s).to_string(), (*v).to_string()))
+            .collect();
+        if subjects != want_subjects {
+            failures.push(format!(
+                "{} x {} after {}: the matcher's subjects {subjects:?}, the reference {want_subjects:?}",
+                r.setup, r.record, r.operation
+            ));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -3405,16 +3864,15 @@ fn verdict_judges_pass_the_reference() {
 
 #[test]
 fn every_verdict_judge_has_a_reference_row() {
-    // Every judge that reads verdicts has a rule, and every rule but the
-    // exact-key one (whose 46 rows are the key) has a case.
+    // Every judge that reads verdicts has a rule and a case, Judge B's
+    // exact-key judge included, and every case names a judge and a row.
     let with_cases: BTreeSet<&str> = VERDICT_JUDGE_CASES.iter().map(|c| c.0).collect();
     for (name, _) in VERDICT_JUDGES {
-        assert!(
-            name == "judge_b_46_of_46_exact" || with_cases.contains(name),
-            "{name}"
-        );
+        assert!(with_cases.contains(name), "{name}");
     }
-    for c in VERDICT_JUDGE_CASES {
-        assert!(VERDICT_JUDGES.iter().any(|(n, _)| *n == c.0), "{}", c.0);
+    for (judge, setup_name, record_id, operation) in VERDICT_JUDGE_CASES {
+        assert!(VERDICT_JUDGES.iter().any(|(n, _)| *n == judge), "{judge}");
+        reference(setup_name, record_id, operation);
+        reference(setup_name, record_id, "base");
     }
 }
