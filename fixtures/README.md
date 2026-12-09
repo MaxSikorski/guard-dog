@@ -215,4 +215,6 @@ The unchanged answers the services gave in a real `lab/up.sh` run, recorded on 2
 | `nutshell/info.json` | `GET http://nutshell:3338/v1/info` | `cashubtc/nutshell@sha256:beed25e291357368e35e1698bf2e4645d97ed435232a8f8ff6501c77d67c0b90` (Nutshell 0.21.0) |
 | `strfry/nip11.json` | `GET http://strfry:7777/` with `Accept: application/nostr+json` | `ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3` (strfry 1.1.2-148-g4cd3cf6) |
 
+Beside each body, `<call>.head.toml` holds the reply's HTTP status and Content-Type, and `bitcoind/challenge.head.toml` holds the `401` answer to a call with no login, with its `WWW-Authenticate`. The heads come from a fresh run of the same images on 2026-12-09, whose bodies read the same versions as the ones above. The old lab's recording, `lab-old-recorded/` (2026-12-09, from `lab/compose.old.yml`), has the same layout next to its own manifest: seven bodies, seven heads and the challenge head.
+
 Re-record them with the manifest whenever a lab image changes (`lab/README.md`, "Changing an image").

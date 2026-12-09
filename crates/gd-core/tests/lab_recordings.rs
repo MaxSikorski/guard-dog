@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use regex::Regex;
@@ -121,11 +120,9 @@ fn lab_recordings_are_whole_and_clean() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     let core = Regex::new(r"^/Satoshi:([0-9]+\.[0-9]+\.[0-9]+)/$").unwrap();
     let content_type = Regex::new(r"^[a-z0-9.+/-]+(; ?charset=[A-Za-z0-9-]+)?$").unwrap();
-    let bodies: BTreeSet<_> = CALLS.map(|call| format!("{call}.json")).into();
-    let full: BTreeSet<_> = bodies
+    let full: BTreeSet<_> = CALLS
         .iter()
-        .cloned()
-        .chain(CALLS.map(|call| format!("{call}.head.toml")))
+        .flat_map(|call| [format!("{call}.json"), format!("{call}.head.toml")])
         .chain([CHALLENGE.to_owned()])
         .collect();
 
@@ -133,7 +130,10 @@ fn lab_recordings_are_whole_and_clean() {
         let recording = root.join(name);
         let manifest = fs::read_to_string(recording.join("manifest.toml")).unwrap();
         assert!(!manifest.contains("gdlabcanary-"));
-        let planned = manifest.starts_with("# Planned manifest.");
+        assert!(
+            manifest.starts_with("# Written by lab/up.sh."),
+            "{name}: the manifest must be the one lab/up.sh wrote"
+        );
         let manifest: Table = manifest
             .parse()
             .unwrap_or_else(|_| panic!("{name}: invalid manifest TOML"));
@@ -151,34 +151,14 @@ fn lab_recordings_are_whole_and_clean() {
         assert_eq!(rows.len(), 5);
         assert_eq!(versions.len(), 5);
 
-        let replies = recording.join("replies");
-        let old = name == "lab-old-recorded";
-        if old {
+        if name == "lab-old-recorded" {
             assert_eq!(versions, BTreeMap::from(EXPECTED_OLD));
-            if planned
-                && matches!(replies.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "SKIPPED {name} replies: awaiting the live old-lab recording"
-                );
-                continue;
-            }
-            assert!(
-                !planned,
-                "{name}: replace the planned manifest with the one from the live run"
-            );
         }
+
+        let replies = recording.join("replies");
         assert!(replies.symlink_metadata().unwrap().is_dir());
         let paths = files(&replies);
-        if !old && paths == bodies {
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED {name} HTTP heads: awaiting a fresh current-lab run"
-            );
-        } else {
-            assert_eq!(paths, full, "{name} reply layout");
-        }
+        assert_eq!(paths, full, "{name} reply layout");
         for path in paths {
             let text = fs::read_to_string(replies.join(&path)).unwrap();
             assert!(

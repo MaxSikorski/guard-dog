@@ -1444,40 +1444,20 @@ const MUTATIONS: [(&str, &str, &str); 71] = [
     ),
 ];
 
-/// The real compose file passes every check.
+/// Both real compose files pass every check.
 #[test]
 fn lab_compose_passes_every_check() {
     let problems = check(&read("lab/compose.yml"), PROJECT, &EXPECTED);
     assert!(problems.is_empty(), "problems:\n{}", describe(&problems));
-    if let Some(old) = read_old_compose() {
-        let parsed = parse_compose(&old);
-        let expected = old_services(&parsed);
-        let problems = check(&old, OLD_PROJECT, &expected);
-        assert!(
-            problems.is_empty(),
-            "old lab problems:\n{}",
-            describe(&problems)
-        );
-    }
-}
-
-fn read_old_compose() -> Option<String> {
-    match fs::read_to_string(root().join(OLD_COMPOSE)) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            use std::io::Write;
-            assert!(
-                !root().join("fixtures/lab-old-recorded/replies").exists(),
-                "{OLD_COMPOSE} is missing for the old lab recording"
-            );
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED old Compose checks: {OLD_COMPOSE} awaits the lab-slot image pins"
-            );
-            None
-        }
-        Err(e) => panic!("{OLD_COMPOSE}: {e}"),
-    }
+    let old = read(OLD_COMPOSE);
+    let parsed = parse_compose(&old);
+    let expected = old_services(&parsed);
+    let problems = check(&old, OLD_PROJECT, &expected);
+    assert!(
+        problems.is_empty(),
+        "old lab problems:\n{}",
+        describe(&problems)
+    );
 }
 
 fn parse_compose(text: &str) -> Yaml {
@@ -1506,10 +1486,7 @@ fn old_services(old: &Yaml) -> [Service<'_>; 5] {
 
 #[test]
 fn old_lab_differs_only_in_images_and_versions() {
-    let Some(old) = read_old_compose() else {
-        return;
-    };
-    let old = parse_compose(&old);
+    let old = parse_compose(&read(OLD_COMPOSE));
     let mut current = parse_compose(&read("lab/compose.yml"));
     fn replace(node: &mut Yaml, path: &[&str], new: &Yaml) {
         if let Some((first, rest)) = path.split_first() {
@@ -1595,21 +1572,19 @@ fn lab_readme_lists_every_pinned_image() {
             }
         }
     }
-    if let Some(old) = read_old_compose() {
-        let old = parse_compose(&old);
-        let section = readme.split_once("\n## Old lab\n").unwrap().1;
-        for (name, _, image, version, _) in old_services(&old) {
-            assert!(
-                section.lines().any(|line| {
-                    line.starts_with(&format!("| `{name}` |"))
-                        && line.contains(image)
-                        && line.contains(&format!("| {version} |"))
-                        && line.contains("linux/amd64")
-                        && line.contains("linux/arm64")
-                }),
-                "old image row missing for {name}"
-            );
-        }
+    let old = parse_compose(&read(OLD_COMPOSE));
+    let section = readme.split_once("\n## Old lab\n").unwrap().1;
+    for (name, _, image, version, _) in old_services(&old) {
+        assert!(
+            section.lines().any(|line| {
+                line.starts_with(&format!("| `{name}` |"))
+                    && line.contains(image)
+                    && line.contains(&format!("| {version} |"))
+                    && line.contains("linux/amd64")
+                    && line.contains("linux/arm64")
+            }),
+            "old image row missing for {name}"
+        );
     }
     // The two images the scanner is built from, named in the Dockerfile.
     for line in read("lab/scanner/Dockerfile").lines() {
@@ -2432,9 +2407,6 @@ fn reply_problems(text: &str) -> Vec<String> {
 fn recorded_lab_replies_hold_no_credential_or_public_address() {
     for recording in ["lab-recorded", "lab-old-recorded"] {
         let replies = root().join("fixtures").join(recording).join("replies");
-        if recording == "lab-old-recorded" && !replies.exists() {
-            continue;
-        }
         let mut files = Vec::new();
         walk(&replies, &mut files);
         let bodies: Vec<_> = files
