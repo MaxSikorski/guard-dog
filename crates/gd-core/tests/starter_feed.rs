@@ -48,8 +48,9 @@ const SECRET_TERMS: &[(&str, &str)] = &[
 /// Every reviewed place a step or question names a secret. The list must match
 /// the feed exactly, so it can neither grow quietly nor go stale.
 const SECRETS_NAMED: &[(&str, &str)] = &[
-    // Keep the old seed's backup; a passphrase does not repair the seed; make a
-    // fresh seed with dice. Nothing is typed anywhere.
+    // Check and keep the old seed's backup; a passphrase does not repair the
+    // seed; make a new seed and read its backup back; sign the sweep on the
+    // Coldcard. The old seed's words are never typed into a phone or computer.
     (COLDCARD, "seed"),
     (COLDCARD, "passphrase"),
     // Rotate the macaroons BTCPay Server may have leaked.
@@ -64,9 +65,68 @@ const SECRETS_NAMED: &[(&str, &str)] = &[
 const MOVES: &str = r"(?i)\b(move|moves|moving|moved|send|sends|sending|sent|sweep|sweeps|sweeping|swept|transfer|transfers|transferring|transferred|withdraw|withdraws|withdrawing|withdrew|spend|spends|spending|spent)\b";
 const FUNDS: &str =
     r"(?i)\b(funds?|bitcoins?|btc|coins?|sats?|satoshis?|balances?|money|wallets?)\b";
+/// The one step in the feed that moves funds, reviewed word for word, and its
+/// place in Coldcard's playbook, counted from one.
+const COLDCARD_TRANSFER: &str = "Then sweep the funds to your own new wallet yourself, starting with a small test transaction, and sign the sweep on the Coldcard that holds the old seed; never type the old seed's words into a phone or computer wallet. Guard Dog never holds keys or moves funds.";
+const COLDCARD_TRANSFER_STEP: usize = 7;
 /// The one advisory whose steps may move funds: Coldcard's sweep to the user's
 /// own new wallet, which that step must say, small test first.
 const MOVES_FUNDS: &[&str] = &[COLDCARD];
+
+/// Coldcard's playbook in the order its steps must come, each phrase in exactly
+/// one step: nothing on the device changes before the old seed's backup is
+/// checked, and the old seed stays on the device, with nothing swept, until the
+/// new seed's backup is written and read back.
+const COLDCARD_ORDER: &[(&str, &str)] = &[
+    (
+        "treating a seed of unknown origin as affected",
+        "treat the seed as affected",
+    ),
+    (
+        "checking the old seed's backup",
+        "check the old seed's backup",
+    ),
+    ("updating the firmware", "update the device's firmware"),
+    (
+        "making the new seed while keeping the old one",
+        "make a new seed without clearing the old one",
+    ),
+    (
+        "reading the new seed's backup back",
+        "verify it by reading every word back",
+    ),
+    ("the reviewed transfer", COLDCARD_TRANSFER),
+    (
+        "keeping the old seed and its backup until the transfer is confirmed",
+        "until the transfer is confirmed",
+    ),
+];
+/// Words for clearing a seed. A Coldcard step uses one only in
+/// `KEEPS_THE_OLD_SEED`.
+const CLEARING: &str = r"(?i)\b(clear|clears|clearing|cleared|wipe|wipes|wiping|wiped|erase|erases|erasing|erased|destroy|destroys|destroying|destroyed|reset|resets|resetting|delete|deletes|deleting|deleted|remove|removes|removing|removed)\b";
+const KEEPS_THE_OLD_SEED: &str = "without clearing the old one";
+
+/// The Coldcard facts whose questions ask about the device and firmware that
+/// generated the seed, and when, never the device in use now: a seed restored
+/// onto a fixed or different device keeps the weakness it was made with.
+const SEED_ORIGIN_FACTS: &[&str] = &["hardware_model", "seed_generated_on_firmware_in_range"];
+const GENERATED: &str = r"(?i)\b(generated|created|made)\b";
+const WHEN: &str = r"(?i)\bwhen\b";
+const DEVICE_IN_USE: &str = r"(?i)\b(do|does|are|is) you\b|\byou (use|run|own|have|sign)\b|\b(now|today|current|currently)\b";
+
+/// CVE-2026-119757's macaroon advice, reviewed word for word because it must
+/// hold on every install: BTCPay's own Docker install, Umbrel and other node
+/// platforms, and an external or bare-metal LND. Stolen admin macaroons keep
+/// working until rotated, no update is counted on to rotate them, rotation
+/// comes after the upgrade, and only these two steps name a macaroon.
+const BTCPAY_ROTATION: &str = "Stolen admin macaroons keep working until you rotate them, and no update can be counted on to do that, on any install: BTCPay's own Docker install, Umbrel or another node platform, or an external or bare-metal LND. Once BTCPay Server is upgraded, rotate the macaroons of every LND node that was set up with it or connected to it while it ran an affected version. Use your platform's own macaroon rotation if it has one; otherwise stop LND, delete only its macaroon files and its macaroons.db file, and start it again, which voids every old macaroon. Baking a new macaroon is not enough.";
+const BTCPAY_RECONNECT: &str = "Then connect BTCPay Server again, and any wallet that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus), using the new macaroons.";
+/// Its required LND question and the one step that clears an install, both
+/// about any LND set up with or connected to BTCPay Server, not only one it
+/// takes Lightning payments with.
+const BTCPAY_LND_QUESTION: &str =
+    "Is an LND node set up with, or connected to, this BTCPay Server?";
+const BTCPAY_NO_LND: &str = "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you.";
 
 /// The words a question about the current state may start with.
 const PRESENT_OPENERS: &[&str] = &[
@@ -91,6 +151,11 @@ static SECRETS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
 static MOVE_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(MOVES).unwrap());
 static FUND_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(FUNDS).unwrap());
 static PAST: LazyLock<Regex> = LazyLock::new(|| Regex::new(PAST_CLAUSE).unwrap());
+static CLEARS: LazyLock<Regex> = LazyLock::new(|| Regex::new(CLEARING).unwrap());
+static GENERATED_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(GENERATED).unwrap());
+static WHEN_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(WHEN).unwrap());
+static IN_USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(DEVICE_IN_USE).unwrap());
+static MACAROON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bmacaroons?\b").unwrap());
 
 fn advisories_dir() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../advisories"))
@@ -557,6 +622,152 @@ fn moves_funds(step: &str) -> bool {
     // "Bitcoin Core" names the software, not money.
     let step = step.replace("Bitcoin Core", "the node software");
     MOVE_WORDS.is_match(&step) && FUND_WORDS.is_match(&step)
+}
+
+fn steps_of(entry: &Value) -> Vec<&str> {
+    entry["playbook"]
+        .as_array()
+        .map(|steps| steps.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Coldcard's steps: the reviewed order, the transfer word for word in its
+/// place, and no step that clears a seed.
+fn coldcard_problems(entry: &Value) -> Vec<String> {
+    let steps = steps_of(entry);
+    let mut problems = Vec::new();
+    let mut placed: Vec<(usize, &str)> = Vec::new();
+    for (label, phrase) in COLDCARD_ORDER {
+        let places: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.contains(phrase))
+            .map(|(index, _)| index)
+            .collect();
+        let [place] = places.as_slice() else {
+            problems.push(format!("{COLDCARD}: exactly one step must cover {label}"));
+            continue;
+        };
+        for (earlier_place, earlier) in &placed {
+            if place <= earlier_place {
+                problems.push(format!("{COLDCARD}: {label} must come after {earlier}"));
+            }
+        }
+        placed.push((*place, *label));
+    }
+    if steps.get(COLDCARD_TRANSFER_STEP - 1) != Some(&COLDCARD_TRANSFER) {
+        problems.push(format!(
+            "{COLDCARD}: step {COLDCARD_TRANSFER_STEP} must be the reviewed transfer, word for word"
+        ));
+    }
+    for (index, step) in steps.iter().enumerate() {
+        if CLEARS.is_match(&step.replace(KEEPS_THE_OLD_SEED, "")) {
+            problems.push(format!(
+                "{COLDCARD} step {}: clears a seed; the old seed stays until the transfer is confirmed",
+                index + 1
+            ));
+        }
+    }
+    problems
+}
+
+/// Coldcard's questions about the seed's origin ask which device and firmware
+/// generated it, and when, never about the device in use now.
+fn seed_origin_problems(entry: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut asked = BTreeSet::new();
+    for (index, question) in entry["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(fact) = question["fact"]
+            .as_str()
+            .filter(|fact| SEED_ORIGIN_FACTS.contains(fact))
+        else {
+            continue;
+        };
+        asked.insert(fact);
+        let number = index + 1;
+        let text = question["question"].as_str().unwrap_or_default();
+        if !(GENERATED_WORDS.is_match(text) && text.contains("seed") && WHEN_WORD.is_match(text)) {
+            problems.push(format!(
+                "{COLDCARD} question {number}: ask which device and firmware generated the seed, and when"
+            ));
+        }
+        if IN_USE.is_match(text) {
+            problems.push(format!(
+                "{COLDCARD} question {number}: asks about the device in use now, not the one that generated the seed"
+            ));
+        }
+    }
+    for fact in SEED_ORIGIN_FACTS {
+        if !asked.contains(fact) {
+            problems.push(format!("{COLDCARD}: no question for {fact}"));
+        }
+    }
+    problems
+}
+
+/// BTCPay Server's macaroon advice: the reviewed rotation and reconnection
+/// steps after the upgrade, no other step naming a macaroon, the reviewed LND
+/// question, and the reviewed step for installs with no LND.
+fn macaroon_problems(entry: &Value) -> Vec<String> {
+    let id = BTCPAY_MACAROONS;
+    let steps = steps_of(entry);
+    let mut problems = Vec::new();
+    let once = |text: &str| {
+        let places: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| **step == text)
+            .map(|(index, _)| index)
+            .collect();
+        match places.as_slice() {
+            [place] => Some(*place),
+            _ => None,
+        }
+    };
+    let upgrade = steps
+        .iter()
+        .position(|step| step.contains("Upgrade BTCPay Server to "));
+    match (upgrade, once(BTCPAY_ROTATION), once(BTCPAY_RECONNECT)) {
+        (Some(upgrade), Some(rotation), Some(reconnect))
+            if upgrade < rotation && rotation + 1 == reconnect => {}
+        _ => problems.push(format!(
+            "{id}: the reviewed rotation step, then the reviewed reconnection step, must each come once, after the upgrade step"
+        )),
+    }
+    if once(BTCPAY_NO_LND).is_none() {
+        problems.push(format!(
+            "{id}: the reviewed step for installs with no LND must come once"
+        ));
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let number = index + 1;
+        if MACAROON.is_match(step) && *step != BTCPAY_ROTATION && *step != BTCPAY_RECONNECT {
+            problems.push(format!(
+                "{id} step {number}: names a macaroon outside the reviewed rotation steps"
+            ));
+        }
+        if step.contains("does not apply") && *step != BTCPAY_NO_LND {
+            problems.push(format!(
+                "{id} step {number}: only the reviewed step may clear an install with no LND"
+            ));
+        }
+    }
+    let question = entry["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|question| question["fact"] == "backend_in_use");
+    if question.and_then(|question| question["question"].as_str()) != Some(BTCPAY_LND_QUESTION) {
+        problems.push(format!(
+            "{id}: the LND question must be the reviewed one, about any LND set up with or connected to BTCPay Server"
+        ));
+    }
+    problems
 }
 
 /// Every unsafe step or question, every secret named outside `SECRETS_NAMED`,
@@ -1207,5 +1418,228 @@ fn playbook_steps_never_ask_for_secrets_or_remote_code() {
             .iter()
             .any(|problem| problem.contains("secondary-source reason")),
         "the cited report's link refused"
+    );
+}
+
+#[test]
+fn coldcard_steps_keep_the_old_seed_until_the_new_backup_is_verified() {
+    let feed = load_feed();
+    let entry = by_id(&feed)[COLDCARD].clone();
+    let problems = coldcard_problems(&entry);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        moves_funds(COLDCARD_TRANSFER),
+        "the fund-move check no longer sees the reviewed transfer"
+    );
+
+    let refused = |steps: Vec<Value>, needle: &str| {
+        let mut broken = entry.clone();
+        broken["playbook"] = Value::Array(steps);
+        let problems = coldcard_problems(&broken);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    let steps = entry["playbook"].as_array().unwrap().clone();
+    let swapped = |a: usize, b: usize| {
+        let mut steps = steps.clone();
+        steps.swap(a - 1, b - 1);
+        steps
+    };
+    // The firmware updated before the old backup is checked.
+    refused(
+        swapped(3, 4),
+        "updating the firmware must come after checking the old seed's backup",
+    );
+    // Funds swept before the new seed exists, or before its backup is read back.
+    refused(
+        swapped(5, 7),
+        "the reviewed transfer must come after making the new seed",
+    );
+    refused(
+        swapped(6, 7),
+        "the reviewed transfer must come after reading the new seed's backup back",
+    );
+    // The new backup never read back, or the unknown case left open.
+    let mut dropped = steps.clone();
+    dropped.remove(5);
+    refused(
+        dropped,
+        "exactly one step must cover reading the new seed's backup back",
+    );
+    let mut unknown = steps.clone();
+    unknown[0] =
+        json!("Updating the firmware alone does not repair a seed generated on affected firmware.");
+    refused(
+        unknown,
+        "exactly one step must cover treating a seed of unknown origin as affected",
+    );
+    // The old seed cleared to make room for the new one.
+    let mut cleared = steps.clone();
+    cleared.insert(
+        4,
+        json!("Clear the old seed from the device to make room for the new one."),
+    );
+    refused(cleared, "step 5: clears a seed");
+    let mut reset = steps.clone();
+    reset[4] = json!(
+        reset[4]
+            .as_str()
+            .unwrap()
+            .replace(KEEPS_THE_OLD_SEED, "after a factory reset")
+    );
+    refused(reset, "step 5: clears a seed");
+    // The transfer reworded, or moved from its reviewed place.
+    let mut reworded = steps.clone();
+    reworded[6] = json!(
+        "Then sweep the funds to your own new wallet yourself, starting with a small test transaction."
+    );
+    refused(
+        reworded,
+        "step 7 must be the reviewed transfer, word for word",
+    );
+    let mut moved = steps.clone();
+    let transfer = moved.remove(6);
+    moved.push(transfer);
+    refused(moved, "step 7 must be the reviewed transfer, word for word");
+}
+
+#[test]
+fn coldcard_questions_ask_about_the_device_that_generated_the_seed() {
+    let feed = load_feed();
+    let entry = by_id(&feed)[COLDCARD].clone();
+    let problems = seed_origin_problems(&entry);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let refused = |position: usize, question: &str, needle: &str| {
+        let mut broken = entry.clone();
+        broken["questions"][position]["question"] = json!(question);
+        let problems = seed_origin_problems(&broken);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: question {position}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    // The current signer instead of the device that generated the seed: a seed
+    // made on an affected Mk3 and restored onto another device would be cleared.
+    refused(
+        0,
+        "Which Coldcard model do you use?",
+        "question 1: ask which device and firmware generated the seed, and when",
+    );
+    refused(
+        0,
+        "Which Coldcard model do you use?",
+        "question 1: asks about the device in use now",
+    );
+    refused(
+        0,
+        "Which Coldcard model generated your wallet seed?",
+        "question 1: ask which device and firmware generated the seed, and when",
+    );
+    refused(
+        0,
+        "Which device generated your wallet seed, and when? Which Coldcard do you sign with now?",
+        "question 1: asks about the device in use now",
+    );
+    refused(
+        1,
+        "Which firmware version and release track does your Coldcard run today?",
+        "question 2: asks about the device in use now",
+    );
+    let mut broken = entry.clone();
+    broken["questions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|question| question["fact"] != "hardware_model");
+    assert!(
+        seed_origin_problems(&broken)
+            .iter()
+            .any(|problem| problem.contains("no question for hardware_model")),
+        "a missing origin question accepted"
+    );
+}
+
+#[test]
+fn btcpay_macaroon_advice_holds_for_every_install() {
+    let feed = load_feed();
+    let entry = by_id(&feed)[BTCPAY_MACAROONS].clone();
+    let problems = macaroon_problems(&entry);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let refused = |broken: &Value, needle: &str| {
+        let problems = macaroon_problems(broken);
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "not refused: {needle}\ngot:\n{}",
+            problems.join("\n")
+        );
+    };
+    let steps = entry["playbook"].as_array().unwrap().clone();
+    let upgrade = steps
+        .iter()
+        .position(|step| step.as_str().unwrap().contains("Upgrade BTCPay Server to "))
+        .unwrap();
+    // An update said to give LND new macaroons: true at most for BTCPay's own
+    // Docker install, and even there new macaroons need not void the old ones.
+    let mut broken = entry.clone();
+    broken["playbook"][upgrade] = json!(format!(
+        "{} A standard update also gives LND new macaroons.",
+        steps[upgrade].as_str().unwrap()
+    ));
+    refused(
+        &broken,
+        "names a macaroon outside the reviewed rotation steps",
+    );
+    // Rotation asked for only when LND is reachable another way.
+    let mut broken = entry.clone();
+    for step in broken["playbook"].as_array_mut().unwrap() {
+        if step == BTCPAY_ROTATION {
+            *step = json!(
+                "Stolen admin macaroons keep working until they are rotated. If LND is also reachable another way (your own reverse proxy, Tor service or forwarded port), rotate its macaroons yourself."
+            );
+        }
+    }
+    refused(&broken, "the reviewed rotation step");
+    refused(
+        &broken,
+        "names a macaroon outside the reviewed rotation steps",
+    );
+    // Rotation before the upgrade, while the flaw can leak the new macaroons.
+    let mut broken = entry.clone();
+    let playbook = broken["playbook"].as_array_mut().unwrap();
+    let rotation = playbook
+        .iter()
+        .position(|step| step == BTCPAY_ROTATION)
+        .unwrap();
+    let moved = playbook.remove(rotation);
+    playbook.insert(upgrade, moved);
+    refused(&broken, "must each come once, after the upgrade step");
+    // The question and the clearing step narrowed to Lightning payments.
+    let mut broken = entry.clone();
+    for question in broken["questions"].as_array_mut().unwrap() {
+        if question["fact"] == "backend_in_use" {
+            question["question"] = json!("Does BTCPay Server use LND for Lightning payments?");
+        }
+    }
+    refused(&broken, "the LND question must be the reviewed one");
+    let mut broken = entry.clone();
+    for step in broken["playbook"].as_array_mut().unwrap() {
+        if step == BTCPAY_NO_LND {
+            *step = json!(
+                "If you do not use LND, upgrade anyway; the credential theft risk does not apply to you."
+            );
+        }
+    }
+    refused(
+        &broken,
+        "the reviewed step for installs with no LND must come once",
+    );
+    refused(
+        &broken,
+        "only the reviewed step may clear an install with no LND",
     );
 }

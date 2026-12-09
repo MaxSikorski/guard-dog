@@ -102,6 +102,23 @@ to allowlists, not just a list of bad phrases:
   exactly, so it can neither grow quietly nor go stale.
 - Exactly one step in the feed moves funds: Coldcard's sweep to your own new
   wallet, small test first.
+- Coldcard's steps come in a fixed order: a seed of unknown origin is treated
+  as affected; the old seed's backup is checked before anything on the device
+  changes; then the firmware is updated; the new seed is made without
+  clearing the old one; its backup is read back; only then come the transfer
+  and, last, keeping the old seed and backup until the transfer is confirmed.
+  No step clears a seed. Its questions about the seed ask which device and
+  firmware generated it, and when, never which device is in use now: a seed
+  restored onto a fixed or different device keeps the weakness it was made
+  with.
+- BTCPay Server's macaroon advice (CVE-2026-119757) is held word for word,
+  because it must hold on every install: BTCPay's own Docker install, Umbrel
+  and other node platforms, and an external or bare-metal LND. Stolen admin
+  macaroons keep working until you rotate them, no update is counted on to do
+  it, and rotation comes after the upgrade. Only the rotation and
+  reconnection steps name a macaroon. The LND question and the step that
+  clears an install with no LND cover any LND set up with or connected to
+  BTCPay Server.
 - None of these phrases appears: "paste", "type your seed", "enter your seed",
   "mnemonic into", "private key", "send your funds to" (or bitcoin, or sats),
   `curl`, `wget`, a pipe into `sh`, `bash <(`, "password into", "macaroon

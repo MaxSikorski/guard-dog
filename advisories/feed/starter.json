@@ -646,7 +646,7 @@
         },
         {
           "fact": "backend_in_use",
-          "question": "Does BTCPay Server use LND for Lightning payments?"
+          "question": "Is an LND node set up with, or connected to, this BTCPay Server?"
         },
         {
           "fact": "web_ui_reachable_from_internet",
@@ -662,12 +662,13 @@
         }
       ],
       "playbook": [
-        "Check the BTCPay Server version and whether it uses LND for Lightning payments.",
-        "If it uses LND and runs a version before 2.4.2, including the 2.4.2 release candidates, take BTCPay Server offline now if you cannot upgrade right away.",
-        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory). In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead. A standard update also gives LND new macaroons.",
-        "Stolen admin macaroons keep working until they are rotated. If LND is also reachable another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus), rotate its macaroons yourself.",
-        "If the server used LND while affected, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
-        "If you do not use LND, upgrade anyway; the credential theft risk does not apply to you."
+        "Check the BTCPay Server version and whether an LND node is set up with it or connected to it.",
+        "If BTCPay Server runs a version before 2.4.2, including the 2.4.2 release candidates, and an LND node is set up with it or connected to it, take BTCPay Server offline now if you cannot upgrade right away.",
+        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory). In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead.",
+        "Stolen admin macaroons keep working until you rotate them, and no update can be counted on to do that, on any install: BTCPay's own Docker install, Umbrel or another node platform, or an external or bare-metal LND. Once BTCPay Server is upgraded, rotate the macaroons of every LND node that was set up with it or connected to it while it ran an affected version. Use your platform's own macaroon rotation if it has one; otherwise stop LND, delete only its macaroon files and its macaroons.db file, and start it again, which voids every old macaroon. Baking a new macaroon is not enough.",
+        "Then connect BTCPay Server again, and any wallet that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus), using the new macaroons.",
+        "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
+        "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you."
       ]
     },
     {
@@ -973,11 +974,11 @@
       "questions": [
         {
           "fact": "hardware_model",
-          "question": "Which Coldcard model do you use?"
+          "question": "Which device generated your wallet seed, and when? If it was a Coldcard, which model?"
         },
         {
           "fact": "seed_generated_on_firmware_in_range",
-          "question": "Which firmware version and release track were installed when you created the wallet seed?"
+          "question": "Which firmware version and release track did that device run when it generated the seed?"
         },
         {
           "fact": "seed_built_with_50_or_more_dice_rolls",
@@ -1022,12 +1023,14 @@
         }
       ],
       "playbook": [
-        "Updating the firmware alone does not repair a seed made on affected firmware. For the device itself, upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed.",
-        "Confirm that you still have the backup of the old seed, and keep it.",
-        "A strong, unique passphrase lowers the risk but does not repair the seed.",
-        "If the seed was made on affected firmware without at least 50 independent, private dice rolls, create a fresh seed with dice, on the updated device or on a second device, following Coinkite's instructions.",
-        "Then sweep the funds to your own new wallet yourself, starting with a small test transaction. Guard Dog never holds keys or moves funds.",
-        "Keep the old backup until the transfer is confirmed."
+        "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you sign with today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
+        "A strong, unique passphrase lowers the risk but does not repair the seed; still migrate to a new seed as soon as practical.",
+        "Before you change anything on the device, check the old seed's backup: make sure it is complete and correct by comparing it with the device, or by restoring it on a second hardware device and comparing the wallet fingerprint. Keep it.",
+        "Only then update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed.",
+        "If the seed was generated on affected firmware, or you cannot tell, and was not built with at least 50 independent, private dice rolls, make a new seed without clearing the old one: on a second device whose firmware is not affected, or as a separate seed on the updated Coldcard if Coinkite's instructions for your model allow it. If the firmware that makes the new seed may be affected, use at least 50 independent, private dice rolls.",
+        "Write down the new seed's backup, then verify it by reading every word back against the device that made it. Do not sweep anything until it matches.",
+        "Then sweep the funds to your own new wallet yourself, starting with a small test transaction, and sign the sweep on the Coldcard that holds the old seed; never type the old seed's words into a phone or computer wallet. Guard Dog never holds keys or moves funds.",
+        "Keep the old backup, and the old seed on the device, until the transfer is confirmed."
       ]
     },
     {
