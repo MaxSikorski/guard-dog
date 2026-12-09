@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Remove Guard Dog's regtest lab completely: containers, the lab network, any
-# volume, and lab/.data (the generated regtest logins and the manifest).
+# Remove both Guard Dog regtest lab projects: containers, networks, volumes
+# and lab/.data (the generated regtest logins and manifest).
 # The pulled images stay cached so the next start is quick.
 set -euo pipefail
 
 LAB_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT=gd-lab
 # shellcheck source=lab/lib.sh
 . "$LAB_DIR/lib.sh"
 
 # `lab/down.sh --unlock` removes a lock left behind by a crashed run. Never automatic.
-case "${1:-}" in
-  "") ;;
-  --unlock) lab_force_unlock; exit $? ;;
+case "$#:${1-}" in
+  0:) ;;
+  1:--unlock) lab_force_unlock; exit $? ;;
   *) echo "usage: lab/down.sh [--unlock]" >&2; exit 2 ;;
 esac
 
@@ -22,5 +21,10 @@ lab_lock || { echo "lab/down.sh: FAILED: could not take the lab lock" >&2; exit 
 trap lab_unlock EXIT
 trap 'exit 130' INT TERM HUP
 
-lab_teardown || { echo "lab/down.sh: FAILED: the lab was not fully removed" >&2; exit 1; }
-echo "gd-lab removed: 0 containers, 0 networks, 0 volumes, lab/.data deleted"
+failed=0
+for project in gd-lab gd-lab-old; do
+  lab_teardown "$project" || { echo "lab/down.sh: FAILED: $project was not fully removed" >&2; failed=1; }
+done
+[ "$failed" = 0 ] || exit 1
+rm -rf "$LAB_DIR/.data" || { echo "lab/down.sh: FAILED: could not remove lab/.data" >&2; exit 1; }
+echo "gd-lab and gd-lab-old removed: 0 containers, 0 networks, 0 volumes, lab/.data deleted"

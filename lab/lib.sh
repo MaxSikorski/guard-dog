@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Shared by lab/up.sh and lab/down.sh (sourced, never run on its own).
-# The caller sets LAB_DIR and PROJECT=gd-lab first.
+# The caller sets LAB_DIR first.
 
 LOCK="$LAB_DIR/.lock"
 
@@ -51,17 +51,28 @@ lab_force_unlock() {
   echo "lab: lock removed"
 }
 
-# Remove the lab completely. By project name only, so it works even if
-# lab/.data/lab.env is already gone. The caller must hold the lock.
+lab_project_resources() {
+  local project=$1
+  local filter="label=com.docker.compose.project=$project"
+  docker ps -aq --filter "$filter" &&
+    docker network ls -q --filter "$filter" &&
+    docker volume ls -q --filter "$filter"
+}
+
+# Remove one lab by project name, even when .data/lab.env is gone.
+# The caller must hold the lock.
 lab_teardown() {
-  local left_c left_n left_v
-  docker compose -p "$PROJECT" down --volumes --remove-orphans --timeout 10 || return 1
-  rm -rf "$LAB_DIR/.data" || return 1
-  left_c="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | wc -l | tr -d ' ')" || return 1
-  left_n="$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l | tr -d ' ')" || return 1
-  left_v="$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l | tr -d ' ')" || return 1
-  if [ "$left_c$left_n$left_v" != "000" ]; then
-    echo "lab: FAILED: left behind $left_c containers, $left_n networks, $left_v volumes" >&2
+  local project=${1-} remaining
+  case "$project" in
+    gd-lab | gd-lab-old) ;;
+    *) echo "lab: refusing to tear down an unknown project" >&2; return 1 ;;
+  esac
+  remaining="$(lab_project_resources "$project")" || return 1
+  [ -n "$remaining" ] || return 0
+  docker compose -p "$project" down --volumes --remove-orphans --timeout 10 || return 1
+  remaining="$(lab_project_resources "$project")" || return 1
+  if [ -n "$remaining" ]; then
+    echo "lab: FAILED: $project still has containers, networks or volumes" >&2
     return 1
   fi
 }

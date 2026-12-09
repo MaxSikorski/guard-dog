@@ -31,7 +31,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 /// Count of `[[version.examples]]` in `catalog/lnd.toml`.
-const LND_EXAMPLES: usize = 1;
+const LND_EXAMPLES: usize = 2;
 
 const SEED: u64 = 0x0000_0000_2026_1117;
 

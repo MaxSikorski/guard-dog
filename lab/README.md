@@ -4,10 +4,10 @@ A throwaway copy of a small Bitcoin and Nostr setup, for testing Guard Dog again
 
 ```bash
 lab/up.sh     # start from cold, fund and open a Lightning channel, print a summary
-lab/down.sh   # remove everything: containers, network, volumes, lab/.data
+lab/down.sh   # remove both projects' containers, networks, volumes and lab/.data
 ```
 
-You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.sh` refuses to start a second one.
+You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time: `up.sh` refuses to start while either lab has anything left, even stopped containers, a network or a volume (`lab/down.sh` removes both).
 
 ## What `up.sh` does
 
@@ -25,9 +25,9 @@ You need Docker with Compose v2, `jq` and `openssl`. Run one lab at a time; `up.
    - LND with no macaroon: `GET /v1/state` returns a state.
    - LND with the `info:read` macaroon: `GET /v2/versioner/version` returns the manifest's version, and `GET /v1/balance/blockchain` is refused with a permission error.
    - `clnrest` with the rune: `POST /v1/getinfo` returns the manifest's version, and `POST /v1/listfunds` is refused.
-   - The raw replies to the version calls (bitcoind `getnetworkinfo` and `getblockchaininfo`, LND `/v1/state` and `/v2/versioner/version`, `clnrest` `getinfo`, Nutshell `GET /v1/info`, strfry's NIP-11 page) are saved byte for byte (no trailing newline added) in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. `fixtures/lab-recorded/replies/` holds a recorded copy (`fixtures/README.md`).
+   - The seven raw reply bodies are saved byte for byte in `lab/.data/replies/<service>/<call>.json`. If one holds a canary, a password, the mint key, the macaroon (hex, base64 or base64url), the rune or an rpcauth salt and hash, the run fails instead of saving it. Each body must be one JSON object (and bitcoind's `getblockchaininfo` say `regtest`, LND's state be one the catalog knows). Each `.head.toml` records the HTTP status and the validated Content-Type. The separate `bitcoind/challenge.head.toml` also records the verified WWW-Authenticate header. `fixtures/lab-recorded/replies/` holds the current lab recording, and `fixtures/lab-old-recorded/` the old lab's (see "Old lab" below).
 7. Reads each service's version from the service itself and checks it against the version its pinned image is labelled with.
-8. Writes `lab/.data/manifest.toml` in Judge A's format: the services and versions that are really there, plus the containers' arch, block storage and exposure, read-only from `docker inspect`.
+8. Writes `lab/.data/manifest.toml` (`manifest-old.toml` with `--old`) in Judge A's format: the services and versions that are really there, plus the containers' arch, block storage and exposure, read-only from `docker inspect`.
 9. Prints a summary. If the whole start takes over 5 minutes, that counts as a failure (exit 4). If a step fails before all three chain checks pass, or you press Ctrl-C before all three chain checks pass, the lab removes itself. A later failure leaves the lab running so you can look; `lab/down.sh` cleans up. `lab/up.sh` and `lab/down.sh` share a lock (`lab/.lock`, which names the process holding it), so two can never run at once. A lock is never taken over automatically, even one left by a crash: once you have checked that no lab script is running, `lab/down.sh --unlock` removes it. Both scripts share `lab/lib.sh` for the lock and the teardown.
 
 ## The services
@@ -57,6 +57,26 @@ strfry is GPL-3.0. The lab only runs strfry's own upstream image as a separate t
 
 The mint uses Nutshell's `FakeWallet` backend: it has no real Lightning connection, so it can't pay or be paid.
 
+## Old lab
+
+`lab/up.sh --old` selects `lab/compose.old.yml` and writes `lab/.data/manifest-old.toml`. It uses the same regtest checks, narrow logins, and recording steps as the current lab. Both projects use the same isolated subnet, share one lock, and are removed by `lab/down.sh`.
+
+`lab/compose.old.yml` is a copy of `compose.yml` with only the project name (`gd-lab-old`), four image pins, their version labels and the comments changed. `lab_compose.rs` checks that nothing else differs, and holds the old file to its own reviewed table, `EXPECTED_OLD`, which takes strfry from the current lab's table. `lab_recordings.rs` holds each recording to the images and versions its own compose file pins, so changing an image in either lab fails the tests until that lab is re-recorded. On 2026-12-09 each old tag was resolved with `docker buildx imagetools inspect` and pinned by its index digest. Each index lists linux/amd64 and linux/arm64, and each image was built long before the 14-day minimum (build dates below, from the image config of both platforms).
+
+| Service | Version | Pinned image (index digest) | Resolved from tag | Pinned; image built | Platforms |
+|---|---|---|---|---|---|
+| `bitcoind` | 28.1 | `bitcoin/bitcoin@sha256:f332e1117453886b704e8f985dc21594917e79422860effe7842f2aa45a3ac6e` | `bitcoin/bitcoin:28.1` | 2026-12-09; built 2025-03-28 | linux/amd64, linux/arm64 |
+| `cln` | 25.12.1 | `elementsproject/lightningd@sha256:618eed33ba923cc459164bba38e8c554f97113f730a2f96e8423b18c0c515d9d` | `elementsproject/lightningd:v25.12.1` | 2026-12-09; built 2026-01-15 | linux/amd64, linux/arm64 |
+| `lnd` | 0.18.4-beta | `lightninglabs/lnd@sha256:e44e6296611cb60c5d8382c69ab959281f4f9b96e2249949829d90752bc0df99` | `lightninglabs/lnd:v0.18.4-beta` | 2026-12-09; built 2024-12-17 | linux/amd64, linux/arm64 |
+| `nutshell` | 0.17.0 | `cashubtc/nutshell@sha256:a1a6dd26d4354e520f144622469e3ab0c92a94d32a670a4a5256dcd1537cc7d7` | `cashubtc/nutshell:0.17.0` | 2026-12-09; built 2025-05-19 | linux/amd64, linux/arm64 |
+| `strfry` | 1.1.2-148-g4cd3cf6 | `ghcr.io/hoytech/strfry@sha256:36f1886d185a88ca57c66ebe52e6e9e8428dac2486eea0a5d50ff934f18b60c3` | the current lab's pin | 2026-11-16 (current lab); built 2026-09-04 | linux/amd64, linux/arm64 |
+
+Core Lightning runs 25.12.1, not the planned 25.09. The official `v25.09` image was built without its release tag, so `lightningd --version` and clnrest's `getinfo` report the commit `23b4d99` instead of a version, and `lab/up.sh` refuses a service whose version doesn't match its label. The plan's fallback for Core Lightning is the newest 25.x release with clnrest: that is 25.12.1, which reports `v25.12.1` and is still below the 26.06.8 fix of the one Core Lightning advisory in the corpus.
+
+Both recordings were made on 2026-12-09 on the Mac (arm64), one lab at a time, with no other lab or heavy build running. `lab/up.sh --old` passed every check, from cold start to funded channel in 73 s with the images cached, with about 290 MiB in use by the five containers. Its manifest and all 15 reply files (seven bodies, seven heads and `bitcoind/challenge.head.toml`) are in `fixtures/lab-old-recorded/`. A fresh run of the current lab (74 s) gave the eight HTTP heads now in `fixtures/lab-recorded/replies/`. Its bodies read the same versions as the committed ones, which keep their bytes. Every file was read for canaries, passwords, the mint key, macaroons, runes, seeds and addresses before it was copied, and `lab/down.sh` left 0 containers, networks and volumes in both projects. `lab_recordings.rs` requires both recordings.
+
+To record again, make sure no other lab or heavy build is running. Start the current lab, compare the versions in its fresh bodies with the committed ones, copy only the eight HTTP heads into `fixtures/lab-recorded/replies/`, and run `lab/down.sh`. Then start the old lab, read every recorded file for credentials and canaries, copy `lab/.data/manifest-old.toml` to `fixtures/lab-old-recorded/manifest.toml` and `lab/.data/replies/` to `fixtures/lab-old-recorded/replies/`, and run `lab/down.sh`. Confirm both projects are empty before running the offline gate.
+
 ## How it's locked down
 
 - **Isolated:** one internal Docker network (`172.29.208.0/24`) with no route out, not even to the internet, and in `isolated` bridge mode so the lab has no address on your machine to reach. No port is published on your machine; `up.sh` works through `docker compose exec`.
@@ -66,7 +86,7 @@ The mint uses Nutshell's `FakeWallet` backend: it has no real Lightning connecti
 - **Every container:** a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, a non-root user, and limits on memory, swap, CPU and processes.
 - **Memory:** limits add up to 1,920 MiB for the five services and 192 MiB more for the two tools (2,112 MiB in all), under the 4 GiB budget for running the lab next to a Rust build. In practice the lab peaks at about 450 MiB.
 
-`crates/gd-core/tests/lab_compose.rs` checks all of this in every `cargo test`, and proves its checks catch 71 kinds of unsafe change in the compose file, and a further 9 in `up.sh`.
+`crates/gd-core/tests/lab_compose.rs` checks all of this in every `cargo test`, and proves its checks catch 71 kinds of unsafe change in the compose file, 6 wrong pins in the old compose file, and a further 9 in `up.sh`.
 
 ## The scanner image
 
@@ -96,6 +116,8 @@ The build context is an allowlist (`.dockerignore`): only `Cargo.toml`, `Cargo.l
 3. Update the digest and the `org.guard-dog.lab.expected-version` label in `compose.yml`, the table above, and the expected list in `crates/gd-core/tests/lab_compose.rs`. (The probe has no version label; its digest sits in `TOOLS` there. The two build-stage and runtime digests in `lab/scanner/Dockerfile` are changed the same way, checked by the same test.)
 4. Run `cargo test --locked -p gd-core --test lab_compose` before starting anything, so the isolation checks pass first.
 5. Run `lab/up.sh`, copy `lab/.data/manifest.toml` over `fixtures/lab-recorded/manifest.toml` as it is (versions and image references only, no credentials) and `lab/.data/replies/` over `fixtures/lab-recorded/replies/` (after searching it for `gdlabcanary-`, the macaroon, the rune and home paths), and update the `lab-regtest` versions in `fixtures/expected-matches.toml`. Run `GD_LAB=1 cargo test --locked` while the lab is up, so the recorded and the live manifest are both compared, then `lab/down.sh`.
+
+For an image in the old lab, the same steps use `compose.old.yml`, the old-lab table above and `EXPECTED_OLD` in `lab_compose.rs`, then `lab/up.sh --old`: copy `lab/.data/manifest-old.toml` to `fixtures/lab-old-recorded/manifest.toml` and `lab/.data/replies/` to `fixtures/lab-old-recorded/replies/` (after the same search), then `lab/down.sh`. strfry is shared: `EXPECTED_OLD` takes it from `EXPECTED`, so changing it changes both compose files, both tables and both recordings. `lab_recordings.rs` fails until each recording was made from the images its own compose file pins.
 
 ## Growing the lab later
 

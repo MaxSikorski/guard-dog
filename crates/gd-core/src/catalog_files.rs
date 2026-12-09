@@ -13,6 +13,9 @@
 macro_rules! entry {
     ($id:literal) => {{
         const TEXT: &str = include_str!(concat!("../../../catalog/", $id, ".toml"));
+        // The whole file is scanned however long it takes (every rule is linear in the
+        // length); rustc's step budget for constants is no reason to stop.
+        #[allow(long_running_const_eval)]
         const _: () = assert!(
             crate::catalog_scan::credential_line(TEXT) == 0,
             concat!(

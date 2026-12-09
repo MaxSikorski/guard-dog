@@ -10,69 +10,17 @@
 //!   parameters.
 //! - [`bitcoind`]: a Bitcoin Core login must be refused a canary call by
 //!   `rpcwhitelist`.
-//! - [`check`]: Guard Dog's own process must not be root.
+//! - [`check`]: checks Guard Dog's own process facts for excess privileges.
 //!
 //! No refusal or accepted value ever holds credential bytes, so none can
 //! print them with `Display` or `Debug`.
 
-use std::fmt;
-
 pub mod bitcoind;
 pub mod macaroon;
+mod process;
 pub mod rune;
 
-/// What the binary learned about Guard Dog's own process.
-///
-/// Capabilities, groups and socket access are added here later; the struct is
-/// `#[non_exhaustive]` so adding them breaks no caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ProcessFacts {
-    /// The effective user id the process runs as.
-    pub euid: u32,
-}
-
-impl ProcessFacts {
-    /// Facts for a process running as this effective user id.
-    pub fn new(euid: u32) -> Self {
-        Self { euid }
-    }
-}
-
-/// A reason Guard Dog's own process is not safe to start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Refusal {
-    /// The process runs as root (user id 0).
-    RunningAsRoot,
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Refusal::RunningAsRoot => f.write_str(
-                "Guard Dog never runs as root: a watchdog with full control of the machine is itself something to guard against. \
-                 Start it as its own unprivileged user (the packaged service does this with User=guard-dog).",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Refusal {}
-
-/// Refuses an unsafe start. `Ok` means every check passed; `Err` lists every
-/// reason, in a fixed order.
-pub fn check(facts: &ProcessFacts) -> Result<(), Vec<Refusal>> {
-    let mut refusals = Vec::new();
-    if facts.euid == 0 {
-        refusals.push(Refusal::RunningAsRoot);
-    }
-    if refusals.is_empty() {
-        Ok(())
-    } else {
-        Err(refusals)
-    }
-}
+pub use process::{CredentialPath, PrivilegedGroup, ProcessFacts, Refusal, RuntimeSocket, check};
 
 /// A tiny bounded reader over bytes, shared by the macaroon decoder.
 /// It never indexes, so it cannot panic.
