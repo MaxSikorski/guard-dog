@@ -30,6 +30,9 @@
 //! at most 16 KiB, exact keys, the exact format line, ids from `[a-z0-9-]`,
 //! versions from `lab/up.sh`'s `plain()` characters, a printable-ASCII
 //! description. Nothing from it reaches an error message unless it is an id.
+//! That reader and the `# image` and `# ... reported` rules live in
+//! `common/mod.rs`, shared with `lab_recordings.rs`, which holds both
+//! committed recordings to their own compose files.
 //!
 //! Adding Judge A or Judge C: a row in `JUDGES` naming the families it reads,
 //! and each back end filling those families (for the lab, a new allowlisted
@@ -44,14 +47,20 @@
     clippy::panic
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::VarError;
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::PathBuf;
 
+use common::{
+    MANIFEST_RECORDS, MANIFEST_WORDS, MAX_MANIFEST_BYTES, MAX_SERVICES, View, check_reported,
+    compose_products, identity, manifest_images, manifest_reported, parse_manifest, read,
+    read_manifest_file, root, version_from_reported,
+};
 use toml::{Table, Value};
-use yaml_rust2::YamlLoader;
 
 const FIXTURE_FILE: &str = "fixtures/expected-matches.toml";
 const FIXTURE_SETUP: &str = "lab-regtest";
@@ -59,34 +68,6 @@ const RECORDED_FILE: &str = "fixtures/lab-recorded/manifest.toml";
 const LIVE_FILE: &str = "lab/.data/manifest.toml";
 const COMPOSE_FILE: &str = "lab/compose.yml";
 const UP_SH: &str = "lab/up.sh";
-
-const MANIFEST_KEYS: [&str; 10] = [
-    "arch",
-    "block_storage",
-    "chain",
-    "description",
-    "exposure",
-    "format",
-    "platform",
-    "recorder",
-    "service",
-    "source",
-];
-const MANIFEST_SERVICE_KEYS: [&str; 2] = ["id", "version"];
-const MANIFEST_RECORDER: &str = "lab/up.sh format 1";
-const MAX_SERVICES: usize = 32;
-/// A real manifest is about 2 KB; anything over this is refused unread.
-const MAX_MANIFEST_BYTES: usize = 16 * 1024;
-const MAX_DESCRIPTION: usize = 200;
-
-/// What a back end says about a setup: the families of facts it records, and
-/// the facts themselves as sorted `key -> value` pairs. A key's family is its
-/// first word: `chain`, `platform`, `service lnd`, `package lnd xz-utils`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct View {
-    records: &'static [&'static str],
-    facts: BTreeMap<String, String>,
-}
 
 /// The fact families each back end records.
 const FIXTURE_RECORDS: &[&str] = &[
@@ -97,24 +78,6 @@ const FIXTURE_RECORDS: &[&str] = &[
     "package",
     "platform",
     "service",
-    "source",
-];
-const MANIFEST_RECORDS: &[&str] = &[
-    "arch",
-    "block_storage",
-    "chain",
-    "exposure",
-    "platform",
-    "service",
-    "source",
-];
-/// The one-word facts a manifest records, each `[a-z0-9-]`.
-const MANIFEST_WORDS: [&str; 6] = [
-    "arch",
-    "block_storage",
-    "chain",
-    "exposure",
-    "platform",
     "source",
 ];
 
@@ -155,88 +118,6 @@ struct Comparison {
 
 fn family(key: &str) -> &str {
     key.split(' ').next().unwrap_or(key)
-}
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn read(rel: &str) -> String {
-    fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
-}
-
-/// Open for reading without following a symlink and without waiting on a FIFO.
-fn open_no_follow(path: &Path) -> std::io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::File::open(path)
-    }
-}
-
-/// Which file a `Metadata` is: (device, inode) on Unix.
-fn identity(m: &fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        (m.dev(), m.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = m;
-        (0, 0)
-    }
-}
-
-/// Read at most `MAX_MANIFEST_BYTES` + 1 bytes, so an oversized file is never
-/// loaded whole. `NotFound` is `Ok(None)`; every other error, and a symlink,
-/// folder, FIFO or other odd file, is an error (never a skip).
-///
-/// The path is looked at first (`symlink_metadata`, so a FIFO is refused
-/// before an open that would wait for a writer, and a symlink is refused),
-/// then opened with `O_NOFOLLOW | O_NONBLOCK` (a FIFO or symlink swapped in
-/// after the look neither blocks nor is followed), then the opened file must
-/// be the very file that was looked at: same device and inode, still a
-/// regular file.
-fn read_manifest_file(path: &Path) -> Result<Option<String>, String> {
-    let rel = path.display();
-    let looked = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot look at {rel}: {e}")),
-        Ok(m) => m,
-    };
-    if !looked.file_type().is_file() {
-        return Err(format!(
-            "{rel} is not a plain file (a symlink, folder or pipe)"
-        ));
-    }
-    let file = match open_no_follow(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot open {rel}: {e}")),
-        Ok(f) => f,
-    };
-    let opened = file
-        .metadata()
-        .map_err(|e| format!("cannot look at {rel}: {e}"))?;
-    if !opened.is_file() || identity(&opened) != identity(&looked) {
-        return Err(format!(
-            "{rel} is not a plain file, or changed while it was being opened"
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read {rel}: {e}"))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{rel} is not UTF-8"))
 }
 
 /// The `fixture` back end: the named setup in expected-matches.toml.
@@ -300,132 +181,6 @@ fn fixture_view(text: &str, setup: &str) -> View {
         records: FIXTURE_RECORDS,
         facts,
     }
-}
-
-/// `[a-z0-9-]`, 1 to 40 characters, starting and ending with a letter or digit.
-fn is_id(s: &str) -> bool {
-    (1..=40).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-}
-
-/// `lab/up.sh`'s `plain()`: `^[0-9A-Za-z.+_:/-]{1,64}$`.
-fn is_plain(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+_:/-".contains(&b))
-}
-
-/// An error naming a key from the manifest, but only if the key is plain:
-/// anything else in it is text we never print.
-fn named(what: &str, key: &str) -> String {
-    if is_id(key) {
-        format!("{what} {key:?}")
-    } else {
-        format!("{what} with unusual characters")
-    }
-}
-
-/// The `lab-recorded` and `lab-live` back ends: a manifest `lab/up.sh` wrote.
-/// Strict, because its versions are text the services reported. Nothing from
-/// the file reaches an error message unless it passed `is_id`.
-fn parse_manifest(text: &str) -> Result<View, String> {
-    if text.len() > MAX_MANIFEST_BYTES {
-        return Err(format!("over {MAX_MANIFEST_BYTES} bytes"));
-    }
-    let doc: Table = toml::from_str(text).map_err(|_| "not valid TOML".to_owned())?;
-    for key in doc.keys() {
-        if !MANIFEST_KEYS.contains(&key.as_str()) {
-            return Err(named("unknown key", key));
-        }
-    }
-    let field = |key: &str| -> Result<&str, String> {
-        doc.get(key)
-            .ok_or_else(|| format!("missing {key}"))?
-            .as_str()
-            .ok_or_else(|| format!("{key} is not text"))
-    };
-    if doc.get("format").and_then(Value::as_integer) != Some(1) {
-        return Err("format is not 1".to_owned());
-    }
-    if field("recorder")? != MANIFEST_RECORDER {
-        return Err("recorder is not lab/up.sh format 1".to_owned());
-    }
-    let mut facts = BTreeMap::new();
-    for key in MANIFEST_WORDS {
-        let value = field(key)?;
-        if !is_id(value) {
-            return Err(format!(
-                "{key} has characters outside [a-z0-9-] or the wrong length"
-            ));
-        }
-        facts.insert(key.to_owned(), value.to_owned());
-    }
-    if facts["source"] != "lab" {
-        return Err("source is not lab".to_owned());
-    }
-    let description = field("description")?;
-    if description.is_empty()
-        || description.len() > MAX_DESCRIPTION
-        || !description
-            .bytes()
-            .all(|b| b == b' ' || b.is_ascii_graphic())
-    {
-        return Err(format!(
-            "description is not 1 to {MAX_DESCRIPTION} printable ASCII characters"
-        ));
-    }
-    let list = doc
-        .get("service")
-        .ok_or("missing [[service]]")?
-        .as_array()
-        .ok_or("service is not a [[service]] list")?;
-    if list.is_empty() || list.len() > MAX_SERVICES {
-        return Err(format!(
-            "{} services, expected 1 to {MAX_SERVICES}",
-            list.len()
-        ));
-    }
-    let mut previous: Option<String> = None;
-    for item in list {
-        let svc = item.as_table().ok_or("a service is not a table")?;
-        for key in svc.keys() {
-            if !MANIFEST_SERVICE_KEYS.contains(&key.as_str()) {
-                return Err(named("unknown service key", key));
-            }
-        }
-        let id = svc
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or("a service has no text id")?;
-        let version = svc
-            .get("version")
-            .and_then(Value::as_str)
-            .ok_or("a service has no text version")?;
-        if !is_id(id) {
-            return Err(
-                "a service id has characters outside [a-z0-9-] or the wrong length".to_owned(),
-            );
-        }
-        if !is_plain(version) {
-            return Err(format!(
-                "service {id}: version has characters outside [0-9A-Za-z.+_:/-] or the wrong length"
-            ));
-        }
-        if previous.as_deref().is_some_and(|p| p >= id) {
-            return Err(format!(
-                "service {id}: services are not sorted by id, or listed twice"
-            ));
-        }
-        previous = Some(id.to_owned());
-        facts.insert(format!("service {id}"), version.to_owned());
-    }
-    Ok(View {
-        records: MANIFEST_RECORDS,
-        facts,
-    })
 }
 
 /// Compare two back ends for every judge. Within a family both record, a fact
@@ -503,160 +258,10 @@ fn assert_agree(fixture: &View, lab_name: &str, lab: &View) -> usize {
 /// The `org.guard-dog.lab.id` label of each service in `lab/compose.yml`, with
 /// its pinned image.
 fn compose_images() -> BTreeMap<String, String> {
-    let docs = YamlLoader::load_from_str(&read(COMPOSE_FILE)).unwrap();
-    let mut out = BTreeMap::new();
-    for svc in docs[0]["services"].as_hash().unwrap().values() {
-        // Tool services (probe, scanner) have a compose profile and are not lab products.
-        if !svc["profiles"].is_badvalue() {
-            continue;
-        }
-        let id = svc["labels"]["org.guard-dog.lab.id"].as_str().unwrap();
-        let image = svc["image"].as_str().unwrap();
-        assert!(
-            out.insert(id.to_owned(), image.to_owned()).is_none(),
-            "two services in {COMPOSE_FILE} share the id {id}"
-        );
-    }
-    out
-}
-
-/// The `# image <ref>` comment `lab/up.sh` writes above each `[[service]]`,
-/// paired with the id that follows it. Errors never echo the line: it may
-/// hold anything. An image line with no id after it (a dangling last line) is
-/// an error too.
-fn manifest_images(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    let mut image: Option<(usize, &str)> = None;
-    for (n, line) in text.lines().enumerate() {
-        let n = n + 1;
-        if let Some(rest) = line.strip_prefix("# image ") {
-            if image.replace((n, rest)).is_some() {
-                return Err(format!("line {n}: a second # image line before an id"));
-            }
-        } else if let Some(rest) = line.strip_prefix("id = \"") {
-            let id = rest
-                .strip_suffix('"')
-                .filter(|id| is_id(id))
-                .ok_or_else(|| format!("line {n}: an id line not in up.sh's shape"))?;
-            let (_, img) = image
-                .take()
-                .ok_or_else(|| format!("line {n}: no # image line above service {id}"))?;
-            if out.insert(id.to_owned(), img.to_owned()).is_some() {
-                return Err(format!("line {n}: service {id} listed twice"));
-            }
-        }
-    }
-    if let Some((n, _)) = image {
-        return Err(format!("line {n}: a # image line with no service after it"));
-    }
-    Ok(out)
-}
-
-/// The `# <name> reported "<text>" (<how>)` comment `lab/up.sh` writes above
-/// each `[[service]]`: what the service itself said, paired with the id that
-/// follows. The text must be `plain()` characters. Errors never echo a line.
-fn manifest_reported(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    let mut pending: Option<(usize, &str, &str)> = None;
-    for (n, line) in text.lines().enumerate() {
-        let n = n + 1;
-        if let Some((name, rest)) = line
-            .strip_prefix("# ")
-            .and_then(|l| l.split_once(" reported \""))
-        {
-            let reported = rest
-                .split_once("\" (")
-                .map(|(r, _)| r)
-                .filter(|r| is_id(name) && is_plain(r))
-                .ok_or_else(|| format!("line {n}: a reported line not in up.sh's shape"))?;
-            if pending.replace((n, name, reported)).is_some() {
-                return Err(format!("line {n}: a second reported line before an id"));
-            }
-        } else if let Some(rest) = line.strip_prefix("id = \"") {
-            let id = rest
-                .strip_suffix('"')
-                .filter(|id| is_id(id))
-                .ok_or_else(|| format!("line {n}: an id line not in up.sh's shape"))?;
-            if let Some((at, name, reported)) = pending.take() {
-                if !compose_name_matches(name, id) {
-                    return Err(format!(
-                        "line {at}: a reported line for {name} above service {id}"
-                    ));
-                }
-                out.insert(id.to_owned(), reported.to_owned());
-            }
-        }
-    }
-    if let Some((n, _, _)) = pending {
-        return Err(format!(
-            "line {n}: a reported line with no service after it"
-        ));
-    }
-    Ok(out)
-}
-
-/// `lab/up.sh` writes the compose service name in the reported line and the
-/// label id on the `id` line; they must be the same service.
-fn compose_name_matches(name: &str, id: &str) -> bool {
-    match id {
-        "bitcoin-core" => name == "bitcoind",
-        "core-lightning" => name == "cln",
-        _ => name == id,
-    }
-}
-
-/// The version `lab/up.sh` derives from a service's reported text, by the
-/// same rules (`# 9.` in `lab/up.sh`):
-/// - Bitcoin Core's `/Satoshi:32.1.0/` is `32.1`.
-/// - Core Lightning drops a leading `v`.
-/// - Nutshell drops `Nutshell/` (a bare version is accepted too).
-/// - LND and strfry are used as they are.
-///
-/// `None` for an id with no rule.
-fn version_from_reported(id: &str, reported: &str) -> Option<String> {
-    match id {
-        "bitcoin-core" => {
-            let v = reported.strip_prefix("/Satoshi:")?.strip_suffix('/')?;
-            let parts: Vec<&str> = v.split('.').collect();
-            match parts.as_slice() {
-                [a, b, "0"] => Some(format!("{a}.{b}")),
-                [_, _, _] => Some(v.to_owned()),
-                _ => None,
-            }
-        }
-        "core-lightning" => Some(reported.strip_prefix('v').unwrap_or(reported).to_owned()),
-        "nutshell" => Some(
-            reported
-                .strip_prefix("Nutshell/")
-                .unwrap_or(reported)
-                .to_owned(),
-        ),
-        "lnd" | "strfry" => Some(reported.to_owned()),
-        _ => None,
-    }
-}
-
-/// Every service in `view` has a reported text in `text`, and the text and the
-/// version agree.
-fn check_reported(text: &str, view: &View) -> Result<(), String> {
-    let reported = manifest_reported(text)?;
-    for (key, version) in &view.facts {
-        let Some(id) = key.strip_prefix("service ") else {
-            continue;
-        };
-        let said = reported
-            .get(id)
-            .ok_or_else(|| format!("service {id}: no reported text above it"))?;
-        let derived = version_from_reported(id, said).ok_or_else(|| {
-            format!("service {id}: reported text {said} is not in its usual shape")
-        })?;
-        if &derived != version {
-            return Err(format!(
-                "service {id}: reported {said} means version {derived}, but the manifest says {version}"
-            ));
-        }
-    }
-    Ok(())
+    compose_products(&read(COMPOSE_FILE))
+        .into_iter()
+        .map(|(id, (image, _))| (id, image))
+        .collect()
 }
 
 /// The images a manifest names must be exactly the ones `lab/compose.yml`
