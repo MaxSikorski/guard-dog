@@ -1912,3 +1912,1016 @@ fn external_records_use_no_curation() {
         );
     }
 }
+
+// ------------------------------------------------------------ missing curation never clears
+
+/// What a copy form must do beyond never clearing a pair the original did not
+/// (design M8a, section 5.4, per edited field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// Every pair's result and labels equal the original's (an optional item
+    /// stays optional, as an `Unreadable` call).
+    Equal,
+    /// Record uncertainty (Revision 17's reading of copies (a) and (c)): every
+    /// not-affected pair becomes possibly affected; every other pair keeps its
+    /// result and condition label, and its version label is unknown exactly
+    /// when every original answer cleared.
+    Converted,
+    /// Record uncertainty: every not-affected pair becomes possibly affected.
+    Uncertain,
+    /// The conditions are one required `Unreadable` call: a pair cleared by
+    /// its version stays not affected, a pair cleared by a condition and every
+    /// affected pair become possibly affected (the latter with condition `unknown`).
+    Nested,
+    /// Only the shared rules: damage, and no new clearance.
+    Damage,
+}
+
+struct CurationCopy {
+    form: &'static str,
+    id: &'static str,
+    record: Record,
+    expect: Expect,
+}
+
+fn conditions_of(j: &Value) -> Vec<Value> {
+    j["database_specific"]["guard_dog"]["conditions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn conditions_mut(j: &mut Value) -> &mut Vec<Value> {
+    j["database_specific"]["guard_dog"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+}
+
+/// The twenty-eight copy forms over every corpus record they apply to (the
+/// per-item forms once per edited item, so each copy's expectation follows
+/// that item's reviewed optionality).
+#[allow(clippy::too_many_lines)]
+fn curation_copies() -> Vec<CurationCopy> {
+    let mut out = Vec::new();
+    for id in ALL_IDS {
+        let original = corpus_json(id);
+        let conds = conditions_of(&original);
+        let optional = |i: usize| conds[i].get("required") == Some(&json!(false));
+        let mut add = |form: &'static str, expect: Expect, edit: &dyn Fn(&mut Value)| {
+            let record = corpus_copy(id, edit)
+                .parsed()
+                .expect("every copy parses")
+                .clone();
+            out.push(CurationCopy {
+                form,
+                id,
+                record,
+                expect,
+            });
+        };
+        let item_expect = |i: usize| {
+            if optional(i) {
+                Expect::Equal
+            } else {
+                Expect::Damage
+            }
+        };
+        // (a) and (b): the gate keys.
+        add("(a) schema_version omitted", Expect::Converted, &|j| {
+            j.as_object_mut().unwrap().remove("schema_version");
+        });
+        add("(b) schema_version null", Expect::Uncertain, &|j| {
+            j["schema_version"] = Value::Null;
+        });
+        add("(b) database_specific null", Expect::Uncertain, &|j| {
+            j["database_specific"] = Value::Null;
+        });
+        add("(b) database_specific omitted", Expect::Uncertain, &|j| {
+            j.as_object_mut().unwrap().remove("database_specific");
+        });
+        // (c) the withheld mark.
+        if WITHHELD_BY_VENDOR.contains(&id) {
+            add("(c) withheld mark null", Expect::Converted, &|j| {
+                j["database_specific"]["details_withheld_by_vendor"] = Value::Null;
+            });
+            add("(c) withheld mark removed", Expect::Converted, &|j| {
+                j["database_specific"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("details_withheld_by_vendor");
+            });
+        }
+        // (d) nested curation.
+        add("(d) guard_dog null", Expect::Nested, &|j| {
+            j["database_specific"]["guard_dog"] = Value::Null;
+        });
+        add("(d) guard_dog removed", Expect::Nested, &|j| {
+            j["database_specific"]
+                .as_object_mut()
+                .unwrap()
+                .remove("guard_dog");
+        });
+        add("(d) conditions null", Expect::Nested, &|j| {
+            j["database_specific"]["guard_dog"]["conditions"] = Value::Null;
+        });
+        add("(d) conditions removed", Expect::Nested, &|j| {
+            j["database_specific"]["guard_dog"]
+                .as_object_mut()
+                .unwrap()
+                .remove("conditions");
+        });
+        // (e) every listed condition's `required` removed.
+        let listed: Vec<usize> = (0..conds.len()).filter(|&i| optional(i)).collect();
+        if !listed.is_empty() {
+            let listed = listed.clone();
+            add("(e) listed required removed", Expect::Equal, &move |j| {
+                for &i in &listed {
+                    conditions_mut(j)[i]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("required");
+                }
+            });
+        }
+        // (f) seven shape faults.
+        add("(f) conditions {}", Expect::Damage, &|j| {
+            j["database_specific"]["guard_dog"]["conditions"] = json!({});
+        });
+        add("(f) conditions \"x\"", Expect::Damage, &|j| {
+            j["database_specific"]["guard_dog"]["conditions"] = json!("x");
+        });
+        add("(f) conditions [1]", Expect::Damage, &|j| {
+            j["database_specific"]["guard_dog"]["conditions"] = json!([1]);
+        });
+        add("(f) first fact removed", item_expect(0), &|j| {
+            conditions_mut(j)[0].as_object_mut().unwrap().remove("fact");
+        });
+        add("(f) first fact 7", item_expect(0), &|j| {
+            conditions_mut(j)[0]["fact"] = json!(7);
+        });
+        add("(f) first condition with servise", item_expect(0), &|j| {
+            conditions_mut(j)[0]["servise"] = json!("lnd");
+        });
+        add("(f) first required \"no\"", item_expect(0), &|j| {
+            conditions_mut(j)[0]["required"] = json!("no");
+        });
+        // (g) the empty list, an optional item's unknown key, and every unlisted item optional.
+        add("(g) conditions []", Expect::Damage, &|j| {
+            j["database_specific"]["guard_dog"]["conditions"] = json!([]);
+        });
+        if let Some(&first) = listed.first() {
+            add(
+                "(g) first optional condition with servise",
+                Expect::Equal,
+                &move |j| {
+                    conditions_mut(j)[first]["servise"] = json!("lnd");
+                },
+            );
+        }
+        let unlisted: Vec<usize> = (0..conds.len()).filter(|&i| !optional(i)).collect();
+        if !unlisted.is_empty() {
+            add(
+                "(g) unlisted conditions required false",
+                Expect::Damage,
+                &move |j| {
+                    for &i in &unlisted {
+                        conditions_mut(j)[i]["required"] = json!(false);
+                    }
+                },
+            );
+        }
+        // (h) the reviewed arguments, one copy per edited item.
+        for (i, c) in conds.iter().enumerate() {
+            let fact = c["fact"].as_str().unwrap_or_default();
+            let exposure =
+                fact == "port_exposed_to_internet" || fact == "web_ui_reachable_from_internet";
+            if exposure && c.get("port").is_some() {
+                add("(h1) port removed", item_expect(i), &move |j| {
+                    conditions_mut(j)[i].as_object_mut().unwrap().remove("port");
+                });
+            }
+            if exposure && c.get("port").is_none() {
+                add("(h2) port 1 added", item_expect(i), &move |j| {
+                    conditions_mut(j)[i]["port"] = json!(1);
+                });
+            }
+            if fact == "service_running" && optional(i) {
+                add("(h3) sibling service lnd", item_expect(i), &move |j| {
+                    conditions_mut(j)[i]["service"] = json!("lnd");
+                });
+            }
+            if i == 0 && c.get("service").is_some() {
+                let to = if c["service"] == json!("btcpay-server") {
+                    "bitcoin-core"
+                } else {
+                    "btcpay-server"
+                };
+                add("(h4) index 0's service", item_expect(i), &move |j| {
+                    conditions_mut(j)[i]["service"] = json!(to);
+                });
+            }
+            for key in ["option", "value", "feature"] {
+                let Some(text) = c.get(key).and_then(Value::as_str) else {
+                    continue;
+                };
+                let other = gd_advisories::SUBJECTS
+                    .iter()
+                    .find(|r| r.name == fact && r.text != text)
+                    .map(|r| r.text);
+                if let Some(other) = other {
+                    add(
+                        "(h5) argument set to another subject",
+                        item_expect(i),
+                        &move |j| {
+                            conditions_mut(j)[i][key] = json!(other);
+                        },
+                    );
+                }
+            }
+            if (fact == "chain" || fact == "platform") && c.get("any_of").is_some() {
+                add(
+                    "(h6) last any_of token removed",
+                    item_expect(i),
+                    &move |j| {
+                        conditions_mut(j)[i]["any_of"].as_array_mut().unwrap().pop();
+                    },
+                );
+            }
+        }
+        // (h7) each entry's platform or model set to the next entry's, wrapping.
+        let entries = original["affected"].as_array().unwrap();
+        for key in ["platform", "model"] {
+            let texts: Vec<Value> = entries
+                .iter()
+                .map(|e| e["database_specific"][key].clone())
+                .collect();
+            if texts.len() > 1 && texts.iter().all(Value::is_string) {
+                add("(h7) entry scopes rotated", Expect::Uncertain, &move |j| {
+                    let n = texts.len();
+                    for (e, entry) in j["affected"].as_array_mut().unwrap().iter_mut().enumerate() {
+                        entry["database_specific"][key] = texts[(e + 1) % n].clone();
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The setups `missing_curation_never_clears` runs on: both bases, every
+/// condition variant form and `cln-image-only` (the live-shaped setups are M8a2's).
+fn curation_setups() -> Vec<(String, Setup, Products)> {
+    let products = judge_b_products();
+    let mut out: Vec<(String, Setup, Products)> = [OLD, REGTEST]
+        .into_iter()
+        .map(|id| (id.to_string(), setup(id, base_facts(id)), products.clone()))
+        .collect();
+    for v in condition_variants() {
+        out.push((v.title(), v.setup(), v.products.clone()));
+    }
+    out.push((
+        "cln-image-only".to_string(),
+        setup(REGTEST, cln_image_only()),
+        products,
+    ));
+    out
+}
+
+fn every_answer_clears(v: &PairVerdict) -> bool {
+    v.answers().iter().all(|a| {
+        matches!(
+            a.outcome(),
+            EntryOutcome::Version(gd_advisories::VersionEvidence::OutOfRange)
+                | EntryOutcome::Absent
+                | EntryOutcome::ScopeExcluded
+        )
+    })
+}
+
+/// One copy against its original on one setup: the shared rule (never a new
+/// clearance) and its form's own.
+fn copy_holds(c: &CurationCopy, original: &PairVerdict, copy: &PairVerdict) -> Result<(), String> {
+    let (was, now) = (original.result(), copy.result());
+    if now == Verdict::NotAffected && was != Verdict::NotAffected {
+        return Err(format!("a new clearance ({})", was.label()));
+    }
+    let same = labels_of(original) == labels_of(copy);
+    let ok = match c.expect {
+        Expect::Damage => true,
+        Expect::Equal => same,
+        Expect::Uncertain => was != Verdict::NotAffected || now == Verdict::PossiblyAffected,
+        Expect::Converted => {
+            if was == Verdict::NotAffected {
+                now == Verdict::PossiblyAffected
+            } else {
+                let version = if every_answer_clears(original) {
+                    UNKNOWN
+                } else {
+                    original.version().label()
+                };
+                now == was
+                    && copy.condition() == original.condition()
+                    && copy.version().label() == version
+            }
+        }
+        Expect::Nested => match was {
+            Verdict::Affected => {
+                now == Verdict::PossiblyAffected && copy.condition() == Tri::Unknown
+            }
+            Verdict::NotAffected => {
+                let by_version = matches!(
+                    original.version(),
+                    PairVersion::OutOfRange | PairVersion::NotApplicable
+                );
+                (now == Verdict::NotAffected) == by_version
+                    && (by_version || now == Verdict::PossiblyAffected)
+            }
+            Verdict::PossiblyAffected => now == Verdict::PossiblyAffected,
+        },
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{:?}: {:?} -> {:?}",
+            c.expect,
+            labels_of(original),
+            labels_of(copy)
+        ))
+    }
+}
+
+/// The exact pins of section 5.4 (copies (a), (b), (d) to (h)), each on its
+/// setup: (form, setup title, advisory, result, version, condition).
+/// (form, setup title, advisory, result, version, condition).
+type CurationPin = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+const CURATION_PINS: [CurationPin; 18] = [
+    (
+        "(a) schema_version omitted",
+        "CV20 no-seed-history",
+        COLDCARD,
+        POSSIBLY,
+        Some(UNKNOWN),
+        Some(UNKNOWN),
+    ),
+    (
+        "(a) schema_version omitted",
+        "CV20c history-from-reply",
+        COLDCARD,
+        POSSIBLY,
+        Some(UNKNOWN),
+        None,
+    ),
+    (
+        "(a) schema_version omitted",
+        "CV20d other-device-absent-no-history",
+        COLDCARD,
+        POSSIBLY,
+        Some(UNKNOWN),
+        None,
+    ),
+    (
+        "(b) database_specific null",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(b) database_specific omitted",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(d) guard_dog null",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(d) guard_dog removed",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(d) conditions null",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(d) conditions removed",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(e) listed required removed",
+        OLD,
+        BRONTIDE,
+        AFFECTED,
+        None,
+        Some(MET),
+    ),
+    (
+        "(f) conditions {}",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(g) conditions []",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(g) first optional condition with servise",
+        "CV11 gatewayd-only",
+        FEDIMINT,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(g) first optional condition with servise",
+        "CV11b gatewayd-unreadable",
+        FEDIMINT,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(g) unlisted conditions required false",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(h1) port removed",
+        "CV9e alby-other-port-cleared",
+        ALBY,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(h4) index 0's service",
+        OLD,
+        C52911,
+        POSSIBLY,
+        None,
+        Some(UNKNOWN),
+    ),
+    (
+        "(h7) entry scopes rotated",
+        OLD,
+        C117346,
+        AFFECTED,
+        Some(IN),
+        Some(MET),
+    ),
+];
+
+/// (h5) and (h6)'s pins sit on one edited item each.
+const ITEM_PINS: [(&str, &str, &str, &str, &str); 2] = [
+    (
+        "(h5) argument set to another subject",
+        "CV10 interceptor-without-tapd",
+        TAPD,
+        POSSIBLY,
+        UNKNOWN,
+    ),
+    (
+        "(h6) last any_of token removed",
+        "CV3 signet-dns",
+        DNS,
+        POSSIBLY,
+        UNKNOWN,
+    ),
+];
+
+#[test]
+fn missing_curation_never_clears() {
+    let p = judge_b_products();
+    let copies = curation_copies();
+    let forms: BTreeSet<&str> = copies.iter().map(|c| c.form).collect();
+    assert_eq!(forms.len(), 28, "{forms:#?}");
+    // Every copy is damage, so M8b's deliveries read it as such.
+    for c in &copies {
+        assert!(
+            c.record.__test_only_damaged(&p),
+            "{} {}: not damaged",
+            c.form,
+            c.id
+        );
+    }
+    let setups = curation_setups();
+    let copies_ref = &copies;
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = setups
+            .chunks(setups.len().div_ceil(4))
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for (name, s, products) in part {
+                        for c in copies_ref {
+                            // The corpus record the copy was made from (a
+                            // variant's own copies are not originals).
+                            let was = match_pair(s, products, &record(c.id));
+                            let now = match_pair(s, products, &c.record);
+                            if let Err(e) = copy_holds(c, &was, &now) {
+                                out.push(format!("{name} x {} {}: {e}", c.id, c.form));
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    // The exact pins.
+    let on = |title: &str| {
+        setups
+            .iter()
+            .find(|(name, ..)| name == title)
+            .unwrap_or_else(|| panic!("no setup {title}"))
+    };
+    let mut pinned = Vec::new();
+    for (form, title, id, result, version, condition) in CURATION_PINS {
+        let (_, s, products) = on(title);
+        let c = copies
+            .iter()
+            .find(|c| c.form == form && c.id == id)
+            .unwrap_or_else(|| panic!("no copy {form} of {id}"));
+        let v = match_pair(s, products, &c.record);
+        let got = labels_of(&v);
+        let want = (
+            result,
+            version.unwrap_or(&got.1),
+            condition.unwrap_or(&got.2),
+        );
+        if (got.0.as_str(), got.1.as_str(), got.2.as_str()) != want {
+            pinned.push(format!(
+                "{form} on {title} x {id}: {got:?}, pinned {want:?}"
+            ));
+        }
+    }
+    for (form, title, id, result, condition) in ITEM_PINS {
+        let (_, s, products) = on(title);
+        let hits: Vec<Labels> = copies
+            .iter()
+            .filter(|c| c.form == form && c.id == id)
+            .map(|c| labels_of(&match_pair(s, products, &c.record)))
+            .collect();
+        if !hits.iter().any(|l| l.0 == result && l.2 == condition) {
+            pinned.push(format!("{form} on {title} x {id}: {hits:?}"));
+        }
+    }
+    println!(
+        "missing_curation_never_clears: {} copy forms, {} copies, {} setups",
+        forms.len(),
+        copies.len(),
+        setups.len()
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert!(pinned.is_empty(), "{pinned:#?}");
+}
+
+// ------------------------------------------------------------ partial readings and disagreement notes
+
+/// lab-regtest with one hand-written fact on Lightning Terminal.
+fn regtest_with_lit(claim: Claim) -> Vec<Fact> {
+    let mut f = base_facts(REGTEST);
+    f.push(fact(svc("lightning-terminal"), claim, hand_src(REGTEST)));
+    f
+}
+
+fn lab_regtest_form(name: &'static str, facts: Vec<Fact>, pins: Vec<VerdictPin>) -> CondVariant {
+    CondVariant {
+        name,
+        form: "",
+        base: REGTEST,
+        facts,
+        products: judge_b_products(),
+        records: None,
+        renamed: Vec::new(),
+        pins,
+    }
+}
+
+fn answers_for(v: &PairVerdict, subject: &AnswerSubject) -> Vec<EntryOutcome> {
+    v.answers()
+        .iter()
+        .filter(|a| a.subject() == subject)
+        .map(|a| a.outcome().clone())
+        .collect()
+}
+
+#[test]
+fn partial_readings_and_disagreement_notes_block() {
+    use gd_advisories::{PresenceGap, UncorroboratedReason};
+    use gd_core::{Area, BlindSpotKind, HintId};
+    let lit = instance("lightning-terminal");
+    let lit_xz = AnswerSubject::Package {
+        inside: inst("lightning-terminal", ""),
+        product: cid("xz-utils"),
+    };
+    let lnd_open = || {
+        let mut p = pins(&LND_ONLY, POSSIBLY);
+        p.push(pin(TAPD, POSSIBLY));
+        p[1].version = Some(UNKNOWN); // brontide
+        p
+    };
+    // LX: a partial xz reading inside Lightning Terminal (a seen version, an
+    // unknown presence) keeps it in the search beside its recorded absence.
+    // CVE-2024-3094 on LX: the design's hand derivation says it stays
+    // possibly affected with version `in-range`, but its own section 5.2 rule
+    // makes `package_installed` True when a present item is `Installed`, and
+    // the 5.6.1 reading inside Lightning Terminal is one; in range with a True
+    // condition is affected (step 3). Pinned as the written rules give it:
+    // louder, never quieter (noted for the reviewers).
+    let mut lx_pins = lnd_open();
+    lx_pins.push(VerdictPin {
+        version: Some(IN),
+        condition: Some(MET),
+        ..pin(XZ, AFFECTED)
+    });
+    let lx = lab_regtest_form(
+        "LX",
+        regtest_with_lit(Claim::Package {
+            product: cid("xz-utils"),
+            presence: unknown(FactUnknown::NotChecked),
+            version: Observed::Seen(v("5.6.1")),
+        }),
+        lx_pins,
+    );
+    // LM: variant L (lnd read over its pinned certificate) plus a raw
+    // methods-disagree note on lnd.
+    let mut lm_facts = base_facts(REGTEST);
+    edit_state(&mut lm_facts, "lnd", |x| {
+        with_source(x, live(SensorId::LndRest))
+    });
+    lm_facts.push(fact(
+        svc("lnd"),
+        Claim::BlindSpot {
+            area: Area::Services,
+            what: BlindSpotKind::MethodsDisagree,
+            hint: HintId::parse("methods-disagree").unwrap(),
+        },
+        live(SensorId::LndRest),
+    ));
+    let lm = lab_regtest_form(
+        "LM",
+        lm_facts,
+        vec![
+            VerdictPin {
+                version: Some(UNKNOWN),
+                ..pin(BRONTIDE, POSSIBLY)
+            },
+            pin(GOSSIP, POSSIBLY),
+            pin(C38359, POSSIBLY),
+            pin(DNS, NOT_AFFECTED),
+            pin(TAPD, NOT_AFFECTED),
+        ],
+    );
+    // LXC and LSC: a recorded disagreement on Lightning Terminal (its xz
+    // reading, or its own version) beside its recorded absence.
+    let with_xz_unknown = |name| {
+        let mut p = lnd_open();
+        p.push(VerdictPin {
+            version: Some(UNKNOWN),
+            ..pin(XZ, POSSIBLY)
+        });
+        lab_regtest_form(name, Vec::new(), p)
+    };
+    let mut lxc = with_xz_unknown("LXC");
+    lxc.facts = regtest_with_lit(Claim::Package {
+        product: cid("xz-utils"),
+        presence: unknown(FactUnknown::NotChecked),
+        version: unknown(FactUnknown::Conflict),
+    });
+    let mut lsc = with_xz_unknown("LSC");
+    lsc.facts = regtest_with_lit(service_claim(
+        "lightning-terminal",
+        unknown(FactUnknown::NotChecked),
+        unknown(FactUnknown::Conflict),
+        Method::UserEntered,
+    ));
+    let mut failures = Vec::new();
+    for setup_form in [&lx, &lm, &lxc, &lsc] {
+        failures.extend(check_pins(setup_form));
+        // Each is a disagreeing setup, outside the monotonicity judges.
+        assert!(has_disagreement(&setup_form.setup()), "{}", setup_form.name);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    let pair = |v: &CondVariant, id: &str| {
+        v.verdicts()
+            .into_iter()
+            .find(|p| p.advisory().as_str() == id)
+            .unwrap()
+    };
+    // LX: Lightning Terminal is unresolved, so a `Product` subject stays open
+    // on brontide; xz is in range inside it; the tapd advisory sees a conflict.
+    let gap = |g: PresenceGap| EntryOutcome::PresenceUnknown(g);
+    let unchecked = gap(PresenceGap::ComponentUnchecked {
+        component: cid("lightning-terminal"),
+    });
+    assert!(
+        answers_for(
+            &pair(&lx, BRONTIDE),
+            &AnswerSubject::Product(cid("lightning-terminal"))
+        )
+        .contains(&unchecked)
+    );
+    assert!(
+        pair(&lx, XZ)
+            .subjects()
+            .iter()
+            .any(|s| s.subject() == &lit_xz)
+    );
+    assert!(answers_for(&pair(&lx, TAPD), &lit).contains(&gap(PresenceGap::Conflict)));
+    // LM: lnd's own version can't clear past the note.
+    assert!(
+        answers_for(&pair(&lm, BRONTIDE), &instance("lnd")).contains(
+            &EntryOutcome::Uncorroborated(UncorroboratedReason::SourcesDisagree)
+        )
+    );
+    // LXC and LSC: the same open subjects; the xz container answer is a
+    // conflict on LXC (with the `Package` conflict question) and not checked on LSC.
+    for (v, want) in [
+        (&lxc, PresenceGap::Conflict),
+        (&lsc, PresenceGap::NotChecked),
+    ] {
+        assert!(
+            answers_for(
+                &pair(v, BRONTIDE),
+                &AnswerSubject::Product(cid("lightning-terminal"))
+            )
+            .contains(&unchecked),
+            "{}",
+            v.name
+        );
+        assert!(
+            answers_for(&pair(v, TAPD), &lit).contains(&gap(PresenceGap::Conflict)),
+            "{}",
+            v.name
+        );
+        assert!(
+            answers_for(&pair(v, XZ), &lit_xz).contains(&gap(want)),
+            "{}",
+            v.name
+        );
+    }
+    let xz = pair(&lxc, XZ);
+    let asked = xz
+        .answers()
+        .iter()
+        .find(|a| a.subject() == &lit_xz)
+        .and_then(|a| a.question())
+        .unwrap();
+    assert_eq!(
+        asked,
+        "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?"
+    );
+}
+
+// ------------------------------------------------------------ question templates
+
+/// Every question template the matcher may ask (the evaluator's fixed
+/// questions, each scheme's interval question, the scope and presence
+/// templates, the condition rules' and the verdict gates'). Fill-ins: `{N}` a
+/// catalog display name or package label, `{V}` a shown version, `{P}` an
+/// integer, `{L}` a `SUBJECTS` label.
+const TEMPLATES: &[&str] = &[
+    // The evaluator (range.rs) and the schemes' interval questions.
+    "Which version is installed? Guard Dog could not read it from the system.",
+    "The installed version could not be read in this product's version scheme. What is the exact release version?",
+    "Guard Dog could not read this advisory completely, so it cannot rule this version out. Is the installed version affected according to the advisory's own source?",
+    "This advisory's ranges assume SemVer, but this product uses another version scheme. Which upstream release is installed, and has a reviewed mapping been added for it?",
+    "This product's versions cannot be put in order, so a range cannot be checked. Which upstream release is installed?",
+    "This advisory names commits, not releases. Which upstream release or tag is this installed version built from?",
+    "This advisory uses a range type Guard Dog does not know. Is this version affected according to the advisory's own source?",
+    "This advisory's range has an event Guard Dog does not know. Is this version affected according to the advisory's own source?",
+    "A boundary in this advisory's range could not be read. Which versions does the advisory's source say are affected?",
+    "A limit in this advisory's range could not be read. Which versions does the advisory's source say are affected?",
+    "A range in this advisory is incomplete or contradicts itself. Which versions does the advisory's source say are affected?",
+    "This advisory gives two different range events at the same version. Which versions does the advisory's source say are affected?",
+    "A version listed in this advisory could not be compared with the installed one. Which versions does the advisory's source say are affected?",
+    "The advisory lists a version that equals the installed one in order but is written differently. Is the installed build the listed release?",
+    "Only a span of possible versions is known for the installed build. Which exact upstream release is it?",
+    "This advisory lists no usable range or version for this package. Which versions does the advisory's source say are affected?",
+    "Which upstream release does the advisory name as fixed, and is it the final release or a release candidate?",
+    "What full version does bitcoind report, including any rcN?",
+    "Which public release is this local build (+label) based on, and does it carry the fix?",
+    // Answers (scope.rs).
+    "Guard Dog could not confirm which {N} version is inside this service's running container. Which version is installed there?",
+    "Guard Dog read {N}'s version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.",
+    "Guard Dog got different versions for {N} from different checks. Which version is installed?",
+    "Guard Dog could not read all of this advisory. Is {N} installed here, and which version?",
+    "This advisory applies only to some hardware models. Which model is it?",
+    "This advisory applies only to some builds. Is this {N} program a 32-bit build, or are its blocks stored on FAT32?",
+    "This advisory applies only on some systems, and Guard Dog can't tell which. Does it apply to this one?",
+    "This advisory names software Guard Dog has no catalog entry for. Is it installed here?",
+    "Guard Dog cannot compare {N} versions yet. Is the installed version at or above the advisory's fix?",
+    "Is {N} installed where these services run, or on the host itself, and which version?",
+    "Guard Dog did not check which system the host itself runs. Is this host running {N}, and which version?",
+    "Guard Dog does not look for hardware devices. Do you use a {N} with this setup?",
+    "Is {N} running here? Guard Dog did not check for it.",
+    "Something answered on a port {N} uses but did not identify itself. Is it {N}, and which version?",
+    "Guard Dog could not look everywhere {N} might be. Is it here, and which version?",
+    "Guard Dog got conflicting readings of {N} inside {N}. Which version, if any, is installed in that container?",
+    "Guard Dog got conflicting answers about {N}. Is it running here, and which version?",
+    "Is {N} running here? Guard Dog could not tell.",
+    "Guard Dog did not check the host itself for {N}. Which {N} version, if any, is installed on the host?",
+    "{N} can contain {N}, and Guard Dog could not check whether {N} is here. Is it running here, and which version?",
+    "Which {N} version does {N} {V} contain?",
+    "Which {N} version does this {N} contain?",
+    // Conditions (condition.rs).
+    "This advisory has a condition Guard Dog can't check yet. Does it apply to this setup?",
+    "Does any program use LND's invoice HTLC interceptor here (tapd, Lightning Terminal or any other HtlcModifier client)?",
+    "Which chain is this node on: main, testnet3, testnet4, signet or regtest?",
+    "Which {L} version, if any, is installed where these services run, or on the host?",
+    "Does this node accept inbound peer connections?",
+    "Does this node have any peer connections, inbound or outbound?",
+    "Can port {P} be reached from the internet?",
+    "Can this service be reached from the internet?",
+    "Is {L} turned on for {N}?",
+    "Is {L} turned on on this node?",
+    "Is the option {L} set on {N}?",
+    "Is the option {L} set on this node?",
+    "Does this node build block templates (mining, or getblocktemplate for a pool)?",
+    "Is this a 32-bit or Windows system, or are the blocks stored on FAT32?",
+    "Does {N} use {L} as its backend?",
+    "Can this service's web interface be reached from the internet?",
+    "Is {L} enabled on {N}?",
+    "Is {L} enabled on this node?",
+    "Does this server host stores for more than one merchant?",
+    "Which hardware wallet model and firmware track do you use, and which device created your seed?",
+    "Might you open a link someone else sent you while logged in to this node's dashboard?",
+    "Was the seed made with 50 or more private dice rolls?",
+    "Do you release goods or credit as soon as an invoice shows paid?",
+    "{N} is installed but stopped. Will it be started again?",
+    "Does {N} run its own {N} here?",
+    "Guard Dog was told {L} is on, but did not find {N}. Is {N} running here?",
+    "This advisory is about {N}, and it says {N} may be affected too. Guard Dog could not rule out {N} here. Does the fix apply to it?",
+    // The verdict's gates (matcher.rs).
+    "The vendor has not said what the flaws are. Do any of them need a feature or exposure this setup has?",
+    "Guard Dog could not read all of this advisory, so it can't rule it out. Does it apply to this setup?",
+    "Was any wallet seed used in this setup created on a Coldcard Mk2, Mk3, Mk4, Mk5 or Q with affected firmware, at any time, even if that device is gone?",
+];
+
+/// Whether `text` is `template` with each fill-in from its allowed kind.
+fn fills(template: &str, text: &str, names: &[String], labels: &[&str]) -> bool {
+    let Some(at) = template.find('{') else {
+        return template == text;
+    };
+    let (literal, rest) = template.split_at(at);
+    let Some(text) = text.strip_prefix(literal) else {
+        return false;
+    };
+    let kind = &rest[..3];
+    let rest = &rest[3..];
+    let try_from = |lengths: Vec<usize>| {
+        lengths
+            .into_iter()
+            .any(|k| fills(rest, &text[k..], names, labels))
+    };
+    match kind {
+        "{N}" => try_from(
+            names
+                .iter()
+                .filter(|n| text.starts_with(n.as_str()))
+                .map(String::len)
+                .collect(),
+        ),
+        "{L}" => try_from(
+            labels
+                .iter()
+                .filter(|l| text.starts_with(**l))
+                .map(|l| l.len())
+                .collect(),
+        ),
+        "{V}" | "{P}" => {
+            let allowed = |c: char| {
+                if kind == "{P}" {
+                    c.is_ascii_digit()
+                } else {
+                    c.is_ascii_alphanumeric() || ".-+".contains(c)
+                }
+            };
+            let run = text.chars().take_while(|c| allowed(*c)).count();
+            text.starts_with(|c: char| c.is_ascii_digit()) && try_from((1..=run).collect())
+        }
+        other => panic!("unknown fill-in {other}"),
+    }
+}
+
+#[test]
+fn question_templates_only() {
+    let p = judge_b_products();
+    let mut names: Vec<String> = p.iter().map(|x| x.name.clone()).collect();
+    for x in p.iter() {
+        if !x.aliases.is_empty() {
+            names.push(
+                std::iter::once(x.name.as_str())
+                    .chain(x.aliases.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+            );
+        }
+    }
+    // Variant H's test-local fork of Bitcoin Core is a product of its setup.
+    names.push(knots_product().name);
+    names.extend(["the software it names", "this product", "this package"].map(str::to_string));
+    let labels: Vec<&str> = gd_advisories::SUBJECTS.iter().map(|r| r.label).collect();
+    // Every question produced on every judged setup, the curation copies on
+    // both bases included.
+    let mut asked: BTreeSet<String> = BTreeSet::new();
+    let mut collect = |v: &PairVerdict| {
+        asked.extend(v.questions().iter().cloned());
+        asked.extend(
+            v.answers()
+                .iter()
+                .filter_map(|a| a.question().map(str::to_string)),
+        );
+        for sv in v.subjects() {
+            asked.extend(sv.questions().iter().cloned());
+            asked.extend(
+                sv.conditions()
+                    .calls()
+                    .iter()
+                    .filter_map(|c| c.question().map(str::to_string)),
+            );
+        }
+        asked.extend(
+            v.conditions()
+                .calls()
+                .iter()
+                .filter_map(|c| c.question().map(str::to_string)),
+        );
+    };
+    for j in judged() {
+        let s = j.setup();
+        for r in &j.records {
+            collect(&match_pair(&s, &j.products, r));
+        }
+    }
+    for c in curation_copies() {
+        for id in [OLD, REGTEST] {
+            collect(&match_pair(&setup(id, base_facts(id)), &p, &c.record));
+        }
+    }
+    let unmatched: Vec<&String> = asked
+        .iter()
+        .filter(|q| !TEMPLATES.iter().any(|t| fills(t, q, &names, &labels)))
+        .collect();
+    let used = TEMPLATES
+        .iter()
+        .filter(|t| asked.iter().any(|q| fills(t, q, &names, &labels)))
+        .count();
+    println!(
+        "question_templates_only: {} distinct questions, {used} of {} templates used",
+        asked.len(),
+        TEMPLATES.len()
+    );
+    assert!(unmatched.is_empty(), "{unmatched:#?}");
+    // The matcher's own check of a fill-in: outside text never fits.
+    assert!(!fills(
+        "Is {N} running here? Guard Dog did not check for it.",
+        "Is <script> running here? Guard Dog did not check for it.",
+        &names,
+        &labels
+    ));
+}

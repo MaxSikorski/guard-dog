@@ -41,6 +41,7 @@ use crate::version::{Candidate, SemVer, VersionError, channel_event_boundary};
 #[path = "../../tests/common/mod.rs"]
 mod common;
 mod kills;
+mod sweep;
 mod verdict;
 
 /// A stage mutant of Appendix K.1: the one rule its stage changes. Its case is

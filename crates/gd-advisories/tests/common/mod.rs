@@ -3201,6 +3201,20 @@ fn build_condition_variants() -> Vec<CondVariant> {
     out
 }
 
+/// `cln-image-only` (design M8a, section 5.4): lab-regtest with Core
+/// Lightning's fact from `DockerProxy`, back end `Live`, method `ImageName`:
+/// accepted by `Setup::new`, and no row lets it clear.
+pub fn cln_image_only() -> Vec<Fact> {
+    let mut facts = base_facts(REGTEST);
+    edit_state(&mut facts, "core-lightning", |x| {
+        with_method(
+            &with_source(x, live(SensorId::DockerProxy)),
+            Method::ImageName,
+        )
+    });
+    facts
+}
+
 /// Every advisory id, in corpus order.
 pub const ALL_IDS: [&str; 23] = [
     XZ, C35202, C38359, UMBREL, C52911, C52922, C46598, C62859, C62861, C117346, C117349,
