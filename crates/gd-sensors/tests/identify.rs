@@ -434,6 +434,25 @@ fn missing_reply_is_unknown_never_absent() {
     let (report, _) = lab.scan(&LAB, &lab.credentials());
     assert!(report.incomplete);
     never_absent(&report, "bitcoin-core", "bitcoind");
+
+    // A target list that is not exactly the five lab services never claims
+    // complete coverage, even when every endpoint it names is identified.
+    for targets in [
+        &[][..],
+        &[NUTSHELL, STRFRY],
+        &[LND, CLN, NUTSHELL, STRFRY],
+        &[LND, LND, CLN, NUTSHELL, STRFRY],
+    ] {
+        let (report, _) = lab.scan(targets, &lab.credentials());
+        assert_eq!(report.endpoints.len(), targets.len());
+        assert!(
+            report
+                .endpoints
+                .iter()
+                .all(|endpoint| matches!(endpoint.outcome, EndpointOutcome::Identified { .. }))
+        );
+        assert!(report.incomplete, "{targets:?}");
+    }
 }
 
 #[test]
