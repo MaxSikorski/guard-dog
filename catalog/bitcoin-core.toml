@@ -31,6 +31,12 @@ exposure = "never-public"
 source = "https://github.com/bitcoin/bitcoin/blob/v32.1/src/chainparamsbase.cpp"
 
 [[recognize.probes]]
+kind = "rpc-challenge"
+method = "getnetworkinfo"
+field = "www-authenticate"
+match = '^Basic realm="jsonrpc"$'
+
+[[recognize.probes]]
 kind = "rpc"
 method = "getnetworkinfo"
 field = "subversion"
@@ -38,7 +44,8 @@ match = '^/Satoshi:(?:0\.[0-9]+|2[2-9]|[3-9][0-9]|[1-9][0-9]{2,})(?:\.[0-9A-Za-z
 
 [version]
 source = "rpc"
-credential = "rpcauth user with rpcwhitelist=<user>:getnetworkinfo"
+endpoint_port = 18443
+credential = "rpcauth user with rpcwhitelist=<user>:getnetworkinfo,getblockchaininfo and rpcwhitelistdefault=0"
 regex = '^/Satoshi:(?P<version>0\.\d+\.\d+|[1-9]\d*\.\d+)(?:\.0)?/$'
 scheme = "bitcoin-core"
 
@@ -74,10 +81,11 @@ todo = [
   "licence: the lab comment says (MIT); confirm against the upstream COPYING file",
   "images: docker.io/bitcoin/bitcoin is an unofficial build by a third party (willcl-ark/bitcoin-core-docker); Bitcoin Core publishes no image",
   "release_feed: confirm Core publishes through GitHub releases (the release assets list is empty)",
-  "ports: the real RPC and P2P defaults are not recorded in the repo; 18443 is the regtest RPC default (cited from upstream chainparamsbase.cpp at v32.1, since the lab compose file names no listen setting for it), so no version.endpoint_port is set",
+  "ports: 18443 is the lab's regtest RPC port and the version endpoint; mainnet 8332, testnet 18332, testnet4 48332 and signet 38332 are to be added with a source",
   "units: RaspiBlitz and myNode systemd unit names",
   "regex: the pre-22 (0.x.y) form is matched but has no recorded reply; release candidates do not show in the subversion and are not read",
   "identity: a fork that keeps the /Satoshi: name and Bitcoin Core's own release numbering (0.x, or 22 and later) cannot be told from Bitcoin Core by its subversion alone",
+  "credential: the rpcwhitelist user must be the rpcauth user; with rpcwhitelistdefault=0 a misspelt name leaves the login allowed every call, so before storing the login a sensor checks that a wider call (getblockcount) is refused, as lab/up.sh does",
   "signing.min_signatures: how many Guix attestations make a release trustworthy",
   "signing.keys: the two release-contact fingerprints in SECURITY.md",
   "platform_map: app ids on UmbrelOS, StartOS, RaspiBlitz and myNode",
