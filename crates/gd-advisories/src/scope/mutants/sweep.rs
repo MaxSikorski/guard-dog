@@ -3,10 +3,12 @@
 //! that one value changed to a fixed probe of the field's type. The generator
 //! is checked first (each copy differs, parses, and differs from its rows in
 //! exactly that row); then every copy is damage, reads its place's way
-//! (a condition row an `Unreadable` call with the row's optionality, an entry
-//! or record row record uncertainty with no clearing answer left), and never
-//! makes a pair not affected that was not, on both Judge B bases, every
-//! condition variant and `cln-image-only`.
+//! (a condition row an `Unreadable` call with the row's optionality; an entry
+//! or record row record uncertainty, with R7's answers exactly the original's,
+//! every clearing answer converted, plus at most one parsed positive for a
+//! subject that had none: Revision 16 (3) and Revision 17), and never makes a
+//! pair not affected that was not, on both Judge B bases, every condition
+//! variant and `cln-image-only`.
 //!
 //! Test code only: `scope.rs` declares the grandparent module `#[cfg(test)]`.
 
@@ -18,10 +20,11 @@ use super::common::*;
 use crate::condition::read_condition_shapes;
 use crate::matcher::{Verdict, match_pair};
 use crate::pins::{self, Pin, PinField, PinPlace, REVIEWED_FIELDS, canonical_json, derive_rows};
+use crate::range::UnknownReason;
 use crate::range::VersionEvidence;
 use crate::scope::{
-    EntryOutcome, Intake, Products, Record, Setup, record_damaged, record_uncertain,
-    version_answers,
+    AnswerSubject, EntryAnswer, EntryFix, EntryOutcome, EntryReading, Intake, Products, Record,
+    Setup, UncorroboratedReason, record_damaged, record_uncertain, version_answers,
 };
 
 /// The field's JSON key.
@@ -158,6 +161,225 @@ fn clearing(o: &EntryOutcome) -> bool {
     )
 }
 
+/// What an original answer must become on an entry or record row's copy.
+#[derive(Debug)]
+enum Becomes {
+    /// The same outcome.
+    Same(EntryOutcome),
+    /// `RecordUncertain` (a clearing answer).
+    RecordUncertain,
+    /// `Version(Unknown { reason: RecordUncertain })`, the evaluator's own
+    /// answer on a `SchemaVersion` copy (Revision 17).
+    UnknownVersion,
+}
+
+impl Becomes {
+    /// Section 5.4, Revision 16 (3): every clearing answer becomes
+    /// `RecordUncertain`, every other answer stays as it was. Revision 17: on
+    /// the `SchemaVersion` copies, whose `UnexpectedSchemaVersion` gap makes
+    /// the evaluator answer before R7 converts anything, an answer the
+    /// original reached through an evaluator `OutOfRange` (a
+    /// `Version(OutOfRange)`, or an `Uncorroborated` built on one, which is
+    /// the one with a reported version) is `Version(Unknown { RecordUncertain })`.
+    fn of(pin: &Pin, a: &EntryAnswer) -> Becomes {
+        let schema = pin.field == PinField::SchemaVersion;
+        match a.outcome() {
+            EntryOutcome::Version(VersionEvidence::OutOfRange) if schema => Becomes::UnknownVersion,
+            EntryOutcome::Uncorroborated(_) if schema && a.reported().is_some() => {
+                Becomes::UnknownVersion
+            }
+            o if clearing(o) => Becomes::RecordUncertain,
+            o => Becomes::Same(o.clone()),
+        }
+    }
+
+    fn fits(&self, a: &EntryAnswer) -> bool {
+        match (self, a.outcome()) {
+            (Becomes::Same(o), got) => o == got,
+            (Becomes::RecordUncertain, got) => *got == EntryOutcome::RecordUncertain,
+            (Becomes::UnknownVersion, got) => matches!(
+                got,
+                EntryOutcome::Version(VersionEvidence::Unknown {
+                    reason: UnknownReason::RecordUncertain,
+                    ..
+                })
+            ),
+        }
+    }
+}
+
+/// Copy (i)'s property for an entry or record row on one setup (section 5.4,
+/// Revision 16 (3) and Revision 17), per subject: the copy's answers are
+/// exactly the original's, each as [`Becomes::of`] says (entry and outcome,
+/// as a multiset: no answer lost, changed or left clearing), plus at most one
+/// parsed `Version(InRange)` (`from_file`, fix `NoneNamed`), and only for a
+/// subject whose original answers had none.
+fn entry_row_failures(pin: &Pin, before: &[EntryAnswer], after: &[EntryAnswer]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut subjects: Vec<&AnswerSubject> =
+        before.iter().chain(after).map(|a| a.subject()).collect();
+    subjects.sort();
+    subjects.dedup();
+    for (n, subject) in subjects.into_iter().enumerate() {
+        let mut left: Vec<&EntryAnswer> = after.iter().filter(|a| a.subject() == subject).collect();
+        let original: Vec<&EntryAnswer> =
+            before.iter().filter(|a| a.subject() == subject).collect();
+        for b in &original {
+            let want = Becomes::of(pin, b);
+            match left
+                .iter()
+                .position(|a| a.entry() == b.entry() && want.fits(a))
+            {
+                Some(i) => {
+                    left.remove(i);
+                }
+                None => out.push(format!(
+                    "subject {n}: entry {}'s answer is lost or not {want:?}",
+                    b.entry()
+                )),
+            }
+        }
+        let had_positive = original.iter().any(|b| {
+            matches!(
+                b.outcome(),
+                EntryOutcome::Version(VersionEvidence::InRange(_))
+            )
+        });
+        let parsed_positive = |a: &EntryAnswer| {
+            matches!(
+                a.outcome(),
+                EntryOutcome::Version(VersionEvidence::InRange(_))
+            ) && a.from_file()
+                && *a.fix() == EntryFix::NoneNamed
+        };
+        let fine = match left.as_slice() {
+            [] => true,
+            [a] => !had_positive && parsed_positive(a),
+            _ => false,
+        };
+        if !fine {
+            out.push(format!(
+                "subject {n}: {} added answers, not one parsed positive where none was",
+                left.len()
+            ));
+        }
+    }
+    out
+}
+
+/// The copy (i) copy of `id`'s row at `place`, `field`.
+fn copy_of(all: &[Copy], id: &str, place: PinPlace, field: PinField) -> Record {
+    let c = all
+        .iter()
+        .find(|c| c.pin.id == id && c.pin.place == place && c.pin.field == field)
+        .unwrap_or_else(|| panic!("no copy of {id} {place:?} {field:?}"));
+    parse(c)
+}
+
+/// The property has teeth: a lost, changed, wrongly converted or second
+/// added answer is reported (Astra M4 r1 = Opus L1 r1). Each case starts from
+/// a real copy's answers and breaks one thing.
+#[test]
+fn copy_i_property_has_teeth() {
+    let all = copies();
+    let products = judge_b_products();
+    let old = setup(OLD, base_facts(OLD));
+    let regtest = setup(REGTEST, base_facts(REGTEST));
+    let pin_of = |id: &str, place: PinPlace, field: PinField| {
+        REVIEWED_FIELDS
+            .iter()
+            .find(|p| p.id == id && p.place == place && p.field == field)
+            .unwrap()
+    };
+    // lab-regtest x CVE-2025-62859's schema copy: Core's answer read as plain
+    // `RecordUncertain` instead of `Version(Unknown { RecordUncertain })`.
+    let pin = pin_of(C62859, PinPlace::Record, PinField::SchemaVersion);
+    let copy = copy_of(&all, C62859, PinPlace::Record, PinField::SchemaVersion);
+    let before = version_answers(&regtest, &products, &record(C62859));
+    let after = version_answers(&regtest, &products, &copy);
+    assert!(entry_row_failures(pin, &before, &after).is_empty());
+    let mut plain = after.clone();
+    for a in &mut plain {
+        a.outcome = EntryOutcome::RecordUncertain;
+    }
+    assert!(!entry_row_failures(pin, &before, &plain).is_empty());
+    // lab-old-synthetic x CVE-2024-52911's `withdrawn` copy: Core's in-range
+    // answer dropped, changed, or given a second parsed positive.
+    let pin = pin_of(C52911, PinPlace::Record, PinField::Withdrawn);
+    let copy = copy_of(&all, C52911, PinPlace::Record, PinField::Withdrawn);
+    let before = version_answers(&old, &products, &record(C52911));
+    let after = version_answers(&old, &products, &copy);
+    assert!(entry_row_failures(pin, &before, &after).is_empty());
+    let dropped: Vec<EntryAnswer> = Vec::new();
+    let mut changed = after.clone();
+    changed[0].outcome = EntryOutcome::Uncorroborated(UncorroboratedReason::NoClearingSource);
+    let mut second = after.clone();
+    let mut parsed = after[0].clone();
+    parsed.reading = EntryReading::File;
+    parsed.fix = EntryFix::NoneNamed;
+    second.push(parsed);
+    for broken in [dropped, changed, second] {
+        assert!(!entry_row_failures(pin, &before, &broken).is_empty());
+    }
+}
+
+/// Revision 17's exact controls for copy (i)'s entry and record rows.
+#[test]
+fn copy_i_exact_controls() {
+    let all = copies();
+    let products = judge_b_products();
+    let old = setup(OLD, base_facts(OLD));
+    let regtest = setup(REGTEST, base_facts(REGTEST));
+    let core = AnswerSubject::Instance(inst("bitcoin-core", ""));
+    // lab-regtest x CVE-2025-62859's schema copy: Core's witnessed
+    // `Version(OutOfRange)` is `Version(Unknown { RecordUncertain })`, and
+    // the version label `unknown`.
+    let copy = copy_of(&all, C62859, PinPlace::Record, PinField::SchemaVersion);
+    let before = version_answers(&regtest, &products, &record(C62859));
+    assert!(before.iter().any(|a| a.subject() == &core
+        && *a.outcome() == EntryOutcome::Version(VersionEvidence::OutOfRange)));
+    let after = version_answers(&regtest, &products, &copy);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].subject(), &core);
+    assert!(matches!(
+        after[0].outcome(),
+        EntryOutcome::Version(VersionEvidence::Unknown {
+            reason: UnknownReason::RecordUncertain,
+            ..
+        })
+    ));
+    assert_eq!(
+        match_pair(&regtest, &products, &copy).version().label(),
+        "unknown"
+    );
+    // R59's widened CVE-2024-35202 range (entry 0's `ranges` probe opens at 0)
+    // adds one parsed positive for Core on lab-old-synthetic.
+    let copy = copy_of(&all, C35202, PinPlace::Entry(0), PinField::Ranges);
+    let before = version_answers(&old, &products, &record(C35202));
+    let after = version_answers(&old, &products, &copy);
+    let added: Vec<&EntryAnswer> = after.iter().filter(|a| a.from_file()).collect();
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].subject(), &core);
+    assert!(matches!(
+        added[0].outcome(),
+        EntryOutcome::Version(VersionEvidence::InRange(_))
+    ));
+    // lab-old-synthetic x CVE-2026-117346 entry 1's `ranges` copy (the second
+    // probe, [0, 0.0.1)) adds none.
+    let copy = copy_of(&all, C117346, PinPlace::Entry(1), PinField::Ranges);
+    let before = version_answers(&old, &products, &record(C117346));
+    let after = version_answers(&old, &products, &copy);
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|a| !a.from_file()));
+    // CVE-2024-52911's `withdrawn` copy keeps exactly one answer.
+    let copy = copy_of(&all, C52911, PinPlace::Record, PinField::Withdrawn);
+    for s in [&old, &regtest] {
+        assert_eq!(version_answers(s, &products, &record(C52911)).len(), 1);
+        assert_eq!(version_answers(s, &products, &copy).len(), 1);
+    }
+}
+
 /// The setups: both bases, every condition variant form and `cln-image-only`.
 fn setups() -> Vec<(String, Setup, Products)> {
     let products = judge_b_products();
@@ -251,33 +473,8 @@ fn copy_i_never_clears() {
                 for s in &bases {
                     let before = version_answers(s, &products, &original);
                     let after = version_answers(s, &products, copy);
-                    if after.iter().any(|a| clearing(a.outcome())) {
-                        failures.push(format!(
-                            "{at}: a clearing answer is left on {}",
-                            s.id().as_str()
-                        ));
-                    }
-                    // At most one added answer per subject: a parsed positive.
-                    let mut added: BTreeMap<String, usize> = BTreeMap::new();
-                    for a in &after {
-                        if !before
-                            .iter()
-                            .any(|b| b.subject() == a.subject() && b.entry() == a.entry())
-                        {
-                            *added.entry(format!("{:?}", a.subject())).or_default() += 1;
-                            let positive = matches!(
-                                a.outcome(),
-                                EntryOutcome::Version(VersionEvidence::InRange(_))
-                            ) && a.from_file();
-                            if !positive {
-                                failures.push(format!(
-                                    "{at}: an added answer that is not a parsed positive"
-                                ));
-                            }
-                        }
-                    }
-                    if added.values().any(|n| *n > 1) {
-                        failures.push(format!("{at}: more than one added positive for a subject"));
+                    for f in entry_row_failures(c.pin, &before, &after) {
+                        failures.push(format!("{at} on {}: {f}", s.id().as_str()));
                     }
                 }
             }

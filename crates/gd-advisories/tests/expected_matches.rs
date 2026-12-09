@@ -1964,12 +1964,18 @@ enum Expect {
     Converted,
     /// Record uncertainty: every not-affected pair becomes possibly affected.
     Uncertain,
-    /// The conditions are one required `Unreadable` call: a pair cleared by
-    /// its version stays not affected, a pair cleared by a condition and every
-    /// affected pair become possibly affected (the latter with condition `unknown`).
+    /// The conditions are one required `Unreadable` call (copy (d), and as (d)
+    /// copy (f)'s three whole-list forms and copy (g)'s `[]`): a pair cleared
+    /// by its version stays not affected, a pair cleared by a condition and
+    /// every affected pair become possibly affected (the latter with condition
+    /// `unknown`).
     Nested,
-    /// Only the shared rules: damage, and no new clearance.
-    Damage,
+    /// A required item becomes a required `Unreadable` call, which is never
+    /// True (copy (f)'s and (h)'s per-item forms on a required item, copy
+    /// (g)'s third form): every affected pair becomes possibly affected with
+    /// condition `unknown` (Opus L1 r1: these forms checked only "no new
+    /// clearance").
+    RequiredItem,
 }
 
 struct CurationCopy {
@@ -2018,7 +2024,7 @@ fn curation_copies() -> Vec<CurationCopy> {
             if optional(i) {
                 Expect::Equal
             } else {
-                Expect::Damage
+                Expect::RequiredItem
             }
         };
         // (a) and (b): the gate keys.
@@ -2079,13 +2085,13 @@ fn curation_copies() -> Vec<CurationCopy> {
             });
         }
         // (f) seven shape faults.
-        add("(f) conditions {}", Expect::Damage, &|j| {
+        add("(f) conditions {}", Expect::Nested, &|j| {
             j["database_specific"]["guard_dog"]["conditions"] = json!({});
         });
-        add("(f) conditions \"x\"", Expect::Damage, &|j| {
+        add("(f) conditions \"x\"", Expect::Nested, &|j| {
             j["database_specific"]["guard_dog"]["conditions"] = json!("x");
         });
-        add("(f) conditions [1]", Expect::Damage, &|j| {
+        add("(f) conditions [1]", Expect::Nested, &|j| {
             j["database_specific"]["guard_dog"]["conditions"] = json!([1]);
         });
         add("(f) first fact removed", item_expect(0), &|j| {
@@ -2101,7 +2107,7 @@ fn curation_copies() -> Vec<CurationCopy> {
             conditions_mut(j)[0]["required"] = json!("no");
         });
         // (g) the empty list, an optional item's unknown key, and every unlisted item optional.
-        add("(g) conditions []", Expect::Damage, &|j| {
+        add("(g) conditions []", Expect::Nested, &|j| {
             j["database_specific"]["guard_dog"]["conditions"] = json!([]);
         });
         if let Some(&first) = listed.first() {
@@ -2117,7 +2123,7 @@ fn curation_copies() -> Vec<CurationCopy> {
         if !unlisted.is_empty() {
             add(
                 "(g) unlisted conditions required false",
-                Expect::Damage,
+                Expect::RequiredItem,
                 &move |j| {
                     for &i in &unlisted {
                         conditions_mut(j)[i]["required"] = json!(false);
@@ -2237,12 +2243,15 @@ fn every_answer_clears(v: &PairVerdict) -> bool {
 /// clearance) and its form's own.
 fn copy_holds(c: &CurationCopy, original: &PairVerdict, copy: &PairVerdict) -> Result<(), String> {
     let (was, now) = (original.result(), copy.result());
-    if now == Verdict::NotAffected && was != Verdict::NotAffected {
+    if !monotonic(was.label(), now.label(), None) {
         return Err(format!("a new clearance ({})", was.label()));
     }
     let same = labels_of(original) == labels_of(copy);
     let ok = match c.expect {
-        Expect::Damage => true,
+        Expect::RequiredItem => {
+            was != Verdict::Affected
+                || (now == Verdict::PossiblyAffected && copy.condition() == Tri::Unknown)
+        }
         Expect::Equal => same,
         Expect::Uncertain => was != Verdict::NotAffected || now == Verdict::PossiblyAffected,
         Expect::Converted => {
