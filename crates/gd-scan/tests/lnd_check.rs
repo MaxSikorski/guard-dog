@@ -150,6 +150,39 @@ fn dns_fix_comes_from_the_deciding_range() {
 }
 
 #[test]
+fn every_dm_keeps_its_whole_playbook() {
+    // The alert cuts a playbook at 1000 characters. The tapd record's remedy
+    // involves funds, so its playbook's one sentence about them, which points
+    // to Lightning Labs' own advisory, must reach the operator whole; no
+    // other LND playbook may be cut either.
+    let vendor = "This advisory involves your funds: read Lightning Labs's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.";
+    let report = scan_lnd_with_euid(&Fake::new("0.18.4-beta"), Some(1000)).unwrap();
+    let tapd = alerts(&report, 0)
+        .unwrap()
+        .iter()
+        .map(|alert| alert.render())
+        .find(|text| {
+            text.starts_with(&format!(
+                "LND 0.18.4-beta on this node is affected by {TAPD}."
+            ))
+        })
+        .unwrap();
+    assert!(tapd.contains(vendor), "{tapd}");
+    for (version, _) in CASES {
+        let report = scan_lnd_with_euid(&Fake::new(version), Some(1000)).unwrap();
+        for alert in alerts(&report, 0).unwrap() {
+            let dm = alert.render();
+            let what_to_do = dm.split("What to do:\n").nth(1).unwrap();
+            let playbook = what_to_do
+                .lines()
+                .find(|line| line.starts_with("  > "))
+                .unwrap();
+            assert!(!playbook.ends_with("..."), "a playbook was cut: {version}");
+        }
+    }
+}
+
+#[test]
 fn gossip_dm_keeps_single_fix_guidance() {
     let report = scan_lnd_with_euid(&Fake::new("0.20.0-beta"), Some(1000)).unwrap();
     let dm = alerts(&report, 0)
