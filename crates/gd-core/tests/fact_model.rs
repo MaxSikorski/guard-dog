@@ -2412,9 +2412,10 @@ fn probe_fact(runs_as: RunsAs, candidates: Vec<CatalogId>, backend: Backend) -> 
     )
 }
 
-#[test]
-fn runs_as_endpoint_round_trips() {
-    let identified = Fact::new(
+/// An endpoint the lab scanner identified as LND, built the way it will emit
+/// one (sensors design 2.4).
+fn identified_lnd() -> Fact {
+    Fact::new(
         Subject::Service(instance("lnd")),
         Claim::Service {
             state: Observed::Seen(ServiceState::Running),
@@ -2429,7 +2430,28 @@ fn runs_as_endpoint_round_trips() {
             "0.18.4-beta",
         )],
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// One way to read a fact back from a document.
+type Reader = fn(&Json) -> Result<Fact, serde_json::Error>;
+
+/// A fact read back from text, the way a store would read a file.
+fn read_text(doc: &Json) -> Result<Fact, serde_json::Error> {
+    serde_json::from_str(&doc.to_string())
+}
+
+/// A fact read back from an already parsed document.
+fn read_value(doc: &Json) -> Result<Fact, serde_json::Error> {
+    serde_json::from_value(doc.clone())
+}
+
+/// Both readers, named for failure messages.
+const READERS: [(&str, Reader); 2] = [("text", read_text), ("value", read_value)];
+
+#[test]
+fn runs_as_endpoint_round_trips() {
+    let identified = identified_lnd();
     let unidentified = probe_fact(endpoint("lnd", 8080), vec![cat("lnd")], Backend::Fake);
     for (f, claim) in [(&identified, "Service"), (&unidentified, "Unrecognized")] {
         // Written by `to_ascii_json` and read back unchanged. A `Fact` has no
@@ -2442,14 +2464,16 @@ fn runs_as_endpoint_round_trips() {
         let back: Fact = serde_json::from_str(&text).unwrap();
         assert_eq!(to_ascii_json(&back).unwrap(), text);
 
-        // Refused on load: an extra or a missing key, a host outside its
-        // wrapper or over 1 KiB, and a port that is not a u16.
+        // Refused on load, by both readers alike: an extra or a missing key,
+        // a host outside its wrapper or over 1 KiB, and a port that is not a u16.
         let good: Json = serde_json::from_str(&text).unwrap();
         let at = format!("/claim/{claim}/runs_as/Endpoint");
         let load = |edit: &dyn Fn(&mut Json)| {
             let mut doc = good.clone();
             edit(doc.pointer_mut(&at).unwrap());
-            serde_json::from_value::<Fact>(doc)
+            let (by_text, by_value) = (read_text(&doc), read_value(&doc));
+            assert_eq!(by_text.is_ok(), by_value.is_ok(), "{doc}");
+            by_value
         };
         assert!(load(&|_| {}).is_ok());
         assert!(load(&|e| e["extra"] = Json::Bool(true)).is_err());
@@ -2472,6 +2496,45 @@ fn runs_as_endpoint_round_trips() {
             Json::Null,
         ] {
             assert!(load(&|e| e["port"] = bad.clone()).is_err(), "{bad}");
+        }
+
+        // Forms the writer never emits: the endpoint as a list, the whole fact
+        // as a list, and the sensor's name as a map. Each reader refuses them
+        // or reads back exactly the fact that was written, never another one,
+        // and a list with one more element is refused, so nothing rides along.
+        let written = good.pointer(&at).unwrap();
+        let endpoint_list = |extra: Option<Json>| {
+            let mut doc = good.clone();
+            let mut list = vec![written["host"].clone(), written["port"].clone()];
+            list.extend(extra);
+            *doc.pointer_mut(&at).unwrap() = Json::Array(list);
+            doc
+        };
+        let fact_list = |extra: Option<Json>| {
+            let mut list: Vec<Json> = ["subject", "claim", "source", "observed_at", "evidence"]
+                .iter()
+                .map(|k| good[*k].clone())
+                .collect();
+            list.extend(extra);
+            Json::Array(list)
+        };
+        let mut sensor_map = good.clone();
+        let sensor = good["source"]["sensor"].as_str().unwrap().to_owned();
+        sensor_map["source"]["sensor"] = Json::Object([(sensor, Json::Null)].into_iter().collect());
+        for doc in [endpoint_list(None), fact_list(None), sensor_map] {
+            for (reader, read) in READERS {
+                if let Ok(back) = read(&doc) {
+                    assert_eq!(to_ascii_json(&back).unwrap(), text, "{reader}: {doc}");
+                }
+            }
+        }
+        for doc in [
+            endpoint_list(Some(Json::Bool(true))),
+            fact_list(Some(Json::Bool(true))),
+        ] {
+            for (reader, read) in READERS {
+                assert!(read(&doc).is_err(), "{reader}: {doc}");
+            }
         }
     }
 
@@ -2570,4 +2633,92 @@ fn endpoint_probe_is_a_sensor() {
             UnknownReason::Unidentified
         ));
     }
+}
+
+// ------------------------------------------------- a refused fact (F3, round 1)
+
+/// Put where serde's own messages would repeat it. It must never show up in
+/// the error.
+const MARK: &str = "review-marker";
+
+/// One way to hand-edit a written fact so that it no longer loads.
+enum Edit {
+    /// The value at the path becomes the marker, as a string.
+    Set,
+    /// The object at the path gains the marker as a key.
+    AddKey,
+    /// This key of the object at the path is renamed to the marker: an
+    /// unknown name for one of an enum's variants.
+    Rename(&'static str),
+}
+
+#[test]
+fn refused_facts_never_repeat_their_input() {
+    let probe = probe_fact(endpoint("lnd", 8080), vec![cat("lnd")], Backend::Fake);
+    let mut wrong = Vec::new();
+    for (f, claim, bare) in [
+        (identified_lnd(), "Service", "/evidence/0/raw"),
+        (probe, "Unrecognized", "/claim/Unrecognized/source_label"),
+    ] {
+        let good: Json = serde_json::from_str(&to_ascii_json(&f).unwrap()).unwrap();
+        for (reader, read) in READERS {
+            assert!(read(&good).is_ok(), "{claim}: {reader}");
+        }
+        let at = format!("/claim/{claim}");
+        let end = format!("{at}/runs_as/Endpoint");
+        let cases = [
+            ("a bare host", format!("{end}/host"), Edit::Set),
+            ("a port as text", format!("{end}/port"), Edit::Set),
+            ("an unknown endpoint key", end.clone(), Edit::AddKey),
+            (
+                "a second key beside untrusted",
+                format!("{end}/host"),
+                Edit::AddKey,
+            ),
+            (
+                "an unknown way to run",
+                format!("{at}/runs_as"),
+                Edit::Rename("Endpoint"),
+            ),
+            ("an unknown claim", "/claim".to_owned(), Edit::Rename(claim)),
+            ("an unknown sensor", "/source/sensor".to_owned(), Edit::Set),
+            (
+                "an unknown back end",
+                "/source/backend".to_owned(),
+                Edit::Set,
+            ),
+            ("an unknown subject", "/subject".to_owned(), Edit::Set),
+            ("an unknown key in the fact", String::new(), Edit::AddKey),
+            ("a timestamp as text", "/observed_at".to_owned(), Edit::Set),
+            ("bare outside text", bare.to_owned(), Edit::Set),
+        ];
+        for (what, path, edit) in &cases {
+            let mut doc = good.clone();
+            let place = doc.pointer_mut(path).unwrap();
+            match edit {
+                Edit::Set => *place = Json::String(MARK.to_owned()),
+                Edit::AddKey => {
+                    place
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(MARK.to_owned(), Json::Bool(true));
+                }
+                Edit::Rename(key) => {
+                    let map = place.as_object_mut().unwrap();
+                    let value = map.remove(*key).unwrap();
+                    map.insert(MARK.to_owned(), value);
+                }
+            }
+            for (reader, read) in READERS {
+                match read(&doc) {
+                    Ok(_) => wrong.push(format!("{claim}, {what}, {reader} reader: loaded")),
+                    Err(e) if e.to_string().contains(MARK) => {
+                        wrong.push(format!("{claim}, {what}, {reader} reader: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

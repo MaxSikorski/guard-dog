@@ -916,8 +916,7 @@ impl Evidence {
 /// One thing a sensor saw. Build it with [`Fact::new`], which keeps at most
 /// [`MAX_EVIDENCE`] pieces of evidence, dedupes candidates, and refuses more than
 /// [`MAX_CANDIDATES`] of them, so a fact that can be built can be read back.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "FactWire")]
+#[derive(Clone, Debug, Serialize)]
 pub struct Fact {
     pub subject: Subject,
     pub claim: Claim,
@@ -946,6 +945,18 @@ impl TryFrom<FactWire> for Fact {
             wire.observed_at,
             wire.evidence,
         )
+    }
+}
+
+/// A fact is read back through [`Fact::new`], and a refusal is fixed text,
+/// never the input: serde's own messages repeat what they could not read (an
+/// unknown key or name, a bare string where outside text belongs), and a fact
+/// carries outside text.
+impl<'de> Deserialize<'de> for Fact {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = FactWire::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("not a fact Guard Dog can read"))?;
+        Fact::try_from(wire).map_err(serde::de::Error::custom)
     }
 }
 
