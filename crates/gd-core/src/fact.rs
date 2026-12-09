@@ -33,6 +33,9 @@ use crate::Untrusted;
 
 /// Bumped on any breaking change to these types; stored with every scan.
 /// 2: a `Live` back end names the scan that read it (`Backend::Live { scan }`).
+/// Also 2: `RunsAs::Endpoint` and `SensorId::EndpointProbe`, added before
+/// anything was stored. Once facts are stored, an added variant bumps this
+/// number too, because a reader that predates it refuses the whole fact.
 pub const FACT_MODEL: u32 = 2;
 
 /// At most this many pieces of evidence per fact; more are dropped.
@@ -724,6 +727,11 @@ pub enum RunsAs {
         path: OutsideText,
         sha256: Option<Sha256>,
     },
+    /// Seen only as a network endpoint: what runs it (container, unit, binary) was not checked.
+    Endpoint {
+        host: OutsideText,
+        port: u16,
+    },
 }
 
 /// How a version or identity was found. Declared strongest first, so the
@@ -762,6 +770,8 @@ pub enum SensorId {
     Systemd,
     Fixture,
     LabManifest,
+    /// The lab scanner's walk over its target endpoints, before any product is identified.
+    EndpointProbe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -909,8 +919,7 @@ impl Evidence {
 /// One thing a sensor saw. Build it with [`Fact::new`], which keeps at most
 /// [`MAX_EVIDENCE`] pieces of evidence, dedupes candidates, and refuses more than
 /// [`MAX_CANDIDATES`] of them, so a fact that can be built can be read back.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "FactWire")]
+#[derive(Clone, Debug, Serialize)]
 pub struct Fact {
     pub subject: Subject,
     pub claim: Claim,
@@ -939,6 +948,18 @@ impl TryFrom<FactWire> for Fact {
             wire.observed_at,
             wire.evidence,
         )
+    }
+}
+
+/// A fact is read back through [`Fact::new`], and a refusal is fixed text,
+/// never the input: serde's own messages repeat what they could not read (an
+/// unknown key or name, a bare string where outside text belongs), and a fact
+/// carries outside text.
+impl<'de> Deserialize<'de> for Fact {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = FactWire::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("not a fact Guard Dog can read"))?;
+        Fact::try_from(wire).map_err(serde::de::Error::custom)
     }
 }
 
