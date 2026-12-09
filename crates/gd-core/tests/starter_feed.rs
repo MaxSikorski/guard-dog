@@ -3486,27 +3486,27 @@ fn coldcard_leaves_backups_passphrases_and_the_new_seed_to_coinkite() {
             );
         }
     }
-    // Round 4's stopping points and procedure, and the stops and checks round
-    // 4's reviewers proposed instead, each refused in both playbooks.
+    // The old stopping points and procedure, and the stops and checks a review
+    // proposed instead, each refused in both playbooks.
     for (case, step) in [
         (
-            "round 4's check of the old backup before the firmware",
+            "the earlier backup check before the firmware",
             "Do not change anything on the device until you have checked the old seed's backup, passphrase included, with Coinkite's own instructions.",
         ),
         (
-            "round 4's stop before funds move",
+            "the old stop before funds move",
             "Do not move funds or clear any seed until a new seed, made from fresh randomness on a hardware wallet with unaffected firmware and never derived from the old one, has a backup you have checked, passphrase included.",
         ),
         (
-            "round 4's procedure by name",
+            "the old procedure by name",
             "Follow Coinkite's own instructions to move to a new seed.",
         ),
         (
-            "round 4's stop that let the old backup go early",
+            "the earlier stop that let the old backup go early",
             "Do not clear the old seed or destroy its backup until the funds are confirmed in the new wallet.",
         ),
         (
-            "round 4's stop on the old wallet receiving",
+            "the earlier stop on the old wallet receiving",
             "Do not treat the move as finished until no BTCPay Server store, exchange, mining pool or anything else can still pay to the old wallet.",
         ),
         (
@@ -3544,22 +3544,22 @@ fn btcpay_leaves_stopping_points_and_rotation_to_its_own_advisory() {
     }
     for (case, step, why) in [
         (
-            "round 4's rotation step, with its timing",
+            "the old rotation step, with its timing",
             "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, take this step while BTCPay Server is offline or once it reports 2.4.7 or newer, and never while an affected version is running. Rotate every LND macaroon now, before reconnecting anything, with your platform's or LND's own rotation procedure for its database backend; until then, treat any stolen macaroon as working.",
             STOP_OR_TIMING_LABEL,
         ),
         (
-            "round 4's rotation sentence",
+            "the old rotation sentence",
             "Rotate every LND macaroon now, before reconnecting anything, with your platform's or LND's own rotation procedure for its database backend; until then, treat any stolen macaroon as working.",
             NOT_PINNED,
         ),
         (
-            "round 4's reconnection step",
+            "the old reconnection step",
             "Then connect BTCPay Server to LND again, once it reports 2.4.7 or newer, and reconnect any app that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus).",
             STOP_OR_TIMING_LABEL,
         ),
         (
-            "round 4's offline step",
+            "the old offline step",
             "If BTCPay Server runs a version before 2.4.2, including the 2.4.2 release candidates, and an LND node is set up with it or connected to it, take BTCPay Server offline now if you cannot upgrade right away.",
             STOP_OR_TIMING_LABEL,
         ),
@@ -3569,7 +3569,7 @@ fn btcpay_leaves_stopping_points_and_rotation_to_its_own_advisory() {
             NOT_PINNED,
         ),
         (
-            "round 3's step-by-step rotation",
+            "an older step-by-step rotation",
             "Use your platform's own macaroon rotation if it has one; otherwise stop LND, delete only its macaroon files and its macaroons.db file, and start it again, which voids every old macaroon.",
             NOT_PINNED,
         ),
@@ -3584,12 +3584,12 @@ fn btcpay_leaves_stopping_points_and_rotation_to_its_own_advisory() {
             NOT_PINNED,
         ),
         (
-            "round 4's theft check",
+            "the old theft check",
             "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
             NOT_PINNED,
         ),
         (
-            "round 4's step that cleared an install with no LND",
+            "the old step that cleared an install with no LND",
             "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you.",
             NOT_PINNED,
         ),
@@ -3639,12 +3639,12 @@ fn alby_hub_leaves_app_connections_and_the_password_to_alby() {
     }
     for (case, step, why) in [
         (
-            "round 4's containment step",
+            "the old containment step",
             "If Alby Hub may be affected, first close internet access to its management interface on port 8080. With Docker, publish the port as 127.0.0.1:8080:8080 instead of 8080:8080; on a cloud server, limit the firewall rule for port 8080 to your own address.",
             STOP_OR_TIMING_LABEL,
         ),
         (
-            "round 4's revocation by name",
+            "the old revocation by name",
             "Revoke every app connection (NWC) in Alby Hub, following Alby's own instructions.",
             NOT_PINNED,
         ),
@@ -3654,17 +3654,17 @@ fn alby_hub_leaves_app_connections_and_the_password_to_alby() {
             NOT_PINNED,
         ),
         (
-            "round 4's password change",
+            "the old password change",
             "If the Hub was taken over, change its unlock password after upgrading, following Alby's own instructions.",
             NOT_PINNED,
         ),
         (
-            "round 4's upgrade order",
+            "the old upgrade order",
             "Then upgrade Alby Hub to 1.19.0 or newer.",
             STOP_OR_TIMING_LABEL,
         ),
         (
-            "round 4's theft check",
+            "the old theft check",
             "If the Hub was taken over, contact Alby's security team and check the wallet for payments you did not make.",
             NOT_PINNED,
         ),
@@ -3692,11 +3692,11 @@ fn tapd_leaves_payment_checks_to_lightning_labs() {
     }
     for (case, step) in [
         (
-            "round 4's balance check",
+            "the old balance check",
             "If you rely on the tapd invoice interceptor or any other HtlcModifier client, do not release goods or credit on invoice state alone until you have upgraded: confirm the payment arrived in your balance.",
         ),
         (
-            "round 4's corpus balance check",
+            "the old corpus balance check",
             "Until then, do not release goods or credit based only on invoice state; confirm the payment arrived in your balance.",
         ),
         (
@@ -3723,17 +3723,17 @@ fn rtl_leaves_payment_checks_to_its_own_advisory() {
     }
     for (case, step, why) in [
         (
-            "round 4's payment check",
+            "the old payment check",
             "Upgrade Ride The Lightning to 0.15.12 or newer, then check the node for rebalance payments you did not start.",
             NOT_PINNED,
         ),
         (
-            "round 4's containment until the upgrade",
+            "the old containment until the upgrade",
             "If you run 0.15.11 or older with Eclair, keep the Ride The Lightning backend off the public internet and limit it to trusted operators until you can upgrade.",
             STOP_OR_TIMING_LABEL,
         ),
         (
-            "round 4's corpus stopgap",
+            "the old corpus stopgap",
             "Until then, keep RTL off the public internet and check the node for rebalance payments you did not start.",
             NOT_PINNED,
         ),
@@ -3937,7 +3937,7 @@ fn every_operator_text_is_pinned_by_hash() {
             &format!("{LND_ONION}: the corpus summary and details changed"),
         );
     }
-    // Round 4's unreviewed payment sentence, and a sentence dropped from the
+    // An unreviewed payment sentence, and a sentence dropped from the
     // Alby Hub corpus playbook only.
     let mut broken = feed.clone();
     let first = &mut entry_mut(&mut broken, BTCPAY_MACAROONS)["playbook"][0];
