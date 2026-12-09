@@ -20,7 +20,8 @@ use super::semver::{check_length, parse_num};
 use super::{GoTag, SemVer, SemVerVersion, VersionError, VersionScheme};
 use crate::osv::{Advisory, RangeKind};
 use crate::range::{
-    Place, UnknownReason, VersionEvidence, evaluate_entry, evaluate_entry_with, unknown,
+    Place, UnknownReason, VersionEvidence, evaluate_entry, evaluate_entry_with, event_boundary,
+    unknown,
 };
 
 /// A release channel, as the catalog's `channel` names it.
@@ -334,6 +335,25 @@ fn dual_check(
     combine(entry_index, a, b)
 }
 
+/// Reads one event boundary of a channel product's range the way the dual
+/// check does: accepted only when both halves accept it, the channel order
+/// (with SEMVER events strict) and the literal SemVer half (strict SemVer for
+/// `SEMVER`, the Go tag adapter for `ECOSYSTEM`). Fix advice uses this, never the
+/// bare `ChannelScheme::parse_semver_boundary`, which takes a leading `v`.
+pub(crate) fn channel_event_boundary(
+    c: &ChannelScheme,
+    kind: &RangeKind,
+    raw: &str,
+) -> Result<ChannelVersion, VersionError> {
+    let version = event_boundary(&DualChannel(c), kind, raw)?;
+    match kind {
+        RangeKind::Semver => SemVer.parse(raw).map(|_| ())?,
+        RangeKind::Ecosystem => GoTag.parse(raw).map(|_| ())?,
+        RangeKind::Git | RangeKind::Unsupported(_) => return Err(VersionError::Malformed),
+    }
+    Ok(version)
+}
+
 /// Combines the channel scheme's answer `a` with the SemVer answer `b`.
 fn combine(entry_index: usize, a: VersionEvidence, b: VersionEvidence) -> VersionEvidence {
     match (a, b) {
@@ -430,5 +450,69 @@ mod tests {
                 Some((UnknownReason::SchemeConflict, Place::Entry))
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod boundary_reader {
+    use super::*;
+    use crate::corpus::FILES;
+    use crate::osv::{Event, Source, parse_advisory_from};
+
+    #[test]
+    fn every_corpus_boundary_reads_in_its_scheme() {
+        let mut read = 0;
+        for (stem, bytes) in FILES {
+            let adv = parse_advisory_from(bytes, Source::GuardDogCorpus).unwrap();
+            for entry in &adv.affected {
+                let scheme = match entry.package.name.expose_untrusted().as_str() {
+                    "github.com/lightningnetwork/lnd" => ChannelScheme::beta(),
+                    "github.com/lightninglabs/lightning-terminal" => ChannelScheme::alpha(),
+                    _ => continue,
+                };
+                for range in &entry.ranges {
+                    for event in &range.events {
+                        let (Event::Introduced(v)
+                        | Event::Fixed(v)
+                        | Event::LastAffected(v)
+                        | Event::Limit(v)) = event
+                        else {
+                            panic!("{stem}: an unknown event");
+                        };
+                        let raw = v.expose_untrusted().trim_ascii();
+                        if raw == "0" || raw == "*" {
+                            continue;
+                        }
+                        assert!(
+                            channel_event_boundary(&scheme, &range.kind, raw).is_ok(),
+                            "{stem}: {raw}"
+                        );
+                        read += 1;
+                    }
+                }
+            }
+        }
+        assert!(read >= 8, "the channel boundaries were read ({read})");
+    }
+
+    #[test]
+    fn the_reader_agrees_with_the_dual_check() {
+        let beta = ChannelScheme::beta();
+        // A `v` on a SEMVER boundary: the bare reader takes it, the dual check refuses it.
+        assert!(beta.parse_semver_boundary("v0.20.0-beta").is_ok());
+        assert!(channel_event_boundary(&beta, &RangeKind::Semver, "v0.20.0-beta").is_err());
+        assert!(channel_event_boundary(&beta, &RangeKind::Semver, "0.20.0-beta").is_ok());
+        let json = r#"{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{"package":{"ecosystem":"Go","name":"github.com/lightningnetwork/lnd"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v0.20.0-beta"}]}]}]}"#;
+        let adv = parse_advisory_from(json.as_bytes(), Source::External).unwrap();
+        assert!(matches!(
+            evaluate_channel_entry(&beta, &adv, 0, Some("0.18.4-beta")),
+            VersionEvidence::Unknown { .. }
+        ));
+        assert!(channel_event_boundary(&beta, &RangeKind::Semver, "not-a-release").is_err());
+        assert!(
+            channel_event_boundary(&ChannelScheme::alpha(), &RangeKind::Semver, "0.15.0-alpha")
+                .is_ok()
+        );
     }
 }
