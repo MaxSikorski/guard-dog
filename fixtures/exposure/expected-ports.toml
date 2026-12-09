@@ -1,0 +1,7 @@
+# Reviewed TCP listeners on the generated regtest lab bridge, from lab/compose.yml.
+# Keep this inventory by hand. It is an independent minimum for the reference.
+bitcoind = [18443, 28332, 28333]
+lnd = [8080, 9735]
+cln = [3010, 9735]
+strfry = [7777]
+nutshell = [3338]
