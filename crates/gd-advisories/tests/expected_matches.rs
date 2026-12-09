@@ -2995,10 +2995,11 @@ const TEMPLATES: &[&str] = &[
 
 /// What each fill-in of a template may be on one setup: `{N}` a catalog
 /// display name or package label, `{L}` a `SUBJECTS` label, `{V}` a version
-/// the product named by the `{N}` before it may show there (a `Service` fact
-/// on one of its instances read by a clearing source, and display-shaped in
-/// the product's scheme: `shown_version`'s two conditions), and `{P}` a port
-/// of a reviewed corpus condition (Astra M6 r1).
+/// of the product named by the `{N}` before it, as that setup states it (a
+/// `Service` fact on one of its instances whose source the allowlist lets
+/// clear a version, display-shaped in the product's scheme; `shown_version`
+/// also needs no disagreement, so this is the looser of the two), and `{P}` a
+/// port of a reviewed corpus condition (Astra M6 r1).
 struct FillIns<'a> {
     names: &'a [String],
     labels: &'a [&'a str],
