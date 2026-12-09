@@ -105,7 +105,7 @@
       "playbook": [
         "Check the Bitcoin Core version.",
         "If it is older than 25.0, upgrade Bitcoin Core to 32.1 or newer (at least 25.0 fixes this advisory). The 25 line is long out of support, so go straight to the newest line.",
-        "If the node has crashed, restart it to resume service. No funds are involved."
+        "If the node has crashed, restart it to resume service."
       ]
     },
     {
@@ -324,8 +324,7 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version.",
-        "If it is older than 25.1, upgrade Bitcoin Core to 32.1 or newer (at least 25.1 fixes this advisory).",
-        "This only slows down how fast new blocks reach the node; nothing else needs to be done."
+        "If it is older than 25.1, upgrade Bitcoin Core to 32.1 or newer (at least 25.1 fixes this advisory)."
       ]
     },
     {
@@ -386,8 +385,7 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version.",
-        "If it is older than 30.0, upgrade Bitcoin Core to 32.1 or newer (at least 30.0 fixes this advisory).",
-        "No funds are at risk: this is a slowdown, not a theft route."
+        "If it is older than 30.0, upgrade Bitcoin Core to 32.1 or newer (at least 30.0 fixes this advisory)."
       ]
     },
     {
@@ -440,8 +438,7 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version and whether blocks-only mode is on. Every release before 29.2 is affected; 30.0 also has the fix.",
-        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.2 fixes this advisory). The 29 line has reached end of life.",
-        "No funds are at risk: this only delays new blocks."
+        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.2 fixes this advisory). The 29 line has reached end of life."
       ]
     },
     {
@@ -600,7 +597,7 @@
       "playbook": [
         "Check the Bitcoin Core version and which release line it is on.",
         "Upgrade Bitcoin Core to 32.1 or newer. On the 29, 30 and 31 lines, 29.5, 30.4 and 31.2 also fix it, and versions before 29 have no fix on their line; upgrade to 32.1.",
-        "Until you upgrade, watch the node's memory use and restart it if it keeps climbing. No funds are at risk."
+        "Until you upgrade, watch the node's memory use and restart it if it keeps climbing."
       ]
     },
     {
@@ -842,7 +839,7 @@
       "playbook": [
         "Check the Alby Hub version and whether its management interface can be reached from the internet, including through a proxy, tunnel or forwarded port.",
         "Alby Hub 1.7.0 through 1.18.5 is affected when its management interface can be reached from the internet. If it was reachable while running one of those versions, the Hub may have been taken over: an app connection someone else added can keep spending without the unlock password, and neither closing port 8080 nor upgrading stops it.",
-        "This advisory involves your funds and credentials: read Alby's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "This advisory involves your funds and credentials: follow Alby's own instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
         "Upgrade Alby Hub to 1.19.0 or newer."
       ]
     },
@@ -1022,7 +1019,7 @@
       ],
       "playbook": [
         "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you use today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
-        "A seed built with at least 50 independent, private dice rolls is not at risk from this flaw alone. A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
+        "A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
         "This advisory involves your seed: read Coinkite's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
         "Update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed."
       ]
@@ -1080,7 +1077,7 @@
       "playbook": [
         "Check the fedimintd version on each guardian and the gatewayd version on any gateway, and coordinate with your federation before upgrading.",
         "Upgrade Fedimint to 0.11.2 or newer, one guardian at a time. Go straight there: do not pass through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn. On the 0.10 line, 0.10.1 also carries the fixes; older lines should upgrade to a supported release.",
-        "If you operate a gateway, upgrade it as well, and make sure your federation's guardians have upgraded too: the gateway is protected only once the guardians run the new rules."
+        "If you operate a gateway, upgrade it as well, and make sure your federation's guardians have upgraded too: the gateway's fixes depend on the guardians running the new rules."
       ]
     },
     {
@@ -1238,7 +1235,7 @@
       "playbook": [
         "Check the LND version. Releases from 0.19.0-beta up to, but not including, 0.20.1-beta are affected; earlier releases are not.",
         "If yours is affected, upgrade LND to 0.21.1-beta or newer (at least 0.20.1-beta fixes this advisory).",
-        "If gossip stalls before you can upgrade, restart LND to clear it. A graceful shutdown may hang while gossip is stalled. No action on funds is needed."
+        "If gossip stalls before you can upgrade, restart LND to clear it. A graceful shutdown may hang while gossip is stalled."
       ]
     },
     {

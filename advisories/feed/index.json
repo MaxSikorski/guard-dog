@@ -88,7 +88,7 @@
     },
     {
       "id": "x_coinkite-2026-07-coldcard-weak-seed-entropy",
-      "inclusion_reason": "Coldcard owners who use the device to secure node-related funds may hold a seed created on affected firmware, which a firmware update does not repair.",
+      "inclusion_reason": "Coldcard owners whose node-related funds depend on the device may hold a seed created on affected firmware, which a firmware update does not repair.",
       "source_checked": "2026-11-16"
     },
     {

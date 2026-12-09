@@ -60,7 +60,7 @@
       "playbook": [
         "Check the Alby Hub version and whether its management interface can be reached from the internet, including through a proxy, tunnel or forwarded port.",
         "Alby Hub 1.7.0 through 1.18.5 is affected when its management interface can be reached from the internet. If it was reachable while running one of those versions, the Hub may have been taken over: an app connection someone else added can keep spending without the unlock password, and neither closing port 8080 nor upgrading stops it.",
-        "This advisory involves your funds and credentials: read Alby's own advisory and follow its instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
+        "This advisory involves your funds and credentials: follow Alby's own instructions; Guard Dog does not give steps for moving funds or handling seeds, passphrases or credentials.",
         "Update Alby Hub to a current release (1.19.0 or later)."
       ],
       "source_checked": "2026-11-16"
