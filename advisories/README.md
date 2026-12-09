@@ -33,10 +33,11 @@ Every entry names an upgrade target for each package: the highest release any fe
 
 - [ ] Read the primary source and put primary references first. Record any gap in the available evidence.
 - [ ] Check the affected range and fixed versions against the project's own release notes. Record uncertainty where the available sources leave the range open.
-- [ ] Write the conditions that affect applicability or risk in the OSV record. Add a plain-English question for each condition so an operator can resolve unknowns locally.
-- [ ] Explain the severity, name the curator, and write the reason for inclusion in the index. Keep the source-check date tied to the reviewed record.
-- [ ] Write the steps in the order an operator should take them. Where possible, verify the playbook in the regtest or signet lab and record what was exercised.
+- [ ] Write the conditions that affect applicability or risk in the OSV record. Add a plain-English question for each condition so an operator can resolve unknowns locally, asking about how things are now, not only what happened before.
+- [ ] Keep the vendor's own rating, or mark the rating editorial and say why. Write the reason for inclusion in the index. Keep the source-check date tied to the reviewed record.
+- [ ] Write the steps in the order an operator should take them. Never ask for a secret, spell out a command line or link, or move funds outside the one reviewed step ([SCHEMA.md](SCHEMA.md) has the rules). Where possible, verify the playbook in the regtest or signet lab and record it in `curated_by.lab_tested`.
 - [ ] Name each package's targets as [SCHEMA.md](SCHEMA.md) describes, and phrase the upgrade step around them.
+- [ ] Record who drafted the entry and who reviewed it in `curated_by`; the reviewer is never the drafter.
 - [ ] Have a second person review the sources, ranges, questions and playbook before merging. Run `cargo test --locked -p gd-core --test starter_feed` for the offline schema and cross-file checks, and `cargo test --locked -p gd-advisories --test starter_feed_targets` for the upgrade targets.
 
 ## The vendored schema

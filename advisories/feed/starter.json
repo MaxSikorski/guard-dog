@@ -7,7 +7,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "critical",
-        "reason": "The compromised upstream releases can let the backdoor intercept or change data in linked software."
+        "reason": "The compromised upstream releases can let the backdoor intercept or change data in software linked against liblzma.",
+        "editorial": true,
+        "editorial_reason": "The maintainer's page gives no rating, so Guard Dog rates it from the impact: a backdoor in a library that system services load."
       },
       "references": [
         {
@@ -23,7 +25,14 @@
           "url": "http://www.openwall.com/lists/oss-security/2024/03/29/4"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "package_installed",
@@ -67,7 +76,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/26898"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -98,7 +114,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "high",
-        "reason": "A remote sender can exhaust memory and take LND offline."
+        "reason": "A remote sender can exhaust memory and take LND offline.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: anyone who can send the node a payment can crash it."
       },
       "references": [
         {
@@ -118,7 +136,14 @@
           "url": "https://delvingbitcoin.org/t/dos-disclosure-lnd-onion-bomb/979"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -149,7 +174,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "high",
-        "reason": "An untrusted login link can lead to code running on the Umbrel device after the owner logs in."
+        "reason": "An untrusted login link can lead to code running on the Umbrel device after the owner logs in.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: commands running on the device that hosts the node."
       },
       "references": [
         {
@@ -169,7 +196,14 @@
           "url": "https://github.com/getumbrel/umbrel/commit/b83e3542650880bf1439419d00bf82285a7d2b22"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -177,7 +211,7 @@
         },
         {
           "fact": "owner_may_open_untrusted_links",
-          "question": "Has anyone who uses this Umbrel logged in after following a link they did not type or bookmark?"
+          "question": "Could anyone who uses this Umbrel open a login link they did not type or bookmark?"
         }
       ],
       "targets": [
@@ -190,7 +224,8 @@
       ],
       "playbook": [
         "Until you have upgraded, open the Umbrel dashboard only from your bookmark or by typing its usual address yourself, never from a link someone sent.",
-        "Check the umbrelOS version in Settings. Versions before 1.2.2 are affected: upgrade umbrelOS to 1.2.2 or newer."
+        "Check the umbrelOS version in Settings. Versions before 1.2.2 are affected: upgrade umbrelOS to 1.2.2 or newer.",
+        "If anyone logged in through a link they did not type or bookmark while the device ran a version before 1.2.2, treat the device as possibly compromised: updating does not undo what may already have run."
       ]
     },
     {
@@ -211,7 +246,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/31112"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -254,7 +296,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/27626"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -309,7 +358,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/33105"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -352,7 +408,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/32646"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -399,7 +462,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/33504"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -430,7 +500,7 @@
       "source_quality": "primary",
       "severity": {
         "level": "low",
-        "reason": "Bitcoin Core rates this Low and describes exploitation on 64-bit systems as impractical. The remaining platform limits matter when planning an upgrade."
+        "reason": "Bitcoin Core rates this Low and calls exploitation on 64-bit systems impractical. 32-bit systems and blocks stored on FAT32 stay affected after the fix."
       },
       "references": [
         {
@@ -442,7 +512,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/36669"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -490,7 +567,14 @@
           "url": "https://github.com/bitcoin/bitcoin/pull/36667"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -525,7 +609,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "critical",
-        "reason": "Stolen LND credentials can give full control of the node, and BTCPay reported real losses."
+        "reason": "Stolen LND macaroons can give full control of the node, including its funds, and the project confirmed that attackers used this and users lost funds.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact and the confirmed thefts."
       },
       "references": [
         {
@@ -545,7 +631,14 @@
           "url": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.4.2"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -569,10 +662,12 @@
         }
       ],
       "playbook": [
-        "Check the BTCPay Server version and Lightning backend.",
-        "If you use LND and run a version before 2.4.2, including the 2.4.2 release candidates, take BTCPay Server offline if you cannot upgrade right away.",
-        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory) and follow the vendor's LND upgrade guidance if you use LND.",
-        "If an affected setup used LND, check for unexpected payments, channel closes and peers. Follow the vendor's credential rotation guidance for any separately exposed LND endpoints."
+        "Check the BTCPay Server version and whether it uses LND for Lightning payments.",
+        "If it uses LND and runs a version before 2.4.2, including the 2.4.2 release candidates, take BTCPay Server offline now if you cannot upgrade right away.",
+        "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory). In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead. A standard update also gives LND new macaroons.",
+        "Stolen admin macaroons keep working until they are rotated. If LND is also reachable another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus), rotate its macaroons yourself.",
+        "If the server used LND while affected, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
+        "If you do not use LND, upgrade anyway; the credential theft risk does not apply to you."
       ]
     },
     {
@@ -589,7 +684,14 @@
           "url": "https://github.com/Ride-The-Lightning/RTL/security/advisories/GHSA-wj92-jhwh-85j5"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -597,7 +699,7 @@
         },
         {
           "fact": "backend_in_use",
-          "question": "Does Ride The Lightning connect to Eclair, and has the operator loaded that node since Ride The Lightning started?"
+          "question": "Does Ride The Lightning connect to Eclair?"
         },
         {
           "fact": "port_exposed_to_internet",
@@ -615,16 +717,20 @@
       "playbook": [
         "Check the Ride The Lightning version and which Lightning node it connects to.",
         "If you run 0.15.11 or older with Eclair, keep the Ride The Lightning backend off the public internet and limit it to trusted operators until you can upgrade.",
-        "Upgrade Ride The Lightning to 0.15.12 or newer, then check the node for rebalance payments you did not start."
+        "Upgrade Ride The Lightning to 0.15.12 or newer, then check the node for rebalance payments you did not start.",
+        "The flaw works once the Eclair node has been loaded in Ride The Lightning since it last started, which happens whenever you use it, so a restart does not protect you."
       ]
     },
     {
       "id": "PYSEC-2025-89",
       "primary_source": "https://delvingbitcoin.org/t/public-disclosure-denial-of-service-using-htlc-in-cashu/2090",
+      "primary_source_note": "The disclosure post returned 404 when the record was checked on 2026-11-16. Read the archive copy at https://github.com/jamesob/delving-bitcoin-archive/blob/master/archive/rendered-topics/2025-11-November/2025-11-02-public-disclosure-denial-of-service-using-htlc-in-cashu-id2090.md.",
       "source_quality": "primary",
       "severity": {
         "level": "medium",
-        "reason": "The flaw can fill a mint's storage and interrupt service."
+        "reason": "The flaw can fill a mint's database and disk and take the mint offline.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the impact: an outage of the mint."
       },
       "references": [
         {
@@ -652,7 +758,14 @@
           "url": "https://github.com/jamesob/delving-bitcoin-archive/blob/master/archive/rendered-topics/2025-11-November/2025-11-02-public-disclosure-denial-of-service-using-htlc-in-cashu-id2090.md"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -688,7 +801,9 @@
       "secondary_source_reason": "The vendor's announcement could not be retrieved. This entry cites The Hacker News report at https://thehackernews.com/2026/09/alby-hub-critical-flaw-could-let.html.",
       "severity": {
         "level": "critical",
-        "reason": "The cited report describes wallet takeover with the ability to spend its funds when the management interface is exposed."
+        "reason": "The cited report describes wallet takeover with the ability to spend its funds when the management interface is exposed.",
+        "editorial": true,
+        "editorial_reason": "No vendor advisory or rating could be retrieved, so Guard Dog rates it from the reported impact: an attacker spending the wallet's funds."
       },
       "references": [
         {
@@ -700,7 +815,14 @@
           "url": "https://github.com/getAlby/hub"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -731,7 +853,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "critical",
-        "reason": "The release notes report one critical finding among the fixes. The rating reflects the highest published severity."
+        "reason": "The release notes count one critical finding among the 85 fixes, using the scanner report's own ratings.",
+        "editorial": true,
+        "editorial_reason": "The release notes rate each finding (1 critical, 13 high, 52 medium, 19 low) but give the release no single rating and no affected range per finding, so Guard Dog uses the highest."
       },
       "references": [
         {
@@ -739,7 +863,14 @@
           "url": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.4.7"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -770,7 +901,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "medium",
-        "reason": "Editorial rating based on a vendor upgrade recommendation for security fixes. The notes leave the impact and severity unspecified."
+        "reason": "The project strongly recommends upgrading for security fixes but describes neither the flaws nor their impact.",
+        "editorial": true,
+        "editorial_reason": "The release notes give no rating or description, so Guard Dog rates it medium until the project says more."
       },
       "references": [
         {
@@ -778,7 +911,14 @@
           "url": "https://github.com/ElementsProject/lightning/releases/tag/v26.06.8"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -804,7 +944,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "critical",
-        "reason": "The vendor reports theft from wallets created with weak randomness. Those wallets remain at risk after a firmware update."
+        "reason": "Coinkite reports theft from wallets whose seeds were made with weak randomness, and those seeds stay at risk after a firmware update.",
+        "editorial": true,
+        "editorial_reason": "The reviewed record carries no vendor rating, so Guard Dog rates it from the reported thefts."
       },
       "references": [
         {
@@ -820,7 +962,14 @@
           "url": "https://github.com/Coldcard/firmware/blob/master/README.md"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "hardware_model",
@@ -887,7 +1036,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "high",
-        "reason": "The release notes describe possible gateway losses as well as interruptions to guardian and gateway service."
+        "reason": "The release notes describe a way a gateway could have lost funds, and requests that could take guardians and gateways offline.",
+        "editorial": true,
+        "editorial_reason": "The release notes give no rating, so Guard Dog rates it from the possible gateway losses."
       },
       "references": [
         {
@@ -903,11 +1054,18 @@
           "url": "https://github.com/fedimint/fedimint/releases/tag/v0.12.0"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
-          "question": "Do you run a Fedimint guardian, and which release line is installed?"
+          "question": "Which exact fedimintd version does your federation guardian run?"
         },
         {
           "fact": "service_running",
@@ -925,7 +1083,7 @@
       "playbook": [
         "Check the fedimintd version on each guardian and the gatewayd version on any gateway, and coordinate with your federation before upgrading.",
         "Upgrade Fedimint to 0.11.2 or newer, one guardian at a time. Go straight there: do not pass through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn. On the 0.10 line, 0.10.1 also carries the fixes; older lines should move to a supported release.",
-        "If you operate a gateway, upgrade it as well."
+        "If you operate a gateway, upgrade it as well, and make sure your federation's guardians have upgraded too: the gateway is protected only once the guardians run the new rules."
       ]
     },
     {
@@ -934,7 +1092,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "medium",
-        "reason": "A connected peer can take the node offline. The vendor says it restarts cleanly once that peer disconnects."
+        "reason": "A connected peer can run the node out of memory and take it offline. The vendor says it restarts cleanly once that peer disconnects.",
+        "editorial": true,
+        "editorial_reason": "Lightning Labs rates this T3, its lowest tier. Guard Dog rates it medium because any connected peer, with no channel needed, can keep taking a payment node offline."
       },
       "references": [
         {
@@ -946,7 +1106,14 @@
           "url": "https://github.com/lightningnetwork/lnd/pull/10183"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -977,7 +1144,9 @@
       "source_quality": "primary",
       "severity": {
         "level": "medium",
-        "reason": "A manipulated DNS reply can stop the node while it looks up peers. The vendor describes clean recovery after restart."
+        "reason": "A manipulated DNS reply can stop the node while it looks for peers. The vendor describes a clean restart afterwards.",
+        "editorial": true,
+        "editorial_reason": "Lightning Labs rates this T3, its lowest tier. Guard Dog rates it medium because anyone on the network path, or a DNS seed operator, can stop the node whenever it looks for peers."
       },
       "references": [
         {
@@ -989,7 +1158,14 @@
           "url": "https://github.com/lightningnetwork/lnd/pull/10914"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -997,7 +1173,7 @@
         },
         {
           "fact": "option_disabled",
-          "question": "Is DNS peer bootstrapping enabled, or have you set nobootstrap=true?"
+          "question": "Is DNS peer bootstrapping on, or does lnd.conf set nobootstrap=true?"
         },
         {
           "fact": "chain",
@@ -1024,7 +1200,7 @@
       "source_quality": "primary",
       "severity": {
         "level": "low",
-        "reason": "Gossip and routing can degrade while the daemon stays up, and the vendor describes recovery by restarting."
+        "reason": "Lightning Labs rates this T3: gossip and routing degrade while the daemon keeps running, and a restart clears it."
       },
       "references": [
         {
@@ -1036,7 +1212,14 @@
           "url": "https://github.com/lightningnetwork/lnd/pull/10540"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",
@@ -1067,7 +1250,7 @@
       "source_quality": "primary",
       "severity": {
         "level": "high",
-        "reason": "A cancelled payment can look settled and cause a merchant to fulfil an unpaid order."
+        "reason": "Lightning Labs rates this T1: a cancelled payment can look settled, so a merchant could release goods or credit for money that never arrived."
       },
       "references": [
         {
@@ -1079,7 +1262,14 @@
           "url": "https://github.com/lightningnetwork/lnd/pull/9454"
         }
       ],
-      "curated_by": "OpenAI Codex",
+      "curated_by": {
+        "drafted_by": "OpenAI Codex",
+        "reviewed_by": [
+          "Claude Opus",
+          "Gemini Neon"
+        ],
+        "lab_tested": false
+      },
       "questions": [
         {
           "fact": "service_running",

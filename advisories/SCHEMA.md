@@ -24,13 +24,14 @@ reviewing and updating the coverage rules and documenting its provenance.
 | Field | Value |
 |---|---|
 | `id` | ID from the inclusion index. |
-| `severity` | Object with a `level` of `critical`, `high`, `medium`, or `low` and a plain-English `reason`. Use the recorded vendor rating where it maps to these levels. Explain an editorial rating when the corpus has no comparable vendor rating. |
+| `severity` | Object with a `level` of `critical`, `high`, `medium`, or `low` and a plain-English `reason`. Where the record carries the vendor's own rating (`vendor_severity`, or Lightning Labs' `vendor_severity_tier`, where T1 is high and T3 is low), the level keeps it. A rating Guard Dog made itself, or one that departs from the vendor's, adds `"editorial": true` and an `editorial_reason`, and a departure names the vendor's rating in that reason. A kept vendor rating is never marked editorial. Where the notes rate each finding instead (`vendor_severity_counts`), the editorial level is the highest one they count. |
 | `primary_source` | HTTPS URL of the first `ADVISORY` reference. The Alby Hub exception uses JSON `null`. |
+| `primary_source_note` | Only where the record has `database_specific.primary_source_note`: says the primary source no longer loads, and names a working copy from `references`. |
 | `source_quality` | `primary` for sourced advisories or `secondary` for the documented Alby Hub exception. |
 | `secondary_source_reason` | Required for Alby Hub and forbidden elsewhere. Explain why the primary source is unavailable and include the cited secondary report's URL. |
 | `references` | Nonempty array of the corpus's `{type, url}` web references, with `ADVISORY` references first. The Alby Hub entry starts with its `ARTICLE` reference. Supporting references retain their corpus URLs, including the XZ Utils record's HTTP archive link. |
-| `curated_by` | Name of the person or agent who prepared the feed entry for review. |
-| `questions` | One `{fact, question}` object for each corpus condition, including optional conditions, in corpus order. Use the condition's exact `fact` and ask a plain-English question ending in `?`. The order distinguishes repeated facts with different meanings. |
+| `curated_by` | Object: `drafted_by` (who wrote the entry), `reviewed_by` (one or more reviewers, never the drafter) and `lab_tested` (whether its playbook was run in the regtest or signet lab). |
+| `questions` | One `{fact, question}` object for each corpus condition, including optional conditions, in corpus order. Use the condition's exact `fact` and ask a plain-English question ending in `?`. The order distinguishes repeated facts with different meanings. A question for a required condition asks about the current state: it starts with Is, Are, Does, Do, Can, Could, Which, What, Who or How, and adds no second clause in the past ("and has the operator loaded..."). A question about a running service asks which version. |
 | `targets` | One object per package the OSV record names, below. |
 | `playbook` | Nonempty array of plain-English steps in the order an operator should take them. Array positions give the step numbers, starting at one for display. |
 
@@ -67,6 +68,34 @@ that test:
 - XZ Utils has no catalog scheme, and its record names no fixed release: the
   fix is each distribution's own package. Its target is `null` with a
   `no_target_reason`, and its steps name no version as a target.
+
+## What steps and questions may say
+
+Steps and questions are advice people act on, so `starter_feed.rs` holds them
+to allowlists, not just a list of bad phrases:
+
+- Plain words and punctuation only: letters, digits, spaces and
+  `. , ; : ' " ( ) - / ? ! =`. No pipe, redirect, `$`, `&`, backtick, bracket
+  or backslash, so no command line or script can be spelled out. No links
+  (they belong in `references`), and no run of 26 or more letters and digits,
+  the shape of an address, key, invoice or hash.
+- A secret or credential (seed, mnemonic, recovery words, passphrase,
+  password, private or extended key, nsec, macaroon, rune, PIN, API key,
+  token) is named only where the test's reviewed list allows it for that
+  advisory: keeping and replacing a Coldcard seed, rotating the macaroons
+  BTCPay Server may have leaked, changing Alby Hub's unlock password, and the
+  NUT-14 tokens the Cashu advisory is about. The list must match the feed
+  exactly, so it can neither grow quietly nor go stale.
+- Exactly one step in the feed moves funds: Coldcard's sweep to your own new
+  wallet, small test first.
+- None of these phrases appears: "paste", "type your seed", "enter your seed",
+  "mnemonic into", "private key", "send your funds to" (or bitcoin, or sats),
+  `curl`, `wget`, a pipe into `sh`, `bash <(`, "password into", "macaroon
+  into", "rune into".
+
+An entry's other text (severity reasons, notes, target names) follows the same
+character, length and phrase rules. Links are allowed only in
+`secondary_source_reason` and `primary_source_note`.
 
 The JSON Schema and cross-file checks live in
 [`starter_feed.rs`](../crates/gd-core/tests/starter_feed.rs), and the target
