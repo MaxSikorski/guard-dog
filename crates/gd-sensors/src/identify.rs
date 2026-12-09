@@ -1,0 +1,781 @@
+//! Identification before any credential: the reply rules, the gate each
+//! endpoint runs with no credential, the gate decision, and the one place the
+//! `tls-pin` marker is made.
+
+use crate::creds::SensorCredentials;
+use crate::http::{CallError, Client, Request, Response};
+use crate::json::{field_str, parse_bounded};
+use crate::scan::Unidentified;
+use crate::table::{self, CANARY_CALLS, CredentialKind, SensorRow};
+use crate::target::LabTarget;
+use crate::tls::PinnedCert;
+use gd_core::Untrusted;
+use gd_core::catalog::{self, Call, CallKind, Entry, HttpMethod, Probe, ProbeKind, ReplyMatch};
+use serde_json::Value;
+
+/// The JSON-RPC methods the scan may call: the two a narrow login reads, then
+/// the canaries.
+const RPC_METHODS: [&str; 2] = ["getnetworkinfo", "getblockchaininfo"];
+
+/// The fixed method name matching `name`, if the scan may call it.
+pub(crate) fn rpc_method(name: &str) -> Option<&'static str> {
+    RPC_METHODS
+        .into_iter()
+        .chain(CANARY_CALLS)
+        .find(|method| *method == name)
+}
+
+/// The fixed media type for a catalog `accept` value, if the client can send it.
+fn media(accept: Option<&str>) -> Option<&'static str> {
+    match accept {
+        None | Some("application/json") => Some("application/json"),
+        Some("application/nostr+json") => Some("application/nostr+json"),
+        Some(_) => None,
+    }
+}
+
+/// The request for a gate probe's call, with no credential. A probe never
+/// posts, and gRPC and command lines are not lab calls.
+fn gate_request(call: &Call) -> Option<Request> {
+    match call.kind() {
+        CallKind::Http {
+            method: HttpMethod::Get,
+            path,
+            accept,
+        } => Some(Request::get(path).ok()?.accept(media(accept.as_deref())?)),
+        CallKind::Rpc { method } => Request::json_rpc(rpc_method(method)?).ok(),
+        _ => None,
+    }
+}
+
+/// The request for an entry's version call, before its pin and credential.
+pub(crate) fn version_request(call: &Call) -> Option<Request> {
+    match call.kind() {
+        CallKind::Http {
+            method: HttpMethod::Get,
+            path,
+            accept,
+        } => Some(Request::get(path).ok()?.accept(media(accept.as_deref())?)),
+        CallKind::Http {
+            method: HttpMethod::Post,
+            path,
+            accept,
+        } => Some(
+            Request::post_empty_object(path)
+                .ok()?
+                .accept(media(accept.as_deref())?),
+        ),
+        CallKind::Rpc { method } => Request::json_rpc(rpc_method(method)?).ok(),
+        _ => None,
+    }
+}
+
+/// Does every call to this entry's version endpoint need its pinned
+/// certificate? True for an entry with `[version.tls]` or a `tls-pin` probe.
+pub(crate) fn needs_pin(entry: &Entry) -> bool {
+    entry.version_call().tls().is_some()
+        || entry
+            .gate_probes()
+            .iter()
+            .any(|probe| probe.kind() == ProbeKind::TlsPin)
+}
+
+/// Is the entry's version read from the same request as one of its identity
+/// probes (the loader's one-request entries)? Those identify and read the
+/// version from one reply document.
+pub(crate) fn is_one_request(entry: &Entry) -> bool {
+    let version = entry.version_call();
+    entry.identity_probes().iter().any(|probe| {
+        probe.kind().as_str() == version.source().as_str()
+            && probe.call().is_some()
+            && probe.call() == version.call().call()
+    })
+}
+
+/// Is the media type JSON or Nostr JSON, with at most `; charset=utf-8`?
+fn media_ok(content_type: Option<&Untrusted<String>>) -> bool {
+    let Some(value) = content_type else {
+        return false;
+    };
+    // expose_untrusted: compared case-insensitively with two fixed media types and one
+    // fixed parameter; nothing is kept, returned or shown.
+    let value = value.expose_untrusted();
+    let (media, parameter) = match value.split_once(';') {
+        Some((media, parameter)) => (media, Some(parameter)),
+        None => (value.as_str(), None),
+    };
+    let media = media.trim_ascii();
+    (media.eq_ignore_ascii_case("application/json")
+        || media.eq_ignore_ascii_case("application/nostr+json"))
+        && parameter
+            .is_none_or(|parameter| parameter.trim_ascii().eq_ignore_ascii_case("charset=utf-8"))
+}
+
+/// A string field of a bounded reply, still outside text.
+pub(crate) fn field(document: &Value, dotted: &str) -> Option<Untrusted<String>> {
+    field_str(document, dotted).map(|value| Untrusted::new(value.to_owned()))
+}
+
+/// The JSON of a gate reply that may be read: status 200, a JSON media type
+/// and a bounded document.
+fn gate_document(response: &Response) -> Option<Value> {
+    if response.status != 200 || !media_ok(response.content_type.as_ref()) {
+        return None;
+    }
+    parse_bounded(&response.body).ok()
+}
+
+/// Why a credentialed reply gave no document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReplyFailure {
+    /// No connection, a timeout, or no TLS session with the pinned certificate.
+    NoReply,
+    /// HTTP 401 or 403.
+    NoPermission,
+    /// Any other reply that can't be read.
+    Unparsable,
+    /// A body over the size limit.
+    TooBig,
+}
+
+/// The JSON of a credentialed reply: status 200 (or 201 for a POST), a JSON
+/// media type and a bounded document.
+pub(crate) fn credentialed_document(
+    reply: &Result<Response, CallError>,
+    post: bool,
+) -> Result<Value, ReplyFailure> {
+    let response = match reply {
+        Ok(response) => response,
+        Err(CallError::BodyTooBig) => return Err(ReplyFailure::TooBig),
+        Err(
+            CallError::NotLab
+            | CallError::Connect
+            | CallError::Timeout
+            | CallError::PinMismatch
+            | CallError::Tls,
+        ) => return Err(ReplyFailure::NoReply),
+        Err(_) => return Err(ReplyFailure::Unparsable),
+    };
+    if matches!(response.status, 401 | 403) {
+        return Err(ReplyFailure::NoPermission);
+    }
+    if !(response.status == 200 || (post && response.status == 201))
+        || !media_ok(response.content_type.as_ref())
+    {
+        return Err(ReplyFailure::Unparsable);
+    }
+    parse_bounded(&response.body).map_err(|_| ReplyFailure::Unparsable)
+}
+
+/// What one gate probe got.
+#[derive(Clone)]
+enum Answer {
+    /// The probe's reply field, still outside text.
+    Field(Untrusted<String>),
+    /// The `tls-pin` marker, after a completed pinned handshake.
+    Marker(Untrusted<String>),
+    /// Connection refused or timed out.
+    NoReply,
+    /// The pinned handshake met another certificate.
+    PinMismatch,
+    /// A reply came back, but the probe's field could not be read from it.
+    Unreadable,
+    /// A reply of another shape: an `rpc-challenge` that was not a 401 with a
+    /// `WWW-Authenticate` header.
+    NoMatch,
+    /// Guard Dog could not make this probe's call.
+    NotRun,
+}
+
+impl Answer {
+    fn text(&self) -> Option<&Untrusted<String>> {
+        match self {
+            Self::Field(text) | Self::Marker(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+fn error_answer(error: CallError) -> Answer {
+    match error {
+        CallError::PinMismatch => Answer::PinMismatch,
+        CallError::NotLab | CallError::Connect | CallError::Timeout => Answer::NoReply,
+        _ => Answer::Unreadable,
+    }
+}
+
+/// Reads a gate probe's field from its call's reply (the reply rules for
+/// gate replies).
+fn read_gate_reply(probe: &Probe, reply: &Result<Response, CallError>) -> Answer {
+    let response = match reply {
+        Ok(response) => response,
+        Err(error) => return error_answer(*error),
+    };
+    match probe.kind() {
+        ProbeKind::RpcChallenge => match (&response.www_authenticate, response.status) {
+            (Some(value), 401) => Answer::Field(value.clone()),
+            _ => Answer::NoMatch,
+        },
+        ProbeKind::Http | ProbeKind::Nip11 => gate_document(response)
+            .and_then(|document| field(&document, probe.field()))
+            .map_or(Answer::Unreadable, Answer::Field),
+        ProbeKind::Rpc | ProbeKind::Grpc | ProbeKind::TlsPin => Answer::NotRun,
+    }
+}
+
+/// Proof that a TLS handshake against an entry's pinned certificate completed
+/// on this endpoint. Made only from a successful pinned call or handshake.
+struct HandshakeDone(());
+
+/// The reply of a `tls-pin` probe. The only place the marker is made, and only
+/// from a completed pinned handshake.
+fn pin_marker(_proof: &HandshakeDone) -> Untrusted<String> {
+    Untrusted::new(catalog::TLS_PIN_MARKER.to_owned())
+}
+
+/// The gate calls made on one endpoint. Identical calls (the same call and
+/// the same pinned certificate, never a credential) are made once and their
+/// reply reused; so is the pinned handshake.
+#[derive(Default)]
+struct GateCalls {
+    calls: Vec<(Call, Option<CredentialKind>, Result<Response, CallError>)>,
+    handshakes: Vec<(CredentialKind, Result<(), CallError>)>,
+}
+
+impl GateCalls {
+    /// The index of `call`'s reply, making the call if it was not made yet.
+    fn call(
+        &mut self,
+        client: &mut Client,
+        target: LabTarget,
+        call: &Call,
+        pin: Option<(CredentialKind, &PinnedCert)>,
+    ) -> Option<usize> {
+        let kind = pin.map(|(kind, _)| kind);
+        if let Some(index) = self
+            .calls
+            .iter()
+            .position(|(made, made_kind, _)| made == call && *made_kind == kind)
+        {
+            return Some(index);
+        }
+        let mut request = gate_request(call)?;
+        if let Some((_, cert)) = pin {
+            request = request.pinned(cert.clone());
+        }
+        let reply = client.call(&target, &request);
+        self.calls.push((call.clone(), kind, reply));
+        Some(self.calls.len() - 1)
+    }
+
+    fn reply_at(&self, index: usize) -> Option<&Result<Response, CallError>> {
+        self.calls.get(index).map(|(_, _, reply)| reply)
+    }
+
+    fn reply(
+        &self,
+        call: &Call,
+        kind: Option<CredentialKind>,
+    ) -> Option<&Result<Response, CallError>> {
+        self.calls
+            .iter()
+            .find(|(made, made_kind, _)| made == call && *made_kind == kind)
+            .map(|(_, _, reply)| reply)
+    }
+
+    /// The pinned handshake alone, once per endpoint and certificate.
+    fn handshake(
+        &mut self,
+        client: &mut Client,
+        target: LabTarget,
+        kind: CredentialKind,
+        cert: &PinnedCert,
+    ) -> Result<HandshakeDone, CallError> {
+        let result = match self.handshakes.iter().find(|(made, _)| *made == kind) {
+            Some((_, result)) => *result,
+            None => {
+                let result = client.handshake(&target, cert);
+                self.handshakes.push((kind, result));
+                result
+            }
+        };
+        result.map(|()| HandshakeDone(()))
+    }
+}
+
+/// How one attempted entry's gate went.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GateResult {
+    /// Every gate probe matched.
+    Matched,
+    /// A gate reply was read and is not this entry's.
+    NoMatch,
+    /// A gate reply could not be read.
+    Unreadable,
+    /// Every gate call was refused or timed out.
+    NoReply,
+    /// The pinned handshake met another certificate.
+    PinMismatch,
+    /// The entry needs a pinned certificate and none was given: no connection.
+    NoPin,
+    /// Guard Dog could not run this entry's gate.
+    NotChecked,
+}
+
+/// What the gate decided for one endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GateDecision {
+    /// Exactly one attempted entry matched and every other plainly did not:
+    /// its index.
+    Gated(usize),
+    /// Two or more attempted entries matched.
+    Ambiguous,
+    /// No entry may be sent a credential, and why.
+    Unrecognized(Unidentified),
+}
+
+/// The order in which unmatched results explain an endpoint: a reply that came
+/// back says more than none, and trying says more than not trying.
+const PRECEDENCE: [(GateResult, Unidentified); 6] = [
+    (GateResult::PinMismatch, Unidentified::PinMismatch),
+    (GateResult::Unreadable, Unidentified::Unreadable),
+    (GateResult::NoMatch, Unidentified::NoMatch),
+    (GateResult::NoReply, Unidentified::NoReply),
+    (GateResult::NoPin, Unidentified::NoPin),
+    (GateResult::NotChecked, Unidentified::NotChecked),
+];
+
+fn strongest(results: &[GateResult]) -> Option<Unidentified> {
+    PRECEDENCE
+        .iter()
+        .find(|(result, _)| results.contains(result))
+        .map(|(_, why)| *why)
+}
+
+/// Decides an endpoint's gate from each attempted entry's result. One match
+/// gates only when every other attempted entry plainly did not match: one
+/// beside an unread, silent or unattempted entry could still be that other
+/// product, so it gets no credential either.
+pub(crate) fn decide_gate(results: &[GateResult]) -> GateDecision {
+    let mut matched = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| **result == GateResult::Matched)
+        .map(|(index, _)| index);
+    let first = matched.next();
+    if matched.next().is_some() {
+        return GateDecision::Ambiguous;
+    }
+    match first {
+        Some(index) => {
+            let others: Vec<GateResult> = results
+                .iter()
+                .copied()
+                .filter(|result| !matches!(result, GateResult::Matched | GateResult::NoMatch))
+                .collect();
+            match strongest(&others) {
+                None => GateDecision::Gated(index),
+                Some(why) => GateDecision::Unrecognized(why),
+            }
+        }
+        None => GateDecision::Unrecognized(strongest(results).unwrap_or(Unidentified::NotChecked)),
+    }
+}
+
+/// One attempted entry's gate.
+struct EntryGate<'e> {
+    entry: &'e Entry,
+    row: SensorRow,
+    /// Whose certificate the entry's calls were pinned to.
+    pin: Option<CredentialKind>,
+    result: GateResult,
+    /// One per `gate_probes()` item, in order; empty when nothing was sent.
+    answers: Vec<Answer>,
+}
+
+impl<'e> EntryGate<'e> {
+    fn stopped(entry: &'e Entry, row: SensorRow, result: GateResult) -> Self {
+        Self {
+            entry,
+            row,
+            pin: None,
+            result,
+            answers: Vec::new(),
+        }
+    }
+
+    fn run(
+        client: &mut Client,
+        target: LabTarget,
+        entry: &'e Entry,
+        row: SensorRow,
+        creds: &SensorCredentials,
+        calls: &mut GateCalls,
+    ) -> Self {
+        let probes = entry.gate_probes();
+        if probes.is_empty() {
+            return Self::stopped(entry, row, GateResult::NotChecked);
+        }
+        let pin = if needs_pin(entry) {
+            match creds.pin(row.credential) {
+                Some(cert) => Some((row.credential, cert)),
+                None => return Self::stopped(entry, row, GateResult::NoPin),
+            }
+        } else {
+            None
+        };
+        let mut answers: Vec<Answer> = probes.iter().map(|_| Answer::NotRun).collect();
+        // The probes that make a call first. A pinned call that came back
+        // completed the pinned handshake; one that failed says why it did not.
+        let mut done = None;
+        let mut pinned_failure = None;
+        for (answer, probe) in answers.iter_mut().zip(&probes) {
+            let Some(call) = probe.call() else {
+                continue;
+            };
+            let Some(reply) = calls
+                .call(client, target, call, pin)
+                .and_then(|index| calls.reply_at(index))
+            else {
+                continue;
+            };
+            if pin.is_some() {
+                match reply {
+                    Ok(_) => done = Some(HandshakeDone(())),
+                    Err(error) => {
+                        pinned_failure.get_or_insert_with(|| error_answer(*error));
+                    }
+                }
+            }
+            *answer = read_gate_reply(probe, reply);
+        }
+        // Then the pinned handshake, from those calls or made alone.
+        for (answer, probe) in answers.iter_mut().zip(&probes) {
+            if probe.kind() != ProbeKind::TlsPin {
+                continue;
+            }
+            let Some((kind, cert)) = pin else {
+                continue;
+            };
+            *answer = match (&done, &pinned_failure) {
+                (Some(done), _) => Answer::Marker(pin_marker(done)),
+                (None, Some(failure)) => failure.clone(),
+                (None, None) => match calls.handshake(client, target, kind, cert) {
+                    Ok(done) => Answer::Marker(pin_marker(&done)),
+                    Err(error) => error_answer(error),
+                },
+            };
+        }
+        let result = entry_result(&probes, &answers);
+        Self {
+            entry,
+            row,
+            pin: pin.map(|(kind, _)| kind),
+            result,
+            answers,
+        }
+    }
+}
+
+/// Folds one entry's probe answers: a pin mismatch decides; then no reply at
+/// all; then any reply that is not this product's; then anything unread.
+fn entry_result(probes: &[&Probe], answers: &[Answer]) -> GateResult {
+    #[derive(PartialEq)]
+    enum Got {
+        Read,
+        NoMatch,
+        Unreadable,
+        NoReply,
+        PinMismatch,
+        NotRun,
+    }
+    let got: Vec<Got> = probes
+        .iter()
+        .zip(answers)
+        .map(|(probe, answer)| match answer {
+            Answer::Field(text) | Answer::Marker(text) => match probe.matches(text) {
+                ReplyMatch::Read(()) => Got::Read,
+                ReplyMatch::NoMatch => Got::NoMatch,
+                ReplyMatch::Unreadable(_) => Got::Unreadable,
+            },
+            Answer::NoReply => Got::NoReply,
+            Answer::PinMismatch => Got::PinMismatch,
+            Answer::Unreadable => Got::Unreadable,
+            Answer::NoMatch => Got::NoMatch,
+            Answer::NotRun => Got::NotRun,
+        })
+        .collect();
+    if got.is_empty() || got.contains(&Got::NotRun) {
+        GateResult::NotChecked
+    } else if got.contains(&Got::PinMismatch) {
+        GateResult::PinMismatch
+    } else if got.iter().all(|got| *got == Got::NoReply) {
+        GateResult::NoReply
+    } else if got.contains(&Got::NoMatch) {
+        GateResult::NoMatch
+    } else if got.iter().all(|got| *got == Got::Read) {
+        GateResult::Matched
+    } else {
+        GateResult::Unreadable
+    }
+}
+
+/// Proof that one entry, alone, passed its gate on this target. Only the gate
+/// makes one; a credential is built only against it.
+pub(crate) struct Gated<'e> {
+    index: usize,
+    entry: &'e Entry,
+    row: SensorRow,
+    target: LabTarget,
+}
+
+impl<'e> Gated<'e> {
+    /// The entry that gated.
+    pub(crate) fn entry(&self) -> &'e Entry {
+        self.entry
+    }
+
+    /// Its sensor row.
+    pub(crate) fn row(&self) -> SensorRow {
+        self.row
+    }
+
+    /// The target it gated on.
+    pub(crate) fn target(&self) -> LabTarget {
+        self.target
+    }
+}
+
+/// The gate on one endpoint: each attempted entry's gate probes, sent with no
+/// credential, and the decision.
+pub(crate) struct Gate<'e> {
+    target: LabTarget,
+    entries: Vec<EntryGate<'e>>,
+    calls: GateCalls,
+    decision: GateDecision,
+}
+
+impl<'e> Gate<'e> {
+    /// Runs the gate of every attempted entry (each in the scan's table, with
+    /// this port as its version endpoint), in order, and decides.
+    pub(crate) fn run(
+        client: &mut Client,
+        target: LabTarget,
+        attempted: &[(&'e Entry, SensorRow)],
+        creds: &SensorCredentials,
+    ) -> Self {
+        let mut calls = GateCalls::default();
+        let entries: Vec<EntryGate<'e>> = attempted
+            .iter()
+            .map(|(entry, row)| EntryGate::run(client, target, entry, *row, creds, &mut calls))
+            .collect();
+        let results: Vec<GateResult> = entries.iter().map(|gate| gate.result).collect();
+        Self {
+            target,
+            entries,
+            calls,
+            decision: decide_gate(&results),
+        }
+    }
+
+    /// What the gate decided.
+    pub(crate) fn decision(&self) -> GateDecision {
+        self.decision
+    }
+
+    /// The proof for the entry that gated, if one did.
+    pub(crate) fn gated(&self) -> Option<Gated<'e>> {
+        let GateDecision::Gated(index) = self.decision else {
+            return None;
+        };
+        let gate = self.entries.get(index)?;
+        Some(Gated {
+            index,
+            entry: gate.entry,
+            row: gate.row,
+            target: self.target,
+        })
+    }
+
+    fn answer_for(&self, gated: &Gated<'_>, probe: &Probe) -> Option<&Answer> {
+        let gate = self.entries.get(gated.index)?;
+        let position = gate
+            .entry
+            .gate_probes()
+            .iter()
+            .position(|gate_probe| std::ptr::eq(*gate_probe, probe))?;
+        gate.answers.get(position)
+    }
+
+    /// One reply per identity probe, in order, when every identity probe is a
+    /// gate probe that was answered.
+    pub(crate) fn identity_replies(&self, gated: &Gated<'_>) -> Option<Vec<Untrusted<String>>> {
+        gated
+            .entry
+            .identity_probes()
+            .iter()
+            .map(|probe| self.answer_for(gated, probe)?.text().cloned())
+            .collect()
+    }
+
+    /// One reply per identity probe answered apart from the version reply
+    /// (the 401 challenge, the pinned handshake), in order.
+    pub(crate) fn apart_replies(&self, gated: &Gated<'_>) -> Option<Vec<Untrusted<String>>> {
+        gated
+            .entry
+            .identity_probes()
+            .iter()
+            .filter(|probe| matches!(probe.kind(), ProbeKind::RpcChallenge | ProbeKind::TlsPin))
+            .map(|probe| self.answer_for(gated, probe)?.text().cloned())
+            .collect()
+    }
+
+    /// The gate's reply to the version call itself, for an entry whose version
+    /// call needs no credential and is one of its gate probes.
+    pub(crate) fn version_reply(&self, gated: &Gated<'_>) -> Option<&Response> {
+        let gate = self.entries.get(gated.index)?;
+        if gate.row.credential != CredentialKind::None {
+            return None;
+        }
+        let call = gate.entry.version_call().call().call()?;
+        self.calls.reply(call, gate.pin)?.as_ref().ok()
+    }
+
+    /// Every gate reply field that was read, under its call id.
+    pub(crate) fn evidence(&self) -> Vec<(&'static str, Untrusted<String>)> {
+        let mut out: Vec<(&'static str, Untrusted<String>)> = Vec::new();
+        for gate in &self.entries {
+            for (probe, answer) in gate.entry.gate_probes().iter().zip(&gate.answers) {
+                let (Answer::Field(text), Some(id)) = (
+                    answer,
+                    table::gate_call_id(gate.entry.id(), probe.kind().as_str()),
+                ) else {
+                    continue;
+                };
+                if !out.iter().any(|(seen, _)| *seen == id) {
+                    out.push((id, text.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The version field of the first credential-free version reply the gate
+    /// read, if any: what the endpoint said its version was.
+    pub(crate) fn version_label(&self) -> Option<Untrusted<String>> {
+        self.entries.iter().find_map(|gate| {
+            if gate.row.credential != CredentialKind::None {
+                return None;
+            }
+            let call = gate.entry.version_call().call();
+            let reply = self.calls.reply(call.call()?, gate.pin)?.as_ref().ok()?;
+            field(&gate_document(reply)?, call.field())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_gate_two_matches_are_ambiguous() {
+        use GateResult::*;
+        assert_eq!(decide_gate(&[Matched, Matched]), GateDecision::Ambiguous);
+        assert_eq!(
+            decide_gate(&[NoMatch, Matched, Unreadable, Matched]),
+            GateDecision::Ambiguous
+        );
+    }
+
+    #[test]
+    fn decide_gate_one_match_beside_an_unread_entry_gates_nothing() {
+        use GateResult::*;
+        assert_eq!(
+            decide_gate(&[Matched, Unreadable]),
+            GateDecision::Unrecognized(Unidentified::Unreadable)
+        );
+        for (other, why) in [
+            (NoReply, Unidentified::NoReply),
+            (PinMismatch, Unidentified::PinMismatch),
+            (NoPin, Unidentified::NoPin),
+            (NotChecked, Unidentified::NotChecked),
+        ] {
+            assert_eq!(
+                decide_gate(&[other, Matched]),
+                GateDecision::Unrecognized(why)
+            );
+        }
+        assert_eq!(decide_gate(&[NoMatch, Matched]), GateDecision::Gated(1));
+        assert_eq!(decide_gate(&[Matched]), GateDecision::Gated(0));
+    }
+
+    #[test]
+    fn decide_gate_with_no_match_says_why() {
+        use GateResult::*;
+        assert_eq!(
+            decide_gate(&[]),
+            GateDecision::Unrecognized(Unidentified::NotChecked)
+        );
+        for (results, why) in [
+            (vec![NoReply], Unidentified::NoReply),
+            (vec![NoMatch], Unidentified::NoMatch),
+            (vec![Unreadable], Unidentified::Unreadable),
+            (vec![PinMismatch], Unidentified::PinMismatch),
+            (vec![NoPin], Unidentified::NoPin),
+            (vec![NoReply, NoMatch], Unidentified::NoMatch),
+            (vec![NoMatch, Unreadable], Unidentified::Unreadable),
+            (vec![NoPin, NoReply], Unidentified::NoReply),
+            (vec![Unreadable, PinMismatch], Unidentified::PinMismatch),
+        ] {
+            assert_eq!(decide_gate(&results), GateDecision::Unrecognized(why));
+        }
+    }
+
+    #[test]
+    fn only_listed_rpc_methods_and_media_types_are_sent() {
+        for method in [
+            "getnetworkinfo",
+            "getblockchaininfo",
+            "getblockcount",
+            "getbestblockhash",
+            "uptime",
+        ] {
+            assert_eq!(rpc_method(method), Some(method));
+        }
+        for method in ["stop", "getwalletinfo", "sendtoaddress", "", "Uptime"] {
+            assert_eq!(rpc_method(method), None);
+        }
+        assert_eq!(media(None), Some("application/json"));
+        assert_eq!(
+            media(Some("application/nostr+json")),
+            Some("application/nostr+json")
+        );
+        assert_eq!(media(Some("text/html")), None);
+    }
+
+    #[test]
+    fn json_media_types_are_read_and_others_are_not() {
+        let ok = |value: &str| media_ok(Some(&Untrusted::new(value.to_owned())));
+        for value in [
+            "application/json",
+            "Application/JSON",
+            "application/nostr+json",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+        ] {
+            assert!(ok(value), "{value}");
+        }
+        for value in [
+            "",
+            "text/html",
+            "text/html; charset=ISO-8859-1",
+            "application/json; charset=latin1",
+            "application/json; charset=utf-8; x=1",
+            "application/jsonx",
+        ] {
+            assert!(!ok(value), "{value}");
+        }
+        assert!(!media_ok(None));
+    }
+}
