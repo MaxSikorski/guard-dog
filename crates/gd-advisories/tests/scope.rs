@@ -4165,9 +4165,11 @@ fn lab_facts_are_attributed_by_writer() {
     assert_eq!(count(lab, &is_host), 1);
     assert_eq!(count(lab, &|f| matches!(f.claim, Claim::Chain(_))), 3);
     assert_eq!(count(lab, &is_storage), 5);
+    // One per catalog port of each listed service: Core 1, Core Lightning 2,
+    // LND 3, Nutshell 1, strfry 1.
     assert_eq!(
         count(lab, &|f| matches!(f.claim, Claim::Exposure { .. })),
-        6
+        8
     );
     assert_eq!(
         count(SensorId::Fixture, &|f| matches!(
