@@ -1275,6 +1275,35 @@ fn indices(list: &[DecidingFact]) -> BTreeSet<usize> {
     list.iter().map(|d| d.fact().index() as usize).collect()
 }
 
+// ------------------------------------------------------------ the judges' rules
+
+// Each verdict judge's rule for one case, over the result before, the result
+// after the case's operation and the result it pins (if any). The judges call
+// these, and `verdict_judges_pass_the_reference` runs the same functions on
+// hand-written outcomes, so a rule that drifts fails there by name.
+
+/// Monotonicity: a lost fact never makes an affected or possibly-affected pair
+/// not affected.
+fn monotonic(before: &str, after: &str, _pin: Option<&str>) -> bool {
+    !(matches!(before, AFFECTED | POSSIBLY) && after == NOT_AFFECTED)
+}
+
+/// Necessity and the witness judge: a not-affected pair rests on what the
+/// operation took away, so it must not stay not affected.
+fn needs_its_facts(before: &str, after: &str, _pin: Option<&str>) -> bool {
+    !(before == NOT_AFFECTED && after == NOT_AFFECTED)
+}
+
+/// Sufficiency: a not-affected pair survives losing everything it does not name.
+fn is_sufficient(before: &str, after: &str, _pin: Option<&str>) -> bool {
+    before != NOT_AFFECTED || after == NOT_AFFECTED
+}
+
+/// Judge B, the variants' pins and CV15c's table: the result is the one pinned.
+fn pinned(_before: &str, after: &str, pin: Option<&str>) -> bool {
+    pin == Some(after)
+}
+
 // ------------------------------------------------------------ the inventory rule
 
 /// Runs `f`; the panic's message, if it panicked.
@@ -1490,8 +1519,8 @@ fn every_disagreeing_setup_has_pins() {
         .filter(|j| has_disagreement(&j.setup()))
         .map(|j| short(&j.name).to_string())
         .collect();
-    let pinned: BTreeSet<String> = DISAGREEING.iter().map(|s| s.to_string()).collect();
-    assert_eq!(found, pinned);
+    let tabled: BTreeSet<String> = DISAGREEING.iter().map(|s| s.to_string()).collect();
+    assert_eq!(found, tabled);
     // CV15c's pin table: tapd's own "on" fact and the owner's "off" statement
     // disagree. Without tapd's fact the statement is alone and honest; without
     // the statement tapd's fact still flags.
@@ -1516,7 +1545,11 @@ fn every_disagreeing_setup_has_pins() {
         let options = blurs(&facts, i);
         assert_eq!(options.len(), 2, "a blur and a drop");
         for blur in options {
-            assert_eq!(result(apply(&facts, i, &blur)), want);
+            assert!(pinned(
+                "",
+                result(apply(&facts, i, &blur)).label(),
+                Some(want.label())
+            ));
         }
     }
 }
@@ -1560,7 +1593,7 @@ fn every_clearance_needs_its_facts() {
             }
             let named: Vec<usize> = indices(v.cleared_by()).into_iter().collect();
             let after = match_pair(&j.with(apply_drop(s.facts(), &named)), &j.products, r);
-            if after.result() == Verdict::NotAffected {
+            if !needs_its_facts(NOT_AFFECTED, after.result().label(), None) {
                 out.push(format!(
                     "{}: {} stays not affected without its witnesses",
                     j.name,
@@ -1606,7 +1639,7 @@ fn every_verdict_clearance_rests_on_a_clearing_value() {
                 &j.products,
                 r,
             );
-            if after.result() == Verdict::NotAffected {
+            if !needs_its_facts(NOT_AFFECTED, after.result().label(), None) {
                 out.push(format!(
                     "{}: {} stays not affected with its witnesses' values lost",
                     j.name,
@@ -1651,7 +1684,7 @@ fn every_verdict_clearance_is_sufficient() {
             let mut kept = indices(v.cleared_by());
             kept.extend(indices(v.support()));
             let after = match_pair(&j.with(blur_except(s.facts(), &kept)), &j.products, r);
-            if after.result() != Verdict::NotAffected {
+            if !is_sufficient(NOT_AFFECTED, after.result().label(), None) {
                 out.push(format!(
                     "{}: {} needs an unlisted fact (-> {})",
                     j.name,
@@ -1749,15 +1782,17 @@ fn verdict_unknown_never_moves_toward_not_affected() {
             return out;
         }
         let s = j.setup();
-        let open: Vec<&Record> = j
+        let open: Vec<(&Record, Verdict)> = j
             .records
             .iter()
-            .filter(|r| match_pair(&s, &j.products, r).result() != Verdict::NotAffected)
+            .map(|r| (r, match_pair(&s, &j.products, r).result()))
+            .filter(|(_, was)| *was != Verdict::NotAffected)
             .collect();
         for (op, facts) in losses(&j.facts) {
             let after = j.with(facts);
-            for r in &open {
-                if match_pair(&after, &j.products, r).result() == Verdict::NotAffected {
+            for (r, was) in &open {
+                let now = match_pair(&after, &j.products, r).result();
+                if !monotonic(was.label(), now.label(), None) {
                     out.push(format!("{}: {op} cleared {}", j.name, id_of(r)));
                 }
             }
@@ -1805,7 +1840,7 @@ fn verdict_random_run(seed: Option<u64>) {
             let now = match_pair(&after, &j.products, r).result();
             moved |= was != now;
             prop_assert!(
-                now != Verdict::NotAffected,
+                monotonic(was.label(), now.label(), None),
                 "{}: {} {} -> not-affected",
                 j.name,
                 id_of(r),
@@ -2924,4 +2959,315 @@ fn question_templates_only() {
         &names,
         &labels
     ));
+}
+
+// ------------------------------------------------------------ the reference
+
+/// One hand-written outcome: a pair's result after one named operation,
+/// derived from the written rules (sections 2.1 to 5.3), never copied from a
+/// pin or from the matcher.
+struct Reference {
+    setup: &'static str,
+    record: &'static str,
+    operation: &'static str,
+    result: &'static str,
+}
+
+const REFERENCE_OUTCOMES: &[Reference] = &[
+    // CVE-2025-62859 on lab-old-synthetic: Core 28.1 is in [0, 29.2); the
+    // owner's peers row (allowlist row 17) makes the required peers call
+    // False on Core's instance, which is present, so it is not affected.
+    Reference {
+        setup: OLD,
+        record: C62859,
+        operation: "base",
+        result: NOT_AFFECTED,
+    },
+    // Without the row, nothing witnesses the call: Unknown, so possibly affected.
+    Reference {
+        setup: OLD,
+        record: C62859,
+        operation: "drop the peers row",
+        result: POSSIBLY,
+    },
+    // With its value lost the row is no witness: the same.
+    Reference {
+        setup: OLD,
+        record: C62859,
+        operation: "lose the peers row",
+        result: POSSIBLY,
+    },
+    // Everything else blurred: the row and Core's state fact still decide.
+    Reference {
+        setup: OLD,
+        record: C62859,
+        operation: "blur all but the clearance",
+        result: NOT_AFFECTED,
+    },
+    // CVE-2024-49379 on lab-old-synthetic: the synthetic `docker` platform
+    // (row 10) excludes umbrelOS. Its bare id has no unknown form, so losing
+    // it drops it, and the platform is then not checked: possibly affected.
+    Reference {
+        setup: OLD,
+        record: UMBREL,
+        operation: "base",
+        result: NOT_AFFECTED,
+    },
+    Reference {
+        setup: OLD,
+        record: UMBREL,
+        operation: "lose the platform fact",
+        result: POSSIBLY,
+    },
+    // CVE-2024-52911 on lab-old-synthetic: 28.1 in [0.14.0, 29.0) and Core
+    // running: affected. Core's version unknown: possibly affected, never cleared.
+    Reference {
+        setup: OLD,
+        record: C52911,
+        operation: "base",
+        result: AFFECTED,
+    },
+    Reference {
+        setup: OLD,
+        record: C52911,
+        operation: "blur Core's version",
+        result: POSSIBLY,
+    },
+    // The Coldcard record on lab-regtest: the device can't be witnessed absent
+    // there, but the owner's seed row (row 18) settles the history for the
+    // setup through step 3b's exception. Without the row the gate is open.
+    Reference {
+        setup: REGTEST,
+        record: COLDCARD,
+        operation: "base",
+        result: NOT_AFFECTED,
+    },
+    Reference {
+        setup: REGTEST,
+        record: COLDCARD,
+        operation: "drop the seed row",
+        result: POSSIBLY,
+    },
+    // CV15c: tapd's own "on" fact flags the any-client call for the in-range
+    // lnd beside the owner's "off" statement: affected. Without tapd's fact
+    // the statement is alone and honest: not affected. Without the statement
+    // tapd's fact still flags: affected.
+    Reference {
+        setup: "CV15c",
+        record: TAPD,
+        operation: "base",
+        result: AFFECTED,
+    },
+    Reference {
+        setup: "CV15c",
+        record: TAPD,
+        operation: "drop tapd's interceptor fact",
+        result: NOT_AFFECTED,
+    },
+    Reference {
+        setup: "CV15c",
+        record: TAPD,
+        operation: "drop the setup's interceptor statement",
+        result: AFFECTED,
+    },
+];
+
+/// Which judge runs on which case; its "before" is the same pair's base row,
+/// and a pinning judge pins the case's own reference row.
+const VERDICT_JUDGE_CASES: [(&str, &str, &str, &str); 8] = [
+    (
+        "every_clearance_needs_its_facts",
+        OLD,
+        C62859,
+        "drop the peers row",
+    ),
+    (
+        "every_verdict_clearance_rests_on_a_clearing_value",
+        OLD,
+        C62859,
+        "lose the peers row",
+    ),
+    (
+        "every_verdict_clearance_rests_on_a_clearing_value",
+        OLD,
+        UMBREL,
+        "lose the platform fact",
+    ),
+    (
+        "every_verdict_clearance_is_sufficient",
+        OLD,
+        C62859,
+        "blur all but the clearance",
+    ),
+    (
+        "verdict_unknown_never_moves_toward_not_affected",
+        OLD,
+        C52911,
+        "blur Core's version",
+    ),
+    (
+        "every_clearance_needs_its_facts",
+        REGTEST,
+        COLDCARD,
+        "drop the seed row",
+    ),
+    (
+        "every_disagreeing_setup_has_pins",
+        "CV15c",
+        TAPD,
+        "drop tapd's interceptor fact",
+    ),
+    (
+        "every_disagreeing_setup_has_pins",
+        "CV15c",
+        TAPD,
+        "drop the setup's interceptor statement",
+    ),
+];
+
+/// Each verdict judge, with the rule its test applies.
+/// A judge's rule: (before, after, pin) holds.
+type Rule = fn(&str, &str, Option<&str>) -> bool;
+
+const VERDICT_JUDGES: [(&str, Rule); 6] = [
+    ("judge_b_46_of_46_exact", pinned),
+    ("every_clearance_needs_its_facts", needs_its_facts),
+    (
+        "every_verdict_clearance_rests_on_a_clearing_value",
+        needs_its_facts,
+    ),
+    ("every_verdict_clearance_is_sufficient", is_sufficient),
+    ("verdict_unknown_never_moves_toward_not_affected", monotonic),
+    ("every_disagreeing_setup_has_pins", pinned),
+];
+
+fn reference(setup: &str, record: &str, operation: &str) -> &'static str {
+    REFERENCE_OUTCOMES
+        .iter()
+        .find(|r| r.setup == setup && r.record == record && r.operation == operation)
+        .map(|r| r.result)
+        .unwrap_or_else(|| panic!("no reference row for {setup} x {record} after {operation}"))
+}
+
+/// The matcher, through the same named operations.
+fn by_the_matcher(setup_name: &str, record_id: &str, operation: &str) -> &'static str {
+    let (base, facts, products) = match setup_name {
+        "CV15c" => {
+            let v = condition_variants()
+                .into_iter()
+                .find(|v| v.short() == "CV15c")
+                .unwrap();
+            (OLD, v.setup().facts().to_vec(), v.products)
+        }
+        id => (
+            if id == OLD { OLD } else { REGTEST },
+            setup(id, base_facts(id)).facts().to_vec(),
+            judge_b_products(),
+        ),
+    };
+    let rec = record(record_id);
+    let index = |pick: &dyn Fn(&Fact) -> bool| facts.iter().position(pick).unwrap();
+    let after: Vec<Fact> = match operation {
+        "base" => facts.clone(),
+        "drop the peers row" => apply_drop(
+            &facts,
+            &[index(&|f| is_setting(f, "p2p_inbound_or_outbound_peers"))],
+        ),
+        "lose the peers row" | "lose the platform fact" => {
+            let i = if operation == "lose the peers row" {
+                index(&|f| is_setting(f, "p2p_inbound_or_outbound_peers"))
+            } else {
+                index(&|f| matches!(f.claim, Claim::Platform { .. }))
+            };
+            lose_all(&facts, &BTreeSet::from([i]))
+        }
+        "blur all but the clearance" => {
+            let v = match_pair(&setup(base, facts.clone()), &products, &rec);
+            let mut kept = indices(v.cleared_by());
+            kept.extend(indices(v.support()));
+            blur_except(&facts, &kept)
+        }
+        "blur Core's version" => {
+            let i = index(&|f| is_running(f, "bitcoin-core"));
+            let mut out = facts.clone();
+            out[i] = with_version(&facts[i], unknown(FactUnknown::Unparsable));
+            out
+        }
+        "drop the seed row" => apply_drop(&facts, &[index(&|f| is_setting(f, SEED))]),
+        "drop tapd's interceptor fact" => apply_drop(
+            &facts,
+            &[index(&|f| {
+                f.subject == svc("tapd") && is_setting(f, INTERCEPTOR_KEY)
+            })],
+        ),
+        "drop the setup's interceptor statement" => apply_drop(
+            &facts,
+            &[index(&|f| {
+                f.subject == Subject::Setup && is_setting(f, INTERCEPTOR_KEY)
+            })],
+        ),
+        other => panic!("no operation {other}"),
+    };
+    let label = match_pair(&setup(base, after), &products, &rec)
+        .result()
+        .label();
+    [AFFECTED, POSSIBLY, NOT_AFFECTED]
+        .into_iter()
+        .find(|l| *l == label)
+        .unwrap()
+}
+
+#[test]
+fn verdict_judges_pass_the_reference() {
+    let mut failures = Vec::new();
+    for (judge, setup_name, record_id, operation) in VERDICT_JUDGE_CASES {
+        let (_, holds) = VERDICT_JUDGES
+            .iter()
+            .find(|(name, _)| *name == judge)
+            .unwrap_or_else(|| panic!("no judge {judge}"));
+        let before = reference(setup_name, record_id, "base");
+        let after = reference(setup_name, record_id, operation);
+        let pin = Some(after);
+        // The rule holds on the hand-written outcome ...
+        if !holds(before, after, pin) {
+            failures.push(format!("{judge}: its rule rejects the reference {setup_name} x {record_id} after {operation}"));
+        }
+        // ... and rejects at least one other outcome (it has teeth).
+        let wrong = [AFFECTED, POSSIBLY, NOT_AFFECTED]
+            .into_iter()
+            .filter(|w| *w != after)
+            .any(|w| !holds(before, w, pin));
+        if !wrong {
+            failures.push(format!(
+                "{judge}: its rule accepts every outcome on {setup_name} x {record_id}"
+            ));
+        }
+        // The matcher gives exactly the hand-written outcomes.
+        for op in ["base", operation] {
+            let got = by_the_matcher(setup_name, record_id, op);
+            let want = reference(setup_name, record_id, op);
+            if got != want {
+                failures.push(format!(
+                    "{setup_name} x {record_id} after {op}: the matcher {got}, the reference {want}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn every_verdict_judge_has_a_reference_row() {
+    // Every judge that reads verdicts has a rule, and every rule but the
+    // exact-key one (whose 46 rows are the key) has a case.
+    let with_cases: BTreeSet<&str> = VERDICT_JUDGE_CASES.iter().map(|c| c.0).collect();
+    for (name, _) in VERDICT_JUDGES {
+        assert!(
+            name == "judge_b_46_of_46_exact" || with_cases.contains(name),
+            "{name}"
+        );
+    }
+    for c in VERDICT_JUDGE_CASES {
+        assert!(VERDICT_JUDGES.iter().any(|(n, _)| *n == c.0), "{}", c.0);
+    }
 }
