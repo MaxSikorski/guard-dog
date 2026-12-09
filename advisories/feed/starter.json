@@ -223,7 +223,7 @@
         }
       ],
       "playbook": [
-        "Until you have upgraded, open the Umbrel dashboard only from your bookmark or by typing its usual address yourself, never from a link someone sent.",
+        "Until you have upgraded, open the Umbrel dashboard only from your bookmark or by typing its usual address yourself, never from a link someone gave you.",
         "Check the umbrelOS version in Settings. Versions before 1.2.2 are affected: upgrade umbrelOS to 1.2.2 or newer.",
         "If anyone logged in through a link they did not type or bookmark while the device ran a version before 1.2.2, treat the device as possibly compromised: updating does not undo what may already have run."
       ]
@@ -270,7 +270,7 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version. Releases after 0.14.0 and before 29.0 are affected.",
-        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.0 fixes this advisory) through your normal update channel. The last affected line, 28, has reached end of life.",
+        "If yours is affected, upgrade Bitcoin Core to 32.1 or newer (at least 29.0 fixes this advisory) through your normal update source. The last affected line, 28, has reached end of life.",
         "Exploiting this needs a block with valid proof of work. The project calls remote code execution possible in theory but unlikely, so do not wait to upgrade."
       ]
     },
@@ -387,7 +387,7 @@
       "playbook": [
         "Check the Bitcoin Core version.",
         "If it is older than 30.0, upgrade Bitcoin Core to 32.1 or newer (at least 30.0 fixes this advisory).",
-        "Nothing needs to be moved or rotated: this is a slowdown, not a theft route."
+        "No funds are at risk: this is a slowdown, not a theft route."
       ]
     },
     {
@@ -544,8 +544,8 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version, whether the system is 32-bit or 64-bit, and which file system holds the blocks.",
-        "Upgrade Bitcoin Core to 32.1 or newer. On 64-bit systems, 29.5, 30.4 and 31.2 also fix it within their own lines, and versions before 29 have no fix on their line; move to 32.1.",
-        "On a 32-bit system or with blocks stored on FAT32, upgrading alone does not remove the risk: plan to move the node to a 64-bit system and a modern file system.",
+        "Upgrade Bitcoin Core to 32.1 or newer. On 64-bit systems, 29.5, 30.4 and 31.2 also fix it within their own lines, and versions before 29 have no fix on their line; upgrade to 32.1.",
+        "On a 32-bit system or with blocks stored on FAT32, upgrading alone does not remove the risk: plan to run the node on a 64-bit system and a modern file system.",
         "If the node has already shut down with damaged undo data, reindex it with a fixed version on a supported system; restarting alone does not help."
       ]
     },
@@ -599,7 +599,7 @@
       ],
       "playbook": [
         "Check the Bitcoin Core version and which release line it is on.",
-        "Upgrade Bitcoin Core to 32.1 or newer. On the 29, 30 and 31 lines, 29.5, 30.4 and 31.2 also fix it, and versions before 29 have no fix on their line; move to 32.1.",
+        "Upgrade Bitcoin Core to 32.1 or newer. On the 29, 30 and 31 lines, 29.5, 30.4 and 31.2 also fix it, and versions before 29 have no fix on their line; upgrade to 32.1.",
         "Until you upgrade, watch the node's memory use and restart it if it keeps climbing. No funds are at risk."
       ]
     },
@@ -665,8 +665,8 @@
         "Check the BTCPay Server version and whether an LND node is set up with it or connected to it.",
         "If BTCPay Server runs a version before 2.4.2, including the 2.4.2 release candidates, and an LND node is set up with it or connected to it, take BTCPay Server offline now if you cannot upgrade right away.",
         "Upgrade BTCPay Server to 2.4.7 or newer (at least 2.4.2 fixes this advisory). In BTCPay's own Docker install, use Server Settings, Maintenance, Update; on Umbrel or another node platform, update the app from that platform instead.",
-        "Stolen admin macaroons keep working until you rotate them, and no update can be counted on to do that, on any install: BTCPay's own Docker install, Umbrel or another node platform, or an external or bare-metal LND. Once BTCPay Server is upgraded, rotate the macaroons of every LND node that was set up with it or connected to it while it ran an affected version. Use your platform's own macaroon rotation if it has one; otherwise stop LND, delete only its macaroon files and its macaroons.db file, and start it again, which voids every old macaroon. Baking a new macaroon is not enough.",
-        "Then connect BTCPay Server again, and any wallet that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus), using the new macaroons.",
+        "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, take this step while BTCPay Server is offline or once it reports 2.4.7 or newer, and never while an affected version is running. Rotate every LND macaroon now, before reconnecting anything, with your platform's or LND's own rotation procedure for its database backend; until then, treat any stolen macaroon as working.",
+        "Then connect BTCPay Server to LND again, once it reports 2.4.7 or newer, and reconnect any app that reaches LND another way (your own reverse proxy, Tor service or forwarded port, for example LND REST over Tor for Zeus).",
         "If an LND node was set up with BTCPay Server or connected to it while it ran an affected version, check the node for payments you did not make, unexpected channel closes and unfamiliar peers.",
         "If no LND node was ever set up with this BTCPay Server or connected to it while it ran an affected version, upgrade anyway; the credential theft risk does not apply to you."
       ]
@@ -844,8 +844,10 @@
       ],
       "playbook": [
         "If Alby Hub may be affected, first close internet access to its management interface on port 8080. With Docker, publish the port as 127.0.0.1:8080:8080 instead of 8080:8080; on a cloud server, limit the firewall rule for port 8080 to your own address.",
+        "If the management interface was exposed while running 1.7.0 through 1.18.5, treat the Hub as taken over: an app connection someone else added can keep spending without the unlock password, and closing port 8080 does not stop it. Revoke every app connection (NWC) in Alby Hub, following Alby's own instructions.",
         "Then upgrade Alby Hub to 1.19.0 or newer.",
-        "If the management interface was exposed while running 1.7.0 through 1.18.5, change the Hub unlock password after upgrading, contact Alby's security team and check the wallet for payments you did not make."
+        "If the Hub was taken over, change its unlock password after upgrading, following Alby's own instructions.",
+        "If the Hub was taken over, contact Alby's security team and check the wallet for payments you did not make."
       ]
     },
     {
@@ -1024,13 +1026,12 @@
       ],
       "playbook": [
         "Updating the firmware alone does not repair a seed generated on affected firmware: what matters is the device and firmware that generated the seed, not the device you sign with today. If you cannot tell which device or firmware generated the seed, treat the seed as affected.",
-        "A strong, unique passphrase lowers the risk but does not repair the seed; still migrate to a new seed as soon as practical.",
-        "Before you change anything on the device, check the old seed's backup: make sure it is complete and correct by comparing it with the device, or by restoring it on a second hardware device and comparing the wallet fingerprint. Keep it.",
+        "A seed built with at least 50 independent, private dice rolls is not at risk from this flaw alone. A strong, unique passphrase lowers the risk but does not repair the seed. A seed derived from an affected seed, such as a BIP-85 child seed or a Coldcard duress wallet, is affected too.",
+        "Do not change anything on the device until you have checked the old seed's backup, passphrase included, with Coinkite's own instructions.",
         "Only then update the device's firmware: upgrade Mk2 and Mk3 firmware to 4.2.0 or newer, upgrade Mk4 and Mk5 standard firmware to 5.6.0 or newer, upgrade Mk4 and Mk5 Edge firmware to 6.6.0X or newer, upgrade Q standard firmware to 1.5.0Q or newer, and upgrade Q Edge firmware to 6.6.0QX or newer. Standard and Edge are separate tracks, so an older Edge 6.x release is not necessarily fixed.",
-        "If the seed was generated on affected firmware, or you cannot tell, and was not built with at least 50 independent, private dice rolls, make a new seed without clearing the old one: on a second device whose firmware is not affected, or as a separate seed on the updated Coldcard if Coinkite's instructions for your model allow it. If the firmware that makes the new seed may be affected, use at least 50 independent, private dice rolls.",
-        "Write down the new seed's backup, then verify it by reading every word back against the device that made it. Do not sweep anything until it matches.",
-        "Then sweep the funds to your own new wallet yourself, starting with a small test transaction, and sign the sweep on the Coldcard that holds the old seed; never type the old seed's words into a phone or computer wallet. Guard Dog never holds keys or moves funds.",
-        "Keep the old backup, and the old seed on the device, until the transfer is confirmed."
+        "An affected seed has to be replaced. Do not move funds or clear any seed until a new seed, made from fresh randomness on a hardware wallet with unaffected firmware and never derived from the old one, has a backup you have checked, passphrase included. Follow Coinkite's own instructions to move to a new seed.",
+        "Do not clear the old seed or destroy its backup until the funds are confirmed in the new wallet.",
+        "Do not treat the move as finished until no BTCPay Server store, exchange, mining pool or anything else can still pay to the old wallet."
       ]
     },
     {
@@ -1085,7 +1086,7 @@
       ],
       "playbook": [
         "Check the fedimintd version on each guardian and the gatewayd version on any gateway, and coordinate with your federation before upgrading.",
-        "Upgrade Fedimint to 0.11.2 or newer, one guardian at a time. Go straight there: do not pass through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn. On the 0.10 line, 0.10.1 also carries the fixes; older lines should move to a supported release.",
+        "Upgrade Fedimint to 0.11.2 or newer, one guardian at a time. Go straight there: do not pass through 0.11.0 or 0.11.1, as the 0.12.0 release notes warn. On the 0.10 line, 0.10.1 also carries the fixes; older lines should upgrade to a supported release.",
         "If you operate a gateway, upgrade it as well, and make sure your federation's guardians have upgraded too: the gateway is protected only once the guardians run the new rules."
       ]
     },
@@ -1138,7 +1139,7 @@
       "playbook": [
         "Check the LND version.",
         "If it is older than 0.20.0-beta, upgrade LND to 0.21.1-beta or newer (at least 0.20.0-beta fixes this advisory). The 0.19 line gets no backport.",
-        "If LND keeps being stopped for running out of memory before you can upgrade, look in its logs for the peer sending heavy traffic and disconnect it, for example with lncli disconnect."
+        "If LND keeps being stopped for running out of memory before you can upgrade, look in its logs for the peer behind the heavy traffic and disconnect it, for example with lncli disconnect."
       ]
     },
     {
