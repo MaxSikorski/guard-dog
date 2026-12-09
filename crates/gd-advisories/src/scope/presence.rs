@@ -258,6 +258,21 @@ pub fn presence(setup: &Setup, products: &Products, id: &CatalogId) -> ProductPr
     }
 }
 
+/// The instances a condition about `q` reads (design M8a, section 5.2): every
+/// instance of `q` and of its fork and bundler components that any fact names
+/// and that is not witnessed absent, sorted.
+pub(crate) fn instances_in_scope(
+    setup: &Setup,
+    products: &Products,
+    q: &CatalogId,
+) -> BTreeSet<InstanceRef> {
+    std::iter::once(q.clone())
+        .chain(components(products, q).into_iter().map(|(c, _)| c))
+        .flat_map(|id| instances_of(setup, &id))
+        .filter(|i| witnessed_absent(setup, products, i).is_none())
+        .collect()
+}
+
 /// Every fork and bundler that may contain `p`, transitively, sorted, with how.
 fn components(products: &Products, p: &CatalogId) -> Vec<(CatalogId, Component)> {
     let mut found: Vec<(CatalogId, Component)> = Vec::new();

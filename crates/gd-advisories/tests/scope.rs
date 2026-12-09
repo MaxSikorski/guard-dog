@@ -2863,6 +2863,13 @@ fn outcome_types_derive_no_constructors() {
         "Intake",
         "FactRef",
         "VerifiedFix",
+        "ConditionCall",
+        "ConditionReport",
+        "Combined",
+        "HistoryGate",
+        "Verdict",
+        "SubjectVerdict",
+        "PairVerdict",
     ];
     for (path, text) in sources() {
         for ty in types {
@@ -3693,8 +3700,11 @@ fn corpus_has_no_record_or_curation_gaps() {
     let p = products();
     let old = setup(OLD, base_facts(OLD));
     for rec in corpus() {
-        // An undamaged record answers every out-of-range pair as such.
+        // An undamaged record answers every out-of-range pair as such, and
+        // nothing in it is damage (record uncertainty, unreadable curation, a
+        // condition shape fault, an unreadable withheld mark).
         assert!(rec.advisory().gaps.is_empty(), "{:?}", rec.reviewed_id());
+        assert!(!rec.__test_only_damaged(&p), "{:?}", rec.reviewed_id());
         let external = Record::parse(&corpus_bytes(rec.reviewed_id().unwrap())).unwrap();
         let a = version_answers(&old, &p, &external);
         assert!(
@@ -4180,12 +4190,13 @@ fn lab_facts_are_attributed_by_writer() {
         )),
         5
     );
+    // The oracle author's five `[[setup.fact]]` rows (M8a reads them; none in R7).
     assert_eq!(
         count(SensorId::Fixture, &|f| matches!(
             f.claim,
             Claim::Setting { .. }
         )),
-        0
+        5
     );
     assert!(facts.iter().all(|f| f.source.backend
         == Backend::Recorded {

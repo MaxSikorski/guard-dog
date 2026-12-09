@@ -161,7 +161,9 @@ impl std::error::Error for OsvError {}
 pub struct AdvisoryId(String);
 
 impl AdvisoryId {
-    fn parse(s: &str) -> Result<Self, OsvError> {
+    /// Validates an id; crate-visible so the verdict can name a corpus record
+    /// by its reviewed id (its file stem), never by the id inside the file.
+    pub(crate) fn parse(s: &str) -> Result<Self, OsvError> {
         let ok = !s.is_empty()
             && s.len() <= MAX_ID_BYTES
             && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
