@@ -4188,12 +4188,13 @@ fn lab_facts_are_attributed_by_writer() {
         )),
         5
     );
+    // The oracle author's five `[[setup.fact]]` rows (M8a reads them; none in R7).
     assert_eq!(
         count(SensorId::Fixture, &|f| matches!(
             f.claim,
             Claim::Setting { .. }
         )),
-        0
+        5
     );
     assert!(facts.iter().all(|f| f.source.backend
         == Backend::Recorded {
