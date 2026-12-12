@@ -26,7 +26,14 @@ const QUESTION_CAP: usize = 500;
 const LINE_CAP: usize = 120;
 /// Most blind-spot sentences one alert may carry.
 const MAX_BLIND_SPOTS: usize = 16;
-const FOOTER: &str = "No known issues is not the same as secure.";
+
+/// Reminder that a check cannot establish that a node is secure.
+pub const NO_KNOWN_ISSUES_LINE: &str = "No known issues is not the same as secure.";
+/// Warning about requests Guard Dog never makes. Anyone can copy this line.
+pub const SCAM_LINE: &str =
+    "Guard Dog never tells you to move coins, never sends a link and never asks for a seed.";
+/// The last two lines of every alert and summary, in display order.
+pub const CLOSING_LINES: [&str; 2] = [NO_KNOWN_ISSUES_LINE, SCAM_LINE];
 
 /// Which Bitcoin network a node reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +256,8 @@ impl Alert {
 
     /// The plain-text message: the headline sentence first, then what is
     /// affected, why, what to do, the question if any, when it was checked,
-    /// the blind spots and the footer. What to do opens with the advisory's
-    /// own steps and ends with our update line, so what the steps say
+    /// the blind spots and the two closing lines. What to do opens with the
+    /// advisory's own steps and ends with our update line, so what the steps say
     /// upgrading does not fix is read before any update of ours. Every line of
     /// outside text starts with `  > `, so it is visibly quoted and can never
     /// pass as one of ours.
@@ -289,7 +296,7 @@ impl Alert {
             }
         }
         out.push('\n');
-        out.push_str(FOOTER);
+        out.push_str(&CLOSING_LINES.join("\n"));
         out
     }
 }
@@ -369,7 +376,11 @@ pub fn plan_dms_noting(alerts: &[Alert], dropped_chain: usize) -> Vec<String> {
         ));
     }
     if !lines.is_empty() {
-        out.push(format!("{}\n\n{FOOTER}", lines.join("\n")));
+        out.push(format!(
+            "{}\n\n{}",
+            lines.join("\n"),
+            CLOSING_LINES.join("\n")
+        ));
     }
     out
 }

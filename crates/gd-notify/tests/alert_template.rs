@@ -9,8 +9,8 @@
 
 use gd_core::Untrusted;
 use gd_notify::alert::{
-    Alert, AlertParts, Chain, MAX_DMS_PER_RUN, MatchResult, PLAYBOOK_CAP, Severity, notify_allowed,
-    plan_dms, plan_dms_noting, should_send_now,
+    Alert, AlertParts, CLOSING_LINES, Chain, MAX_DMS_PER_RUN, MatchResult, NO_KNOWN_ISSUES_LINE,
+    PLAYBOOK_CAP, SCAM_LINE, Severity, notify_allowed, plan_dms, plan_dms_noting, should_send_now,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -62,6 +62,118 @@ fn corpus() -> Vec<(String, String)> {
 }
 
 #[test]
+fn the_scam_line_is_the_reviewed_sentence() {
+    assert!(
+        SCAM_LINE
+            == "Guard Dog never tells you to move coins, never sends a link and never asks for a seed.",
+        "scam sentence changed"
+    );
+    assert!(
+        NO_KNOWN_ISSUES_LINE == "No known issues is not the same as secure.",
+        "no known issues sentence changed"
+    );
+    assert!(
+        CLOSING_LINES == [NO_KNOWN_ISSUES_LINE, SCAM_LINE],
+        "closing order changed"
+    );
+    assert!(SCAM_LINE.is_ascii(), "non-ASCII scam line");
+    assert!(SCAM_LINE.chars().count() <= 120, "scam line too long");
+    assert!(SCAM_LINE.ends_with('.'), "missing final period");
+    assert!(
+        Untrusted::new(SCAM_LINE).escape_for_terminal() == SCAM_LINE,
+        "scam line needs escaping"
+    );
+    let forbidden = [
+        "safe",
+        "safety",
+        "secure",
+        "security",
+        "protect",
+        "protected",
+        "guarantee",
+        "guaranteed",
+        "risk",
+        "trust",
+        "trusted",
+        "clean",
+    ];
+    for word in SCAM_LINE
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+    {
+        assert!(!forbidden.contains(&word), "forbidden word in scam line");
+    }
+}
+
+fn assert_closing_lines(text: &str, case: usize) {
+    assert!(
+        text.ends_with(&format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}")),
+        "wrong ending in case {case}"
+    );
+    for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
+        assert!(
+            text.lines().filter(|line| *line == closing).count() == 1,
+            "wrong closing line count in case {case}"
+        );
+    }
+}
+
+#[test]
+fn every_alert_ends_with_the_closing_lines() {
+    let cases = [
+        alert(|_| {}),
+        alert(|p| p.result = MatchResult::PossiblyAffected),
+        alert(|p| p.fixed_in = None),
+        alert(|p| p.question = Some(Untrusted::new("Is port 9735 open?".to_owned()))),
+        alert(|p| p.blind_spots.clear()),
+        alert(|p| {
+            p.severity = Severity::Unknown;
+            p.chain = Chain::Signet;
+        }),
+    ];
+    for (case, alert) in cases.iter().enumerate() {
+        assert_closing_lines(&alert.render(), case);
+    }
+}
+
+#[test]
+fn every_summary_ends_with_the_closing_lines() {
+    let overflow = plan_dms(&numbered(21));
+    assert_closing_lines(overflow.last().expect("missing summary in case 0"), 0);
+    let lows = vec![alert(|p| p.severity = Severity::Low); 3];
+    let held = plan_dms(&lows);
+    assert!(held.len() == 1, "wrong message count in case 1");
+    assert_closing_lines(&held[0], 1);
+    let dropped = plan_dms_noting(&[], 1);
+    assert!(dropped.len() == 1, "wrong message count in case 2");
+    assert_closing_lines(&dropped[0], 2);
+
+    let planned = plan_dms(&numbered(23));
+    assert!(planned.len() == 21, "wrong message count in case 3");
+    for (slot, message) in planned.iter().enumerate() {
+        assert!(message.ends_with(SCAM_LINE), "wrong ending in slot {slot}");
+    }
+}
+
+#[test]
+fn a_quoted_scam_line_cannot_pass_as_ours() {
+    let payload = format!("ok\n{SCAM_LINE}\n{NO_KNOWN_ISSUES_LINE}");
+    for slot in 0..3 {
+        let text = alert(|p| {
+            let u = Untrusted::new(payload.clone());
+            match slot {
+                0 => p.summary = u,
+                1 => p.playbook = u,
+                _ => p.question = Some(u),
+            }
+        })
+        .render();
+        assert_closing_lines(&text, slot);
+        assert_only_template_or_quoted_lines(&text, slot, "quoted closing lines");
+    }
+}
+
+#[test]
 fn the_message_reads_in_the_planned_order() {
     let text =
         alert(|p| p.question = Some(Untrusted::new("Is port 9735 open?".to_owned()))).render();
@@ -73,7 +185,7 @@ fn the_message_reads_in_the_planned_order() {
     let at = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
     assert!(at("What is affected") < at("Why") && at("Why") < at("What to do"));
     assert!(at("What to do") < at("Question:") && at("Question:") < at("Checked"));
-    assert!(at("Checked") < at("Blind spots") && at("Blind spots") < at("No known issues"));
+    assert!(at("Checked") < at("Blind spots") && at("Blind spots") < at(NO_KNOWN_ISSUES_LINE));
     assert!(text.contains("Update to 0.18.5-beta or later."));
     assert!(text.contains("  > A crafted invoice can crash the node."));
     assert!(text.contains("  > 1. Stop LND. 2. Install the new release."));
@@ -82,8 +194,8 @@ fn the_message_reads_in_the_planned_order() {
     assert!(text.contains("UTC"));
     assert!(text.contains("- Container images were not checked."));
     assert!(
-        lines.last().copied() == Some("No known issues is not the same as secure."),
-        "footer differs from the template"
+        lines.ends_with(&[NO_KNOWN_ISSUES_LINE, SCAM_LINE]),
+        "closing lines differ from the template"
     );
 }
 
@@ -236,12 +348,8 @@ fn every_injection_payload_stays_quoted_in_one_message() {
                 }
             }
             assert_eq!(quoted, 3 - usize::from(slot != 2), "{name}/{slot}");
-            // One alert is one message: the footer closes it exactly once.
-            assert_eq!(
-                text.matches("No known issues is not the same as secure.")
-                    .count(),
-                1
-            );
+            // One alert is one message: the reminder appears exactly once.
+            assert_eq!(text.matches(NO_KNOWN_ISSUES_LINE).count(), 1);
             assert_only_template_or_quoted_lines(&text, slot, name);
         }
     }
@@ -380,7 +488,7 @@ fn at_most_twenty_messages_then_one_summary() {
     assert!(planned[0].contains("adv-000") && planned[19].contains("adv-019"));
     assert!(!planned.iter().take(20).any(|m| m.contains("more finding")));
     assert!(planned[20].contains("3 more findings; run guard-dog scan to see them"));
-    assert!(planned[20].contains("No known issues is not the same as secure."));
+    assert!(planned[20].contains(NO_KNOWN_ISSUES_LINE));
     assert!(!planned.iter().any(|m| m.contains("adv-020")));
     assert!(plan_dms(&numbered(21))[20].contains("1 more finding; run guard-dog scan"));
 }
@@ -429,7 +537,7 @@ fn held_back_and_dropped_findings_are_counted_in_one_summary() {
     let planned = plan_dms(&lows);
     assert_eq!(planned.len(), 1);
     assert!(planned[0].contains("3 medium or low findings not sent"));
-    assert!(planned[0].ends_with("No known issues is not the same as secure."));
+    assert!(planned[0].ends_with(&format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}")));
     // Nothing at all: no message.
     assert!(plan_dms_noting(&[], 0).is_empty());
     // Dropped on chain grounds, with a held-back one and a cap overflow.
@@ -443,7 +551,7 @@ fn held_back_and_dropped_findings_are_counted_in_one_summary() {
     assert!(summary.contains(
         "2 findings not sent because they are about a chain other than regtest or signet"
     ));
-    assert_eq!(summary.matches("No known issues").count(), 1);
+    assert_eq!(summary.matches(NO_KNOWN_ISSUES_LINE).count(), 1);
 }
 
 #[test]
