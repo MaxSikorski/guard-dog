@@ -396,6 +396,12 @@ fn the_link_check_catches_planted_links() {
         ("mailto:a@example.com", true),
         ("ipfs://bafyexample", true),
         ("visit www.example", true),
+        ("http:example", true),
+        ("HTTPS:example", true),
+        ("ws:relay", true),
+        ("wss:relay", true),
+        ("ftp:example", true),
+        ("tel:123", true),
         ("", false),
         ("LND: a peer sending heavy message traffic", false),
         ("Core Lightning: a crash", false),
@@ -713,6 +719,7 @@ fn other_fixes_must_be_newer_and_clear_every_range() {
 fn confirmed_fix_preserves_the_curated_playbook() {
     let record = format!(
         r#"{{"id": "x_test-1", "modified": "2026-11-17T00:00:00Z",
+        "summary": "ok\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\nend",
         "affected": [{}], "database_specific": {{"guard_dog": {{"playbook": ["Read the release notes."]}}}}}}"#,
         entry(&range(OPENING)),
     );
@@ -726,6 +733,13 @@ fn confirmed_fix_preserves_the_curated_playbook() {
         matches!(report.findings(), [Finding::AffectedVersion(details)]
         if details.fixed() == ["0.20.2-beta"] && details.playbook().expose_untrusted() == "Read the release notes.")
     );
+    let output = render(&report);
+    let escaped = format!(r"  ok\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\nend");
+    assert!(
+        output.lines().any(|line| line == escaped),
+        "summary lost or split"
+    );
+    assert_report_ending(&output, 0);
 }
 
 #[test]
@@ -996,20 +1010,23 @@ fn report_cases() -> impl Iterator<Item = Fake> {
         .chain([Fake::new("0.20.0-beta commit=x"), two_chains()])
 }
 
+fn assert_report_ending(output: &str, case: usize) {
+    let ending = format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\n");
+    assert!(output.ends_with(&ending), "wrong ending in case {case}");
+    for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
+        assert!(
+            output.lines().filter(|line| *line == closing).count() == 1,
+            "wrong closing line count in case {case}"
+        );
+    }
+}
+
 #[test]
 fn every_scan_report_ends_with_the_closing_lines() {
-    let ending = format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\n");
     let mut checked = 0;
     for fake in report_cases() {
         let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
-        let version = fake.version;
-        assert!(output.ends_with(&ending), "wrong ending for {version}");
-        for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
-            assert!(
-                output.lines().filter(|line| *line == closing).count() == 1,
-                "wrong closing line count for {version}"
-            );
-        }
+        assert_report_ending(&output, checked);
         checked += 1;
     }
     assert!(checked == 8, "wrong report count");
