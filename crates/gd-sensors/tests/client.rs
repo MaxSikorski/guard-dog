@@ -43,6 +43,33 @@ fn recording_head_reads_status_and_content_type() {
 }
 
 #[test]
+fn every_recording_carries_its_recorded_head() {
+    use common::fake::{parse_recorded_head, recorded_response};
+
+    assert_eq!(RECORDINGS.len(), 7);
+    for &(service, call, body, head) in RECORDINGS {
+        let status = if (service, call) == ("cln", "getinfo") {
+            201
+        } else {
+            200
+        };
+        assert!(
+            parse_recorded_head(head) == Some((status, "application/json")),
+            "{service}/{call}: head"
+        );
+        let expected = format!(
+            "HTTP/1.1 {status} Recorded\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        assert!(
+            recorded_response(service, call) == expected,
+            "{service}/{call}: reply"
+        );
+    }
+}
+
+#[test]
 fn request_bytes_are_exact() {
     let (cert, key) = cert_pair("fake.invalid");
     let pin = PinnedCert::from_der(&cert).unwrap();
@@ -109,7 +136,7 @@ fn request_bytes_are_exact() {
 #[test]
 fn reads_recorded_replies() {
     let mut rules = Vec::new();
-    for &(service, call, _) in RECORDINGS {
+    for &(service, call, _, _) in RECORDINGS {
         let (method, path, rpc_method) = match (service, call) {
             ("bitcoind", _) => (Method::Post, "/", Some(call)),
             ("cln", _) => (Method::Post, "/v1/getinfo", None),
@@ -143,7 +170,7 @@ fn reads_recorded_replies() {
         return;
     };
     let mut client = client(server.port, Limits::LAB);
-    for (request, &(service, _, body)) in requests.iter().zip(RECORDINGS) {
+    for (request, &(service, _, body, _)) in requests.iter().zip(RECORDINGS) {
         let reply = client.call(&TARGET, request).unwrap();
         // What the live lab sent (each call's recorded .head.toml): clnrest answers a
         // successful POST with 201 Created, and strfry serves NIP-11 as application/json.
