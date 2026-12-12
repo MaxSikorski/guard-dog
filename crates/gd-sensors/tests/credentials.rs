@@ -12,19 +12,20 @@ mod common;
 
 use common::creds::{admin_ops, hex, lnd_id, mac, macaroon_bytes, readonly_ops, rune_text};
 use common::lab::{
-    CLN, FakeLab, LAB, LND, LabFake, NUTSHELL, Recording, STRFRY, TestCreds, cert, contains,
-    credential_header, json_reply, routes,
+    Answer, BITCOIND, CLN, FakeLab, LAB, LND, LabFake, NUTSHELL, Recording, STRFRY, TestCreds,
+    bitcoind_handler, cert, contains, credential_header, json_reply, routes,
 };
 use gd_core::privilege::bitcoind::BitcoindRefusal;
 use gd_core::privilege::macaroon::MacaroonRefusal;
 use gd_core::privilege::rune::RuneRefusal;
-use gd_core::{Observed, to_ascii_json};
+use gd_core::{Claim, Observed, to_ascii_json};
 use gd_sensors::creds::{
     BitcoindLogin, ClnAccess, CredentialRefusal, LndAccess, SensorCredentials,
 };
 use gd_sensors::http::AuthKind;
-use gd_sensors::scan::EndpointOutcome;
+use gd_sensors::scan::{EndpointOutcome, ScanReport};
 use gd_sensors::tls::PinError;
+use std::sync::Arc;
 
 /// Fails to compile when `$ty` implements any of the traits: the
 /// `static_assertions` trick, written out. With the trait, the blanket impls
@@ -254,12 +255,66 @@ fn credentials_never_print() {
 
 #[test]
 fn echoed_credentials_never_reach_the_report() {
-    let Some(mut lab) = FakeLab::recorded(Recording::Current) else {
-        return;
-    };
+    let mut lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
     let macaroon = lab.creds.macaroon_hex();
     let rune = lab.creds.rune.clone();
     let basic = lab.creds.basic_wire();
+    // One field at a time: a bad subversion alone would stop identification
+    // before the scan read the numeric version or the chain.
+    for (method, field) in [
+        ("getnetworkinfo", "subversion"),
+        ("getnetworkinfo", "version"),
+        ("getblockchaininfo", "chain"),
+    ] {
+        let normal = bitcoind_handler(Recording::Current, &lab.creds);
+        let mut reply = serde_json::json!({
+            "result": {"subversion": "/Satoshi:32.1.0/", "version": 320100},
+            "error": null
+        });
+        reply["result"][field] = serde_json::Value::String(basic.clone());
+        let bytes = json_reply(&reply.to_string());
+        let fake = LabFake::plain(Arc::new(move |seen| {
+            if seen.header("Authorization").is_some()
+                && seen.rpc_method().as_deref() == Some(method)
+            {
+                Answer::Bytes(bytes.clone())
+            } else {
+                normal(seen)
+            }
+        }))
+        .expect("the Core fake needs a loopback socket");
+        lab.set(BITCOIND, fake);
+        let (report, _) = lab.scan(&[BITCOIND], &lab.credentials());
+        assert_eq!(lab.requests(BITCOIND).len(), 6);
+        assert_no_echo(&report, &lab.creds);
+        let outcome = &report.endpoints[0].outcome;
+        match field {
+            "subversion" => assert!(matches!(outcome, EndpointOutcome::Unrecognized { .. })),
+            "version" => assert!(matches!(
+                outcome,
+                EndpointOutcome::Identified {
+                    version: Observed::Unknown(_),
+                    ..
+                }
+            )),
+            "chain" => {
+                assert!(matches!(
+                    outcome,
+                    EndpointOutcome::Identified {
+                        version: Observed::Seen(_),
+                        ..
+                    }
+                ));
+                assert!(
+                    report
+                        .facts
+                        .iter()
+                        .any(|fact| matches!(fact.claim, Claim::Chain(Observed::Unknown(_))))
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
     // Each credentialed reply echoes the credential it was sent in every field
     // the scan reads; the credential-free services echo the others in theirs.
     let lnd_reply = format!(
@@ -267,7 +322,7 @@ fn echoed_credentials_never_reach_the_report() {
         macaroon.to_uppercase()
     );
     let cln_reply = format!(r#"{{"version":"{rune}","network":"{rune}"}}"#);
-    let Some(lnd) = LabFake::tls(
+    let lnd = LabFake::tls(
         routes(vec![
             (
                 "GET",
@@ -277,39 +332,34 @@ fn echoed_credentials_never_reach_the_report() {
             ("GET", "/v2/versioner/version", json_reply(&lnd_reply)),
         ]),
         &lab.lnd_cert,
-    ) else {
-        return;
-    };
-    let Some(cln) = LabFake::tls(
+    )
+    .expect("the LND fake needs a loopback socket");
+    let cln = LabFake::tls(
         routes(vec![("POST", "/v1/getinfo", json_reply(&cln_reply))]),
         &lab.cln_cert,
-    ) else {
-        return;
-    };
-    let Some(nutshell) = LabFake::plain(routes(vec![(
+    )
+    .expect("the CLN fake needs a loopback socket");
+    let nutshell = LabFake::plain(routes(vec![(
         "GET",
         "/v1/info",
         json_reply(&format!(r#"{{"version":"{rune}"}}"#)),
-    )])) else {
-        return;
-    };
-    let Some(strfry) = LabFake::plain(routes(vec![(
+    )]))
+    .expect("the Nutshell fake needs a loopback socket");
+    let strfry = LabFake::plain(routes(vec![(
         "GET",
         "/",
         json_reply(&format!(
             r#"{{"software":"{macaroon}","version":"{basic}"}}"#
         )),
-    )])) else {
-        return;
-    };
+    )]))
+    .expect("the strfry fake needs a loopback socket");
     lab.set(LND, lnd);
     lab.set(CLN, cln);
     lab.set(NUTSHELL, nutshell);
     lab.set(STRFRY, strfry);
     let (report, _) = lab.scan(&LAB, &lab.credentials());
 
-    // The echoes came back: LND and Core Lightning are identified with their
-    // versions unknown, the others are unrecognised.
+    // LND and Core Lightning keep their identities with versions unknown.
     for target in [LND, CLN] {
         let outcome = &report
             .endpoints
@@ -325,10 +375,14 @@ fn echoed_credentials_never_reach_the_report() {
             }
         ));
     }
+    assert_no_echo(&report, &lab.creds);
+}
+
+fn assert_no_echo(report: &ScanReport, creds: &TestCreds) {
     let json = to_ascii_json(&report.facts).unwrap();
     let debug = format!("{report:?}");
-    let mut forms = lab.creds.wire_forms();
-    forms.push(macaroon.to_uppercase());
+    let mut forms = creds.wire_forms();
+    forms.push(creds.macaroon_hex().to_uppercase());
     for form in &forms {
         assert!(
             !contains(json.as_bytes(), form.as_bytes()),
@@ -338,5 +392,11 @@ fn echoed_credentials_never_reach_the_report() {
             !contains(debug.as_bytes(), form.as_bytes()),
             "a credential reached the report"
         );
+        for refusal in &report.refusals {
+            assert!(
+                !contains(refusal.to_string().as_bytes(), form.as_bytes()),
+                "a credential reached an error"
+            );
+        }
     }
 }

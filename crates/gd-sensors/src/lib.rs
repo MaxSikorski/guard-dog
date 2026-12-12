@@ -2,6 +2,10 @@
 //! identifies each service before sending it any credential.
 
 mod base64;
+mod canary;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod identify;
 mod wire;
 

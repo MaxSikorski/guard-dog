@@ -1,6 +1,7 @@
 use crate::{
     base64,
     dial::{Deadline, DeadlineStream, Dial, is_lab_address},
+    table::{CREDENTIAL_ROUTES, CredentialKind},
     target::LabTarget,
     tls::{PinnedCert, TlsStream},
     wire::read_response,
@@ -78,7 +79,7 @@ pub enum Body {
     },
 }
 
-/// Optional credentials for a pinned request.
+/// Optional credentials for a request.
 pub enum Auth {
     /// No credential.
     None,
@@ -185,7 +186,8 @@ impl Request {
         self
     }
 
-    /// Attaches one credential. The client requires a TLS pin before sending it.
+    /// Attaches one credential. Only the reviewed lab Bitcoin Core RPCs
+    /// can carry Basic without a TLS pin.
     pub fn auth(mut self, auth: Auth) -> Self {
         self.auth = auth;
         self
@@ -491,7 +493,7 @@ impl Client {
         request: &Request,
         deadline: Deadline,
     ) -> Result<Response, CallError> {
-        if request.pin.is_none() && !matches!(request.auth, Auth::None) {
+        if request.pin.is_none() && !allowed_without_pin(target, request) {
             return Err(CallError::Tls);
         }
         let socket = self.connect(target, deadline)?;
@@ -504,6 +506,27 @@ impl Client {
         }?;
         deadline.remaining().map_err(|_| CallError::Timeout)?;
         Ok(response)
+    }
+}
+
+/// The lab's only credential permitted without a TLS pin is Basic on the
+/// reviewed Bitcoin Core route. Check the entire request before dialling.
+pub(crate) fn allowed_without_pin(target: LabTarget, request: &Request) -> bool {
+    match (
+        &request.auth,
+        request.method,
+        request.path.as_str(),
+        &request.body,
+    ) {
+        (Auth::None, ..) => true,
+        (Auth::Basic(_), Method::Post, "/", Body::JsonRpc { method }) => {
+            CREDENTIAL_ROUTES.iter().any(|route| {
+                route.credential == CredentialKind::BitcoindLogin
+                    && route.target == target
+                    && route.calls.contains(&("rpc", *method))
+            })
+        }
+        _ => false,
     }
 }
 
@@ -526,7 +549,118 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::lab::TestCreds;
     use crate::{dial::LoopbackDial, target::LabHost};
+
+    const CORE: LabTarget = LabTarget {
+        host: LabHost::Bitcoind,
+        port: 18443,
+    };
+
+    fn basic(request: Request) -> Request {
+        let test = TestCreds::new();
+        request.auth(Auth::Basic(
+            BasicAuth::new(test.user.as_bytes(), test.password.as_bytes()).unwrap(),
+        ))
+    }
+
+    // The empty dial table returns Connect on every dial. Only a refusal
+    // before connect can return Tls here.
+    fn unpinned(target: LabTarget, request: Request) -> CallError {
+        Client::new(Limits::LAB, Box::new(LoopbackDial::new()))
+            .call(&target, &request)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn unpinned_basic_allows_the_five_core_calls() {
+        for method in [
+            "getnetworkinfo",
+            "getblockchaininfo",
+            "getblockcount",
+            "getbestblockhash",
+            "uptime",
+        ] {
+            assert_eq!(
+                unpinned(CORE, basic(Request::json_rpc(method).unwrap())),
+                CallError::Connect
+            );
+        }
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_other_hosts() {
+        for host in LabHost::ALL.into_iter().filter(|host| *host != CORE.host) {
+            let request = basic(Request::json_rpc("getnetworkinfo").unwrap());
+            assert_eq!(
+                unpinned(LabTarget { host, ..CORE }, request),
+                CallError::Tls
+            );
+        }
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_other_ports() {
+        let request = basic(Request::json_rpc("getnetworkinfo").unwrap());
+        assert_eq!(
+            unpinned(
+                LabTarget {
+                    port: 18444,
+                    ..CORE
+                },
+                request
+            ),
+            CallError::Tls
+        );
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_other_http_methods() {
+        let mut request = basic(Request::json_rpc("getnetworkinfo").unwrap());
+        request.method = Method::Get;
+        assert_eq!(unpinned(CORE, request), CallError::Tls);
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_other_paths() {
+        let mut request = basic(Request::json_rpc("getnetworkinfo").unwrap());
+        request.path = "/other".to_owned();
+        assert_eq!(unpinned(CORE, request), CallError::Tls);
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_other_bodies() {
+        for body in [Body::None, Body::EmptyObject] {
+            let request = basic(Request::new(Method::Post, "/", body).unwrap());
+            assert_eq!(unpinned(CORE, request), CallError::Tls);
+        }
+    }
+
+    #[test]
+    fn unpinned_basic_refuses_unlisted_rpc_methods() {
+        let request = basic(Request::json_rpc("unlisted").unwrap());
+        assert_eq!(unpinned(CORE, request), CallError::Tls);
+    }
+
+    #[test]
+    fn unpinned_core_rpc_refuses_macaroon() {
+        let test = TestCreds::new();
+        let request = Request::json_rpc("getnetworkinfo")
+            .unwrap()
+            .auth(Auth::Macaroon(
+                HeaderSecret::new(test.macaroon_hex().as_bytes()).unwrap(),
+            ));
+        assert_eq!(unpinned(CORE, request), CallError::Tls);
+    }
+
+    #[test]
+    fn unpinned_core_rpc_refuses_rune() {
+        let test = TestCreds::new();
+        let request = Request::json_rpc("getnetworkinfo")
+            .unwrap()
+            .auth(Auth::Rune(HeaderSecret::new(test.rune.as_bytes()).unwrap()));
+        assert_eq!(unpinned(CORE, request), CallError::Tls);
+    }
 
     #[test]
     fn exhausted_endpoint_refuses_calls_and_handshakes() {

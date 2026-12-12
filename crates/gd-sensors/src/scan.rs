@@ -4,17 +4,19 @@
 //! Every target yields at least one fact, and an endpoint that is not
 //! identified names every product it might be.
 
-use crate::creds::{CredentialRefusal, SensorCredentials};
+use crate::canary;
+use crate::creds::{CredentialRefusal, SensorCredentials, routed};
 use crate::http::{Auth, Client};
 use crate::identify::{
-    Gate, GateDecision, Gated, ReplyFailure, credentialed_document, field, is_one_request,
-    needs_pin, version_request,
+    Gate, GateDecision, Gated, ReplyFailure, credentialed_document, cross_check, field,
+    is_one_request, needs_pin, rpc_document, version_request,
 };
 use crate::table::{self, CredentialKind, LAB_TARGETS, SENSOR_TABLE, SensorRow};
 use crate::target::LabTarget;
 use gd_core::catalog::{
-    CallKind, Catalog, EndpointKey, Entry, HttpMethod, ReplyMatch, VersionMatch,
+    CallKind, Catalog, EndpointKey, Entry, HttpMethod, ProbeKind, ReplyMatch, VersionMatch,
 };
+use gd_core::privilege::bitcoind::BitcoindRefusal;
 use gd_core::{
     Area, Backend, BlindSpotKind, CallId, CatalogId, Chain, Claim, Evidence, Fact, HintId,
     InstanceName, InstanceRef, Observed, OutsideText, PlainVersion, RunsAs, SensorId, ServiceState,
@@ -29,6 +31,7 @@ const NO_DOCKER_PROXY: &str = "no-docker-proxy-in-lab";
 const REPLY_ONLY: &str = "identified-by-reply-only";
 const TWO_PRODUCTS: &str = "two-products-one-endpoint";
 const REPLY_TOO_BIG: &str = "reply-too-big";
+const VERSION_DISAGREEMENT: &str = "version-fields-disagree";
 const NOT_RECORDED: &str = "unidentified-service-not-recorded";
 
 /// Why an endpoint was not identified.
@@ -50,7 +53,7 @@ pub enum Unidentified {
     /// The endpoint gated as a product whose credential was not given, or is
     /// not for this endpoint, so it was not confirmed.
     NoCredential,
-    /// The login was refused before it was used.
+    /// The online privilege check refused the login.
     Refused,
     /// No product Guard Dog checks has its version endpoint on this port, so
     /// nothing was sent.
@@ -76,6 +79,19 @@ impl Unidentified {
     }
 }
 
+/// Only these fixed classes may enter a refusal label, even if the
+/// privilege module adds a refusal with details in the future.
+fn refusal_class(reason: &BitcoindRefusal) -> &'static str {
+    match reason {
+        BitcoindRefusal::CookieLogin => "CookieLogin",
+        BitcoindRefusal::CannotReadWhatItNeeds => "CannotReadWhatItNeeds",
+        BitcoindRefusal::TooWide => "TooWide",
+        BitcoindRefusal::WrongPassword => "WrongPassword",
+        BitcoindRefusal::CouldNotProve => "CouldNotProve",
+        _ => "Other",
+    }
+}
+
 /// What one endpoint turned out to be.
 #[derive(Clone, Debug)]
 pub enum EndpointOutcome {
@@ -93,7 +109,7 @@ pub enum EndpointOutcome {
         /// Why it was not identified.
         why: Unidentified,
     },
-    /// The product's login was refused before it was used.
+    /// The privilege check stopped the scan of this product.
     Refused {
         /// The product.
         product: CatalogId,
@@ -186,14 +202,15 @@ impl<'c> Entries<'c> {
 enum Step {
     Identified(Identity),
     Unrecognized(Unidentified),
+    Refused(CatalogId, BitcoindRefusal),
 }
 
 struct Identity {
     product: CatalogId,
     row: SensorRow,
     version: Observed<PlainVersion>,
-    /// The version field, kept only when it was read as a version or came
-    /// with no credential.
+    /// The public version field, or only a validated token for a
+    /// credentialed call.
     raw: Option<Untrusted<String>>,
     chain: Option<Observed<Chain>>,
     notes: Vec<(BlindSpotKind, &'static str)>,
@@ -203,8 +220,40 @@ fn unknown<T>(reason: UnknownReason) -> Observed<T> {
     Observed::Unknown(Unknown::new(reason))
 }
 
-fn version_seen(token: &str) -> Observed<PlainVersion> {
-    PlainVersion::parse(token).map_or_else(|_| unknown(UnknownReason::Unparsable), Observed::Seen)
+impl Identity {
+    fn new(product: CatalogId, row: SensorRow) -> Self {
+        Self {
+            product,
+            row,
+            version: unknown(UnknownReason::NotChecked),
+            raw: None,
+            chain: None,
+            notes: Vec::new(),
+        }
+    }
+
+    fn read_version(&mut self, matched: Option<VersionMatch>, document: &Value) {
+        let Some(token) = matched
+            .as_ref()
+            .and_then(VersionMatch::read)
+            .and_then(|token| PlainVersion::parse(token).ok())
+        else {
+            self.version = unknown(UnknownReason::Unparsable);
+            return;
+        };
+        if let Err(reason) = cross_check(self.row.credential, token.as_str(), document) {
+            self.version = unknown(reason);
+            if reason == UnknownReason::Conflict {
+                self.notes
+                    .push((BlindSpotKind::MethodsDisagree, VERSION_DISAGREEMENT));
+            }
+            return;
+        }
+        if self.row.credential != CredentialKind::None {
+            self.raw = Some(Untrusted::new(token.as_str().to_owned()));
+        }
+        self.version = Observed::Seen(token);
+    }
 }
 
 fn reply_unknown(failure: ReplyFailure) -> UnknownReason {
@@ -240,6 +289,7 @@ struct Walk<'s> {
     observed_at: Timestamp,
     facts: Vec<Fact>,
     endpoints: Vec<EndpointReport>,
+    refusals: Vec<CredentialRefusal>,
 }
 
 impl<'s> Walk<'s> {
@@ -256,6 +306,7 @@ impl<'s> Walk<'s> {
             observed_at,
             facts: Vec::new(),
             endpoints: Vec::new(),
+            refusals: Vec::new(),
         }
     }
 
@@ -288,7 +339,7 @@ impl<'s> Walk<'s> {
         ScanReport {
             facts: self.facts,
             endpoints: self.endpoints,
-            refusals: Vec::new(),
+            refusals: self.refusals,
             incomplete,
         }
     }
@@ -402,37 +453,7 @@ impl<'s> Walk<'s> {
             return Step::Unrecognized(Unidentified::Unreadable);
         };
         if is_one_request(entry) {
-            if row.credential != CredentialKind::None {
-                // Bitcoin Core: identity needs the login's own reply, and the
-                // login waits for its canaries (the next stage).
-                return Step::Unrecognized(Unidentified::NoCredential);
-            }
-            let (Some(response), Some(apart)) =
-                (gate.version_reply(gated), gate.apart_replies(gated))
-            else {
-                return Step::Unrecognized(Unidentified::Unreadable);
-            };
-            let (identity, version) = entry.identify_and_read_reply(key, &apart, &response.body);
-            match identity {
-                ReplyMatch::Read(_) => {}
-                ReplyMatch::NoMatch => return Step::Unrecognized(Unidentified::NoMatch),
-                ReplyMatch::Unreadable(_) => return Step::Unrecognized(Unidentified::Unreadable),
-            }
-            let version = match version {
-                Some(VersionMatch::Read(token)) => version_seen(&token),
-                Some(VersionMatch::Unreadable(_)) | None => unknown(UnknownReason::Unparsable),
-            };
-            let raw = crate::json::parse_bounded(&response.body)
-                .ok()
-                .and_then(|document| field(&document, entry.version_call().call().field()));
-            return Step::Identified(Identity {
-                product,
-                row,
-                version,
-                raw,
-                chain: None,
-                notes: Vec::new(),
-            });
+            return self.one_request(key, gate, gated, product);
         }
         // Several requests: identity from the gate replies alone, before any
         // credential, then the version call on the same endpoint key.
@@ -455,19 +476,14 @@ impl<'s> Walk<'s> {
         let (form, descriptor) = call.descriptor();
         let auth = match row.credential {
             CredentialKind::None => Auth::None,
+            // A changed catalog must never send a login around its canaries.
+            CredentialKind::BitcoindLogin => return Step::Unrecognized(Unidentified::NoCredential),
             _ => match self.creds.auth_for(gated, (form, descriptor.as_str())) {
                 Some(auth) => auth,
                 None => return Step::Unrecognized(Unidentified::NoCredential),
             },
         };
-        let mut identity = Identity {
-            product,
-            row,
-            version: unknown(UnknownReason::NotChecked),
-            raw: None,
-            chain: None,
-            notes: Vec::new(),
-        };
+        let mut identity = Identity::new(product, row);
         let Some(mut request) = version_request(call) else {
             return Step::Identified(identity);
         };
@@ -498,21 +514,88 @@ impl<'s> Walk<'s> {
             }
         };
         let raw = field(&document, entry.version_call().call().field());
-        identity.version = match &raw {
-            Some(raw) => match proof.read_version(key, raw) {
-                VersionMatch::Read(token) => version_seen(&token),
-                VersionMatch::Unreadable(_) => unknown(UnknownReason::Unparsable),
-            },
-            None => unknown(UnknownReason::Unparsable),
-        };
-        // From a credentialed reply only a value read as a version is kept.
-        if matches!(identity.version, Observed::Seen(_)) || row.credential == CredentialKind::None {
+        identity.read_version(
+            raw.as_ref().map(|value| proof.read_version(key, value)),
+            &document,
+        );
+        if row.credential == CredentialKind::None {
             identity.raw = raw;
         }
         if let Some(chain) = table::chain_call(entry.id())
             && (chain.form, chain.descriptor) == (form, descriptor.as_str())
         {
             identity.chain = Some(chain_of(&document, chain));
+        }
+        Step::Identified(identity)
+    }
+
+    /// Identity and version come from one document. For Core the challenge
+    /// was answered separately and the privilege check supplies the document.
+    fn one_request(
+        &mut self,
+        key: &EndpointKey,
+        gate: &Gate<'_>,
+        gated: &Gated<'_>,
+        product: CatalogId,
+    ) -> Step {
+        let entry = gated.entry();
+        let row = gated.row();
+        let Some(apart) = gate.apart_replies(gated) else {
+            return Step::Unrecognized(Unidentified::Unreadable);
+        };
+        let cached = match row.credential {
+            CredentialKind::None => None,
+            CredentialKind::BitcoindLogin => {
+                let Some(user) = self.creds.bitcoind_user() else {
+                    return Step::Unrecognized(Unidentified::NoCredential);
+                };
+                if entry.id() != "bitcoin-core"
+                    || !entry
+                        .gate_probes()
+                        .iter()
+                        .any(|p| p.kind() == ProbeKind::RpcChallenge)
+                    || !routed(gated, ("rpc", "getnetworkinfo"))
+                {
+                    return Step::Unrecognized(Unidentified::NoCredential);
+                }
+                match canary::check(user, self.client, self.creds, gated) {
+                    Ok(replies) => Some(replies),
+                    Err(reason) => return Step::Refused(product, reason),
+                }
+            }
+            _ => return Step::Unrecognized(Unidentified::NoCredential),
+        };
+        let (response, document) = match &cached {
+            Some((network, _)) => (network, rpc_document(network)),
+            None => {
+                let Some(reply) = gate.version_reply(gated) else {
+                    return Step::Unrecognized(Unidentified::Unreadable);
+                };
+                (reply, crate::json::parse_bounded(&reply.body).ok())
+            }
+        };
+        let Some(document) = document else {
+            return Step::Unrecognized(Unidentified::Unreadable);
+        };
+        let (proof, version) = entry.identify_and_read_reply(key, &apart, &response.body);
+        match proof {
+            ReplyMatch::Read(_) => {}
+            ReplyMatch::NoMatch => return Step::Unrecognized(Unidentified::NoMatch),
+            ReplyMatch::Unreadable(_) => return Step::Unrecognized(Unidentified::Unreadable),
+        }
+        let mut identity = Identity::new(product, row);
+        identity.read_version(version, &document);
+        if let Some((_, blockchain)) = cached {
+            identity.chain = Some(
+                rpc_document(&blockchain)
+                    .zip(table::chain_call(entry.id()))
+                    .map_or_else(
+                        || unknown(UnknownReason::Unparsable),
+                        |(doc, call)| chain_of(&doc, call),
+                    ),
+            );
+        } else {
+            identity.raw = field(&document, entry.version_call().call().field());
         }
         Step::Identified(identity)
     }
@@ -524,16 +607,35 @@ impl<'s> Walk<'s> {
         gate: &Gate<'_>,
         step: Step,
     ) {
-        let why = match step {
+        let (why, refusal) = match step {
             Step::Identified(identity) => match self.record_identified(target, identity) {
                 Ok(()) => return,
-                Err(why) => why,
+                Err(why) => (why, None),
             },
-            Step::Unrecognized(why) => why,
+            Step::Unrecognized(why) => (why, None),
+            Step::Refused(product, reason) => (Unidentified::Refused, Some((product, reason))),
         };
-        let version_label = gate
-            .version_label()
-            .and_then(|label| self.outside(&label).map(OutsideText::new));
+        let (outcome, version_label, source_label) = if let Some((product, reason)) = refusal {
+            let label = format!("{}: {}", why.source_label(), refusal_class(&reason));
+            self.refusals.push(CredentialRefusal::Bitcoind(reason));
+            (
+                EndpointOutcome::Refused { product },
+                None,
+                OutsideText::new(&label),
+            )
+        } else {
+            let label = gate
+                .version_label()
+                .and_then(|label| self.outside(&label).map(OutsideText::new));
+            (
+                EndpointOutcome::Unrecognized {
+                    candidates: candidates.clone(),
+                    why,
+                },
+                label,
+                OutsideText::new(why.source_label()),
+            )
+        };
         let evidence = gate
             .evidence()
             .iter()
@@ -543,9 +645,9 @@ impl<'s> Walk<'s> {
             Subject::Setup,
             Claim::Unrecognized {
                 runs_as: endpoint(target),
-                candidates: candidates.clone(),
+                candidates,
                 version_label,
-                source_label: Some(OutsideText::new(why.source_label())),
+                source_label: Some(source_label),
             },
             SensorId::EndpointProbe,
             evidence,
@@ -559,10 +661,7 @@ impl<'s> Walk<'s> {
                 TWO_PRODUCTS,
             );
         }
-        self.endpoints.push(EndpointReport {
-            target,
-            outcome: EndpointOutcome::Unrecognized { candidates, why },
-        });
+        self.endpoints.push(EndpointReport { target, outcome });
     }
 
     /// The facts of an identified endpoint: the service, its chain and any
@@ -598,12 +697,16 @@ impl<'s> Walk<'s> {
         );
         if let Some(chain) = identity.chain {
             // Only a listed chain name is kept from the reply.
+            let chain_id = match identity.row.credential {
+                CredentialKind::BitcoindLogin => "bitcoind-getblockchaininfo",
+                _ => identity.row.version_call_id,
+            };
             let evidence = match (&chain, table::chain_call(identity.product.as_str())) {
                 (Observed::Seen(seen), Some(call)) => call
                     .values
                     .iter()
                     .find(|(_, listed)| listed == seen)
-                    .zip(CallId::parse(identity.row.version_call_id).ok())
+                    .zip(CallId::parse(chain_id).ok())
                     .map(|((name, _), id)| Evidence::new(id, name))
                     .into_iter()
                     .collect(),
@@ -644,6 +747,7 @@ mod tests {
             REPLY_ONLY,
             TWO_PRODUCTS,
             REPLY_TOO_BIG,
+            VERSION_DISAGREEMENT,
             NOT_RECORDED,
         ] {
             assert!(HintId::parse(hint).is_ok(), "{hint}");

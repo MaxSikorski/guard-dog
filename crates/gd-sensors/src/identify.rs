@@ -9,8 +9,8 @@ use crate::scan::Unidentified;
 use crate::table::{self, CANARY_CALLS, CredentialKind, SensorRow};
 use crate::target::LabTarget;
 use crate::tls::PinnedCert;
-use gd_core::Untrusted;
 use gd_core::catalog::{self, Call, CallKind, Entry, HttpMethod, Probe, ProbeKind, ReplyMatch};
+use gd_core::{UnknownReason, Untrusted};
 use serde_json::Value;
 
 /// The JSON-RPC methods the scan may call: the two a narrow login reads, then
@@ -123,6 +123,99 @@ fn gate_document(response: &Response) -> Option<Value> {
         return None;
     }
     parse_bounded(&response.body).ok()
+}
+
+/// The lab's JSON-RPC replies need an explicit null error and an object
+/// result. The general catalog reader also accepts an omitted error.
+pub(crate) fn rpc_document(response: &Response) -> Option<Value> {
+    let document = gate_document(response)?;
+    (document.get("error")?.is_null() && document.get("result")?.is_object()).then_some(document)
+}
+
+/// Compare the validated version token with the other field in the same
+/// document. Malformed fields and two readable but different versions have
+/// different outcomes.
+pub(crate) fn cross_check(
+    kind: CredentialKind,
+    token: &str,
+    document: &Value,
+) -> Result<(), UnknownReason> {
+    use UnknownReason::{Conflict, Unparsable};
+    let agrees = match kind {
+        CredentialKind::BitcoindLogin => {
+            let n = document
+                .get("result")
+                .and_then(|result| result.get("version"))
+                .and_then(Value::as_u64)
+                .filter(|n| (1..10_000_000).contains(n))
+                .ok_or(Unparsable)?;
+            core_version(n) == token
+        }
+        CredentialKind::LndMacaroon => {
+            if document.get("commit").is_none() {
+                return Ok(());
+            }
+            let commit = field(document, "commit").ok_or(Unparsable)?;
+            // expose_untrusted: match the fixed LND tag or hash grammar in
+            // memory. No part of the commit becomes evidence or an error.
+            let commit = commit.expose_untrusted();
+            if commit.is_empty() || lower_hash(commit) {
+                return Ok(());
+            }
+            lnd_tag(commit).ok_or(Unparsable)? == token
+        }
+        CredentialKind::ClnRune | CredentialKind::None => return Ok(()),
+    };
+    if agrees { Ok(()) } else { Err(Conflict) }
+}
+
+fn core_version(n: u64) -> String {
+    if n < 220_000 {
+        // Before 22 the major is necessarily zero and the last two
+        // digits are the build number.
+        return format!("0.{}.{}", n / 10_000, n / 100 % 100);
+    }
+    let (major, minor, patch) = (n / 10_000, n / 100 % 100, n % 100);
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
+}
+
+fn lower_hash(text: &str) -> bool {
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decimal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// vX.Y.Z-beta[.rcN][-N-gHASH][-dirty]. Compare digits as text, including
+/// any leading zeroes. No outside number needs to fit a machine integer.
+fn lnd_tag(commit: &str) -> Option<&str> {
+    let text = commit.strip_prefix('v')?;
+    let text = text.strip_suffix("-dirty").unwrap_or(text);
+    let tag = if let Some((prefix, hash)) = text.split_once("-g") {
+        let (tag, distance) = prefix.rsplit_once('-')?;
+        if !decimal(distance) || !lower_hash(hash) {
+            return None;
+        }
+        tag
+    } else {
+        text
+    };
+    let beta = match tag.split_once(".rc") {
+        Some((beta, rc)) if decimal(rc) => beta,
+        Some(_) => return None,
+        None => tag,
+    };
+    let mut parts = beta.strip_suffix("-beta")?.split('.');
+    (decimal(parts.next()?)
+        && decimal(parts.next()?)
+        && decimal(parts.next()?)
+        && parts.next().is_none())
+    .then_some(tag)
 }
 
 /// Why a credentialed reply gave no document.
@@ -494,6 +587,14 @@ fn entry_result(probes: &[&Probe], answers: &[Answer]) -> GateResult {
         .zip(answers)
         .map(|(probe, answer)| match answer {
             Answer::Field(text) | Answer::Marker(text) => match probe.matches(text) {
+                // expose_untrusted: even a changed catalog cannot broaden the
+                // lab login's challenge. Compare only to the fixed realm.
+                ReplyMatch::Read(())
+                    if probe.kind() == ProbeKind::RpcChallenge
+                        && text.expose_untrusted() != r#"Basic realm="jsonrpc""# =>
+                {
+                    Got::NoMatch
+                }
                 ReplyMatch::Read(()) => Got::Read,
                 ReplyMatch::NoMatch => Got::NoMatch,
                 ReplyMatch::Unreadable(_) => Got::Unreadable,
@@ -677,6 +778,121 @@ impl<'e> Gate<'e> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_challenge_cannot_be_relaxed_by_the_catalog() {
+        let text = catalog::embedded_files()
+            .iter()
+            .find(|(id, _)| *id == "bitcoin-core")
+            .unwrap()
+            .1;
+        let changed = text.replace(r#"^Basic realm="jsonrpc"$"#, r#"^Basic realm="other"$"#);
+        let entry = catalog::load("bitcoin-core", &changed).unwrap();
+        let probes = entry.gate_probes();
+        let other = Untrusted::new(r#"Basic realm="other""#.to_owned());
+        assert!(matches!(probes[0].matches(&other), ReplyMatch::Read(())));
+        assert_eq!(
+            entry_result(&probes, &[Answer::Field(other)]),
+            GateResult::NoMatch
+        );
+    }
+
+    #[test]
+    fn core_version_int_rule() {
+        let check = |number: Value, token| {
+            cross_check(
+                CredentialKind::BitcoindLogin,
+                token,
+                &serde_json::json!({"result": {"version": number}}),
+            )
+        };
+        for (number, token) in [
+            (320100, "32.1"),
+            (280100, "28.1"),
+            (220000, "22.0"),
+            (320101, "32.1.1"),
+            (210100, "0.21.1"),
+            (179900, "0.17.99"),
+            (219999, "0.21.99"),
+            (9_999_999, "999.99.99"),
+        ] {
+            assert_eq!(check(number.into(), token), Ok(()));
+            assert_eq!(check(number.into(), "1.0"), Err(UnknownReason::Conflict));
+        }
+        for invalid in [
+            Value::Null,
+            (-1).into(),
+            0.into(),
+            10_000_000.into(),
+            320100.0.into(),
+            "320100".into(),
+            true.into(),
+        ] {
+            assert_eq!(check(invalid, "32.1"), Err(UnknownReason::Unparsable));
+        }
+        assert_eq!(
+            cross_check(
+                CredentialKind::BitcoindLogin,
+                "32.1",
+                &serde_json::json!({"result":{}})
+            ),
+            Err(UnknownReason::Unparsable)
+        );
+    }
+
+    #[test]
+    fn lnd_commit_rule() {
+        let check = |commit: Value| {
+            cross_check(
+                CredentialKind::LndMacaroon,
+                "0.21.6-beta.rc1",
+                &serde_json::json!({"commit": commit}),
+            )
+        };
+        assert_eq!(
+            cross_check(
+                CredentialKind::LndMacaroon,
+                "0.21.6-beta.rc1",
+                &serde_json::json!({})
+            ),
+            Ok(())
+        );
+        for commit in [
+            "",
+            "abcdef0",
+            "0123456789abcdef0123456789abcdef01234567",
+            "v0.21.6-beta.rc1",
+            "v0.21.6-beta.rc1-dirty",
+            "v0.21.6-beta.rc1-10-g123abcd",
+            "v0.21.6-beta.rc1-0-g0123456789abcdef0123456789abcdef01234567-dirty",
+        ] {
+            assert_eq!(check(commit.into()), Ok(()));
+        }
+        for commit in ["v0.21.6-beta", "v0.21.6-beta.rc2-4-g123abcd-dirty"] {
+            assert_eq!(check(commit.into()), Err(UnknownReason::Conflict));
+        }
+        for commit in [
+            "123456",
+            "0123456789abcdef0123456789abcdef012345678",
+            "ABCDEF0",
+            "abcdefg",
+            "0.21.6-beta.rc1",
+            "v.21.6-beta",
+            "v0.21.-beta",
+            "v0.21.6-beta.rc",
+            "v0.21.6-beta.rc1--g123abcd",
+            "v0.21.6-beta.rc1-1-gabcdef",
+            "v0.21.6-beta.rc1-1-gABCDEF0",
+            "v0.21.6-beta.rc1-dirty-dirty",
+            "v0.21.6-beta.rc1\n",
+            "v0.21.6-beta.rc１",
+        ] {
+            assert_eq!(check(commit.into()), Err(UnknownReason::Unparsable));
+        }
+        for invalid in [Value::Null, 7.into(), false.into()] {
+            assert_eq!(check(invalid), Err(UnknownReason::Unparsable));
+        }
+    }
 
     #[test]
     fn decide_gate_two_matches_are_ambiguous() {

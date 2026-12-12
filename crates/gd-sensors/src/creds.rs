@@ -70,22 +70,20 @@ impl SensorCredentials {
         }
     }
 
+    /// The validated RPC user, borrowed only for the privilege check.
+    pub(crate) fn bitcoind_user(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bitcoind.as_ref()?.user).ok()
+    }
+
     /// The header for the gated entry's credential on `call`, as (form,
     /// descriptor). `None` unless the target and the call are that credential's
     /// reviewed route and the credential was given. Checked before any request
     /// bytes exist.
     pub(crate) fn auth_for(&self, gated: &Gated<'_>, call: (&str, &str)) -> Option<Auth> {
-        let row = gated.row();
-        if gated.entry().id() != row.catalog_id {
+        if !routed(gated, call) {
             return None;
         }
-        let route = CREDENTIAL_ROUTES
-            .iter()
-            .find(|route| route.credential == row.credential)?;
-        if route.target != gated.target() || !route.calls.contains(&call) {
-            return None;
-        }
-        match row.credential {
+        match gated.row().credential {
             CredentialKind::None => None,
             CredentialKind::BitcoindLogin => {
                 let login = self.bitcoind.as_ref()?;
@@ -132,6 +130,16 @@ impl SensorCredentials {
             .as_ref()
             .is_some_and(|access| contains(bytes, &access.rune))
     }
+}
+
+/// Check the route without building or copying a credential.
+pub(crate) fn routed(gated: &Gated<'_>, call: (&str, &str)) -> bool {
+    let row = gated.row();
+    gated.entry().id() == row.catalog_id
+        && CREDENTIAL_ROUTES
+            .iter()
+            .find(|route| route.credential == row.credential)
+            .is_some_and(|route| route.target == gated.target() && route.calls.contains(&call))
 }
 
 impl fmt::Debug for SensorCredentials {

@@ -1,7 +1,5 @@
 //! Identification before any credential, each credential on its one route,
-//! and the facts the lab scan emits (N2b). Bitcoin Core's login, canaries and
-//! version come in the next stage: until then its endpoint gates and stays
-//! unrecognised, never absent.
+//! and the facts the lab scan emits (N2b).
 
 #![allow(
     clippy::expect_used,
@@ -14,16 +12,17 @@ mod common;
 
 use common::lab::{
     Answer, BITCOIND, CLN, FakeLab, LAB, LND, LabFake, NUTSHELL, PRODUCTS, Recording, STRFRY, Seen,
-    TIME, catalog, cert, cln_handler, contains, credential_header, http_reply, json_reply,
-    lnd_handler, recorded,
+    TIME, bitcoind_handler, catalog, cert, cln_handler, contains, credential_header, http_reply,
+    json_reply, lnd_handler, recorded, status_reply,
 };
 use gd_core::catalog::{self, READ_ONLY_CALLS};
+use gd_core::privilege::bitcoind::BitcoindRefusal;
 use gd_core::{
     Area, Backend, BlindSpotKind, CallId, CatalogId, Chain, Claim, Method, Observed, RunsAs,
     SensorId, ServiceState, SetupId, Subject, Timestamp, setup_view,
 };
-use gd_sensors::creds::SensorCredentials;
-use gd_sensors::http::AuthKind;
+use gd_sensors::creds::{CredentialRefusal, SensorCredentials};
+use gd_sensors::http::{AuthKind, Method as HttpMethod};
 use gd_sensors::scan::{EndpointOutcome, ScanReport, Unidentified, scan, scan_with_entries};
 use gd_sensors::table::{
     CANARY_CALLS, CHAIN_CALLS, CREDENTIAL_ROUTES, CredentialKind, LAB_TARGETS, SENSOR_TABLE,
@@ -33,6 +32,27 @@ use gd_sensors::target::{LabHost, LabTarget};
 use std::sync::Arc;
 
 const CURRENT: Recording = Recording::Current;
+
+fn fake_lab() -> FakeLab {
+    FakeLab::recorded(CURRENT).expect("the lab needs loopback sockets")
+}
+
+/// Override just one authenticated RPC. The initial challenge always comes
+/// from the recorded handler.
+fn refusing_lab(method: &'static str, status: u16) -> FakeLab {
+    let mut lab = fake_lab();
+    let normal = bitcoind_handler(CURRENT, &lab.creds);
+    let fake = LabFake::plain(Arc::new(move |seen| {
+        if seen.header("Authorization").is_some() && seen.rpc_method().as_deref() == Some(method) {
+            Answer::Bytes(status_reply(status))
+        } else {
+            normal(seen)
+        }
+    }))
+    .expect("the Core fake needs a loopback socket");
+    lab.set(BITCOIND, fake);
+    lab
+}
 
 fn id(text: &str) -> CatalogId {
     CatalogId::parse(text).unwrap()
@@ -99,11 +119,24 @@ fn assert_routed(lab: &FakeLab) -> usize {
     for (target, fake) in &lab.fakes {
         for (index, request) in fake.requests().iter().enumerate() {
             let header = credential_header(request);
+            let headers = request
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    ["Authorization", "Grpc-Metadata-macaroon", "Rune"]
+                        .iter()
+                        .any(|key| name.eq_ignore_ascii_case(key))
+                })
+                .count();
+            assert_eq!(headers, usize::from(header.is_some()));
             match header {
                 None => {}
                 Some((AuthKind::Basic, value)) => {
                     assert!(
-                        *target == BITCOIND && index > 0,
+                        *target == BITCOIND
+                            && index > 0
+                            && request.method == "POST"
+                            && request.path == "/",
                         "a login went to {target:?}"
                     );
                     assert!(value == basic, "another login reached {target:?}");
@@ -128,16 +161,92 @@ fn assert_routed(lab: &FakeLab) -> usize {
             }
             credentialed += usize::from(header.is_some());
             for form in lab.creds.wire_forms() {
-                if contains(&request.bytes, form.as_bytes()) {
-                    assert!(
-                        header.is_some_and(|(_, value)| value.ends_with(form.as_str())),
-                        "a credential travelled outside its header to {target:?}"
-                    );
-                }
+                let copies = request
+                    .bytes
+                    .windows(form.len())
+                    .filter(|window| *window == form.as_bytes())
+                    .count();
+                let in_header = header.is_some_and(|(_, value)| value.ends_with(form.as_str()));
+                assert_eq!(
+                    copies,
+                    usize::from(in_header),
+                    "a credential travelled outside its header to {target:?}"
+                );
             }
         }
     }
     credentialed
+}
+
+#[test]
+fn scan_order_is_gate_then_canary_then_version() {
+    use AuthKind::{Basic, Macaroon, Rune};
+    use HttpMethod::{Get, Post};
+
+    let lab = fake_lab();
+    let (report, client) = lab.scan(&LAB, &lab.credentials());
+    let calls: Vec<_> = client
+        .log()
+        .iter()
+        .map(|call| {
+            assert_eq!(call.pinned, matches!(call.target, LND | CLN));
+            (
+                call.target,
+                call.method,
+                call.path.as_str(),
+                call.rpc_method,
+                call.auth,
+                call.outcome,
+            )
+        })
+        .collect();
+    // Both Core reads must come from the privilege check. No fresh version
+    // or chain request is allowed before or after those five calls.
+    assert_eq!(
+        calls,
+        [
+            (
+                BITCOIND,
+                Post,
+                "/",
+                Some("getnetworkinfo"),
+                AuthKind::None,
+                Ok(401)
+            ),
+            (BITCOIND, Post, "/", Some("getnetworkinfo"), Basic, Ok(200)),
+            (
+                BITCOIND,
+                Post,
+                "/",
+                Some("getblockchaininfo"),
+                Basic,
+                Ok(200)
+            ),
+            (BITCOIND, Post, "/", Some("getblockcount"), Basic, Ok(403)),
+            (
+                BITCOIND,
+                Post,
+                "/",
+                Some("getbestblockhash"),
+                Basic,
+                Ok(403)
+            ),
+            (BITCOIND, Post, "/", Some("uptime"), Basic, Ok(403)),
+            (LND, Get, "/v1/state", None, AuthKind::None, Ok(200)),
+            (LND, Get, "/v2/versioner/version", None, Macaroon, Ok(200)),
+            (CLN, Get, "", None, AuthKind::None, Ok(0)),
+            (CLN, Post, "/v1/getinfo", None, Rune, Ok(201)),
+            (NUTSHELL, Get, "/v1/info", None, AuthKind::None, Ok(200)),
+            (STRFRY, Get, "/", None, AuthKind::None, Ok(200)),
+        ]
+    );
+    assert!(!report.incomplete);
+    assert!(report.refusals.is_empty());
+    assert!(
+        matches!(outcome(&report, BITCOIND), EndpointOutcome::Identified {
+        product, version: Observed::Seen(version),
+    } if product.as_str() == "bitcoin-core" && version.as_str() == "32.1")
+    );
 }
 
 #[test]
@@ -211,9 +320,7 @@ fn sensor_table_matches_catalog() {
 
 #[test]
 fn credential_goes_only_to_its_identified_endpoint() {
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let lab = fake_lab();
     let (mut client, creds, targets) = lab.parts();
     let report = scan(
         &targets,
@@ -223,9 +330,13 @@ fn credential_goes_only_to_its_identified_endpoint() {
         Backend::Fake,
         TIME,
     );
-    // The macaroon went once to LND's version call and the rune once to Core
-    // Lightning's; nothing else carried a credential.
-    assert_eq!(assert_routed(&lab), 2);
+    // Five authenticated RPCs after the challenge, one macaroon and one rune.
+    assert_eq!(assert_routed(&lab), 7);
+    assert_eq!(lab.requests(BITCOIND).len(), 6);
+    assert!(
+        matches!(outcome(&report, BITCOIND), EndpointOutcome::Identified { product, .. }
+        if product.as_str() == "bitcoin-core")
+    );
     for target in [NUTSHELL, STRFRY] {
         assert!(!lab.requests(target).is_empty());
         assert!(
@@ -235,26 +346,17 @@ fn credential_goes_only_to_its_identified_endpoint() {
         );
     }
     for record in client.log() {
-        if record.auth != AuthKind::None {
-            assert!(
-                record.pinned && matches!(record.target, LND | CLN),
-                "{record:?}"
-            );
+        match record.auth {
+            AuthKind::Basic => assert_eq!(record.target, BITCOIND),
+            AuthKind::Macaroon => assert!(record.pinned && record.target == LND),
+            AuthKind::Rune => assert!(record.pinned && record.target == CLN),
+            AuthKind::None => {}
         }
     }
-    // Bitcoin Core gated, but its login waits for the canaries (next stage):
-    // only the 401 challenge was sent.
-    assert_eq!(
-        unrecognized(&report, BITCOIND),
-        (vec![id("bitcoin-core")], Unidentified::NoCredential)
-    );
-    assert_eq!(lab.requests(BITCOIND).len(), 1);
 
     // Each credentialed product's gate, replayed on every other lab host:
     // the gate passes there, and still no credential is sent.
-    let Some(mut cross) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let mut cross = fake_lab();
     cross.fakes.clear();
     let mut expected = Vec::new();
     for host in LabHost::ALL {
@@ -267,16 +369,16 @@ fn credential_goes_only_to_its_identified_endpoint() {
                 continue;
             }
             let target = LabTarget { host, port };
-            let Some(fake) = cross.service(target) else {
-                return;
-            };
+            let fake = cross.service(target).expect("a fake for the cross pairing");
             cross.set(target, fake);
             expected.push((target, product));
         }
     }
     let targets: Vec<LabTarget> = expected.iter().map(|(target, _)| *target).collect();
+    assert_eq!(targets.len(), 12);
     let (report, client) = cross.scan(&targets, &cross.credentials());
     assert_eq!(assert_routed(&cross), 0);
+    assert!(report.refusals.is_empty());
     assert!(
         client
             .log()
@@ -302,13 +404,9 @@ fn no_credential_without_identity() {
         http_reply(401, &[("WWW-Authenticate", "Basic realm=\"other\"")], ""),
         http_reply(401, &[], ""),
     ] {
-        let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-            return;
-        };
-        let Some(fake) = LabFake::plain(Arc::new(move |_: &Seen| Answer::Bytes(reply.clone())))
-        else {
-            return;
-        };
+        let mut lab = fake_lab();
+        let fake = LabFake::plain(Arc::new(move |_: &Seen| Answer::Bytes(reply.clone())))
+            .expect("the Core fake needs a loopback socket");
         lab.set(BITCOIND, fake);
         let (report, client) = lab.scan(&[BITCOIND], &lab.credentials());
         assert_eq!(
@@ -317,6 +415,8 @@ fn no_credential_without_identity() {
         );
         assert_eq!(lab.requests(BITCOIND).len(), 1);
         assert_eq!(assert_routed(&lab), 0);
+        assert!(report.refusals.is_empty());
+        never_absent(&report, "bitcoin-core", "bitcoind");
         assert!(
             client
                 .log()
@@ -329,17 +429,13 @@ fn no_credential_without_identity() {
     // at all reaches them.
     let other = cert("other");
     for target in [LND, CLN] {
-        let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-            return;
-        };
+        let mut lab = fake_lab();
         let handler = if target == LND {
             lnd_handler(CURRENT, &lab.creds)
         } else {
             cln_handler(CURRENT, &lab.creds)
         };
-        let Some(fake) = LabFake::tls(handler, &other) else {
-            return;
-        };
+        let fake = LabFake::tls(handler, &other).expect("the TLS fake needs a loopback socket");
         lab.set(target, fake);
         let (report, client) = lab.scan(&[target], &lab.credentials());
         assert_eq!(unrecognized(&report, target).1, Unidentified::PinMismatch);
@@ -354,12 +450,9 @@ fn no_credential_without_identity() {
     }
 
     // Plain HTTP on LND's port, answering LND's state: never LND.
-    let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
-    let Some(fake) = LabFake::greeting(json_reply(r#"{"state":"SERVER_ACTIVE"}"#)) else {
-        return;
-    };
+    let mut lab = fake_lab();
+    let fake = LabFake::greeting(json_reply(r#"{"state":"SERVER_ACTIVE"}"#))
+        .expect("the plain LND fake needs a loopback socket");
     lab.set(LND, fake);
     let (report, client) = lab.scan(&[LND], &lab.credentials());
     assert_eq!(
@@ -374,9 +467,7 @@ fn no_credential_without_identity() {
     );
 
     // No LND or Core Lightning access given: no connection at all.
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let lab = fake_lab();
     let creds = SensorCredentials::none().with_bitcoind(lab.creds.login());
     let (report, _) = lab.scan(&LAB, &creds);
     for (target, product) in [(LND, "lnd"), (CLN, "core-lightning")] {
@@ -388,9 +479,7 @@ fn no_credential_without_identity() {
     }
 
     // No Bitcoin Core login: only the challenge is sent.
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let lab = fake_lab();
     let (report, _) = lab.scan(&[BITCOIND], &SensorCredentials::none());
     assert_eq!(
         unrecognized(&report, BITCOIND),
@@ -398,6 +487,8 @@ fn no_credential_without_identity() {
     );
     let requests = lab.requests(BITCOIND);
     assert_eq!(requests.len(), 1);
+    assert!(report.refusals.is_empty());
+    never_absent(&report, "bitcoin-core", "bitcoind");
     assert!(credential_header(&requests[0]).is_none());
     assert!(contains(
         &requests[0].body,
@@ -406,11 +497,90 @@ fn no_credential_without_identity() {
 }
 
 #[test]
+fn bitcoind_canary_refusal_stops_the_endpoint() {
+    use BitcoindRefusal::{CannotReadWhatItNeeds, CouldNotProve, TooWide, WrongPassword};
+
+    // Include a second candidate on the same port, outside the sensor table.
+    // A refusal must keep even the product that was never attempted.
+    let catalog = catalog();
+    let core = catalog.get("bitcoin-core").unwrap();
+    let text = catalog::embedded_files()
+        .iter()
+        .find(|(name, _)| *name == "strfry")
+        .unwrap()
+        .1;
+    let other = catalog::load("strfry", &text.replace("port = 7777", "port = 18443")).unwrap();
+    let rows = [*SENSOR_TABLE
+        .iter()
+        .find(|row| row.catalog_id == "bitcoin-core")
+        .unwrap()];
+    for (method, status, expected, count) in [
+        ("getblockcount", 200, TooWide, 4),
+        ("getnetworkinfo", 401, WrongPassword, 2),
+        ("getblockchaininfo", 403, CannotReadWhatItNeeds, 3),
+        ("getbestblockhash", 500, CouldNotProve, 5),
+    ] {
+        let lab = refusing_lab(method, status);
+        let mut client = lab.client();
+        let report = scan_with_entries(
+            &[BITCOIND],
+            &lab.credentials(),
+            &[core, &other],
+            &rows,
+            &mut client,
+            Backend::Fake,
+            TIME,
+        );
+        assert_eq!(client.log().len(), count);
+        assert_eq!(lab.requests(BITCOIND).len(), count);
+        assert_eq!(assert_routed(&lab), count - 1);
+        assert!(
+            matches!(outcome(&report, BITCOIND), EndpointOutcome::Refused { product }
+            if product.as_str() == "bitcoin-core")
+        );
+        let label = format!("Guard Dog did not use this login: {expected:?}");
+        assert_eq!(report.refusals, [CredentialRefusal::Bitcoind(expected)]);
+        assert_eq!(
+            unrecognized_facts(&report),
+            [(
+                "bitcoind".to_owned(),
+                18443,
+                vec![id("bitcoin-core"), id("strfry")]
+            )]
+        );
+        for fact in &report.facts {
+            assert_eq!(fact.subject, Subject::Setup);
+            assert_eq!(fact.source.sensor, SensorId::EndpointProbe);
+            match &fact.claim {
+                Claim::Unrecognized {
+                    version_label,
+                    source_label,
+                    ..
+                } => {
+                    assert!(version_label.is_none());
+                    assert!(
+                        source_label
+                            .as_ref()
+                            .unwrap()
+                            .untrusted()
+                            .escape_for_terminal()
+                            == label
+                    );
+                }
+                Claim::BlindSpot { .. } => {}
+                _ => panic!("unexpected fact after refusing a login"),
+            }
+        }
+        never_absent(&report, "bitcoin-core", "bitcoind");
+        never_absent(&report, "strfry", "bitcoind");
+        assert!(report.incomplete);
+    }
+}
+
+#[test]
 fn missing_reply_is_unknown_never_absent() {
     for (target, product) in PRODUCTS {
-        let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-            return;
-        };
+        let mut lab = fake_lab();
         lab.drop_target(target);
         let (report, _) = lab.scan(&LAB, &lab.credentials());
         assert_eq!(
@@ -426,14 +596,36 @@ fn missing_reply_is_unknown_never_absent() {
             vec![id(product)]
         )));
     }
-    // Bitcoin Core answering its challenge but not yet logged into (next
-    // stage) is not absent either.
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    // On a complete target list a refused login still leaves coverage incomplete.
+    for (method, status, refusal) in [
+        ("getblockcount", 200, BitcoindRefusal::TooWide),
+        ("getnetworkinfo", 401, BitcoindRefusal::WrongPassword),
+    ] {
+        let lab = refusing_lab(method, status);
+        let (report, _) = lab.scan(&LAB, &lab.credentials());
+        assert_eq!(report.endpoints.len(), LAB.len());
+        assert_eq!(report.refusals, [CredentialRefusal::Bitcoind(refusal)]);
+        assert!(report.incomplete);
+        never_absent(&report, "bitcoin-core", "bitcoind");
+        assert_eq!(
+            unrecognized_facts(&report),
+            [("bitcoind".to_owned(), 18443, vec![id("bitcoin-core")])]
+        );
+        assert!(
+            report
+                .endpoints
+                .iter()
+                .filter(|entry| entry.target != BITCOIND)
+                .all(|entry| matches!(entry.outcome, EndpointOutcome::Identified { .. }))
+        );
+    }
+    let lab = fake_lab();
     let (report, _) = lab.scan(&LAB, &lab.credentials());
-    assert!(report.incomplete);
-    never_absent(&report, "bitcoin-core", "bitcoind");
+    assert!(!report.incomplete);
+    assert!(
+        matches!(outcome(&report, BITCOIND), EndpointOutcome::Identified { product, .. }
+        if product.as_str() == "bitcoin-core")
+    );
 
     // A target list that is not exactly the five lab services never claims
     // complete coverage, even when every endpoint it names is identified.
@@ -581,9 +773,7 @@ fn two_unresolved_endpoints_keep_both_candidate_sets() {
 
 #[test]
 fn facts_carry_sensor_method_and_endpoint() {
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let lab = fake_lab();
     let backend = Backend::Recorded {
         setup: SetupId::parse("lab-regtest").unwrap(),
     };
@@ -633,6 +823,9 @@ fn facts_carry_sensor_method_and_endpoint() {
                 assert_eq!(instance.instance.as_str(), target.host.name());
                 assert_eq!(fact.evidence().len(), 1);
                 assert_eq!(fact.evidence()[0].call().as_str(), row.version_call_id);
+                if target == BITCOIND {
+                    assert!(fact.evidence()[0].raw().escape_for_terminal() == "32.1");
+                }
                 // LND's and Core Lightning's facts stand on a pinned,
                 // credentialed call to the same target that succeeded.
                 if matches!(row.sensor, SensorId::LndRest | SensorId::ClnRest) {
@@ -648,13 +841,15 @@ fn facts_carry_sensor_method_and_endpoint() {
                 let Subject::Service(instance) = &fact.subject else {
                     panic!("a chain fact about {:?}", fact.subject);
                 };
-                assert_eq!(fact.source.sensor, SensorId::ClnRest);
+                let (sensor, call) = match instance.catalog.as_str() {
+                    "bitcoin-core" => (SensorId::BitcoindRpc, "bitcoind-getblockchaininfo"),
+                    "core-lightning" => (SensorId::ClnRest, "cln-getinfo"),
+                    _ => panic!("unexpected chain source"),
+                };
+                assert_eq!(fact.source.sensor, sensor);
+                assert_eq!(fact.evidence().len(), 1);
+                assert_eq!(fact.evidence()[0].call().as_str(), call);
                 chains.push(instance.catalog.as_str().to_owned());
-            }
-            Claim::Unrecognized { runs_as, .. } => {
-                assert_eq!(fact.subject, Subject::Setup);
-                assert_eq!(fact.source.sensor, SensorId::EndpointProbe);
-                assert!(matches!(runs_as, RunsAs::Endpoint { port: 18443, .. }));
             }
             Claim::BlindSpot { area, what, hint } => {
                 assert_eq!(fact.subject, Subject::Setup);
@@ -665,8 +860,17 @@ fn facts_carry_sensor_method_and_endpoint() {
         }
     }
     services.sort_unstable();
-    assert_eq!(services, ["core-lightning", "lnd", "nutshell", "strfry"]);
-    assert_eq!(chains, ["core-lightning"]);
+    assert_eq!(
+        services,
+        [
+            "bitcoin-core",
+            "core-lightning",
+            "lnd",
+            "nutshell",
+            "strfry"
+        ]
+    );
+    assert_eq!(chains, ["bitcoin-core", "core-lightning"]);
     scan_spots.sort();
     assert_eq!(
         scan_spots,
