@@ -1,0 +1,15 @@
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+ --> tests/ui/signed_verify_needs_a_policy.rs:6:13
+  |
+6 |     let _ = verify(message, |_, _, _| SignatureCheck::Valid);
+  |             ^^^^^^ ------- argument #1 of type `&Policy` is missing
+  |
+note: function defined here
+ --> src/signed.rs
+  |
+  | pub fn verify<'a, F>(
+  |        ^^^^^^
+help: provide the argument
+  |
+6 |     let _ = verify(/* &Policy */, message, |_, _, _| SignatureCheck::Valid);
+  |                    ++++++++++++++
