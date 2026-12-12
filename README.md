@@ -76,6 +76,8 @@ If your money and identity live on your own infrastructure, you're your own secu
 - Tell you you're "secure". It says **"no known issues found"**, along with when it checked and what it *couldn't* see.
 - Scan anybody else's machines.
 
+**Guard Dog never tells you to move coins, never sends a link and never asks for a seed.** Every alert and every scan report carries that sentence. If a message that claims to come from Guard Dog does any of those three things, treat it as a scam.
+
 ## How we know it works
 
 "It seems to work" isn't good enough for something that watches your money, so I grade Guard Dog with **judges**. A judge is a test that checks Guard Dog from the outside against real-world truth: real setups, real advisories, real network traffic and hostile text. I write each judge before the feature it grades exists, record a baseline score, and run it in CI, so a score can't quietly go down.

@@ -105,6 +105,37 @@ fn the_scam_line_is_the_reviewed_sentence() {
     }
 }
 
+const SCAM_LINE_PAGES: &[(&str, &str)] = &[("README.md", "## What it will never do")];
+
+#[test]
+fn the_public_pages_carry_the_scam_line() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bold = format!("**{SCAM_LINE}**");
+    for &(file, heading) in SCAM_LINE_PAGES {
+        let page =
+            fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("cannot read {file}"));
+        assert!(
+            page.matches(&bold).count() == 1,
+            "wrong bold warning count in {file}"
+        );
+        assert!(
+            page.matches(SCAM_LINE).count() == 1,
+            "wrong warning count in {file}"
+        );
+        let mut lines = page.lines();
+        assert!(
+            lines.any(|line| line == heading),
+            "missing section in {file}"
+        );
+        assert!(
+            lines
+                .take_while(|line| !line.starts_with("## "))
+                .any(|line| line.contains(&bold)),
+            "warning outside section in {file}"
+        );
+    }
+}
+
 fn assert_closing_lines(text: &str, case: usize) {
     assert!(
         text.ends_with(&format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}")),
