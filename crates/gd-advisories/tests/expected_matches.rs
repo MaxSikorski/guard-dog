@@ -3290,6 +3290,285 @@ fn unmatched_report(rejected: &BTreeSet<String>, asked: usize) -> Option<String>
     ))
 }
 
+// ------------------------------------------------------------ live expectations
+
+/// Advisory, ordered (subject_label, result) pairs, pair result, exact questions
+/// in sorted order. In these three tables each possibly-affected subject asks
+/// the full list for its pair, and every other subject asks nothing.
+type LiveRow = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Written by hand before building the setups, from sections 5.4 and 7, the
+/// two recorded lab manifests and the 23 corpus records. Only the service
+/// replies, Core's chain and complete searches for other services count.
+/// The tables share a row only where the observations give the same reason.
+#[expect(dead_code, reason = "The live-shaped judge lands after its answer key")]
+const LIVE_EXPECTATIONS: [(&str, [LiveRow; ALL_IDS.len()]); 3] = {
+    const CORE_REPLY: &str = "Guard Dog read Bitcoin Core's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
+    const MINT_REPLY: &str = "Guard Dog read Cashu Nutshell's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
+    const BUILDS_TEMPLATES: &str =
+        "Does this node build block templates (mining, or getblocktemplate for a pool)?";
+    const BUILD: &str = "This advisory applies only to some builds. Is this Bitcoin Core program a 32-bit build, or are its blocks stored on FAT32?";
+    const RC: &str = "What full version does bitcoind report, including any rcN?";
+    const UNMAPPED: &str =
+        "This advisory names software Guard Dog has no catalog entry for. Is it installed here?";
+    const XZ_VERSION: &str = "Which xz-utils or liblzma version, if any, is installed where these services run, or on the host?";
+    const MODEL: &str = "Which hardware wallet model and firmware track do you use, and which device created your seed?";
+    const PLATFORM: &str = "Guard Dog did not check which system the host itself runs. Is this host running umbrelOS, and which version?";
+    const LINKS: &str =
+        "Might you open a link someone else sent you while logged in to this node's dashboard?";
+    const NOBOOTSTRAP: &str = "Is the option nobootstrap set on LND?";
+    const CHAIN: &str = "Which chain is this node on: main, testnet3, testnet4, signet or regtest?";
+    const LND_PORT: &str = "Something answered on a port LND uses but did not identify itself. Is it LND, and which version?";
+    const ALBY_PORT: &str = "Something answered on a port Alby Hub uses but did not identify itself. Is it Alby Hub, and which version?";
+    const EXPOSED: &str = "Can port 8080 be reached from the internet?";
+
+    const LND_CLEAR: &[(&str, &str)] = &[("Instance(lnd)", NOT_AFFECTED)];
+    const LND_UNKNOWN: &[(&str, &str)] = &[("Product(lnd)", POSSIBLY)];
+    const BTCPAY_ABSENT: &[(&str, &str)] = &[("Product(btcpay-server)", NOT_AFFECTED)];
+
+    // All three scans, with the reviewed catalog alone.
+    // xz has no catalog mapping and the scan does not check installed packages.
+    const XZ_ROW: LiveRow = (
+        XZ,
+        &[("Entry", POSSIBLY)],
+        POSSIBLY,
+        &[UNMAPPED, XZ_VERSION],
+    );
+    // Both Core releases are past 25.0, but BitcoindRpc alone cannot clear them.
+    const PAST_25_0: LiveRow = (C35202, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]);
+    // Neither the host platform nor the owner's use of untrusted links was checked.
+    const UMBREL_ROW: LiveRow = (
+        UMBREL,
+        &[("Platform(umbrelos)", POSSIBLY)],
+        POSSIBLY,
+        &[PLATFORM, LINKS],
+    );
+    // Both Core releases are past 25.1 on the service's word alone.
+    const PAST_25_1: LiveRow = (C52922, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]);
+    // Missing word size and block storage leave both scopes open before the rcN check.
+    const CORE_SCOPE: LiveRow = (C117346, CORE_ONLY_PA, POSSIBLY, &[BUILD]);
+    // The complete search found no BTCPay Server that could use the LND backend.
+    const BTCPAY_BACKEND: LiveRow = (BTCPAY_CVE, BTCPAY_ABSENT, NOT_AFFECTED, &[]);
+    // The complete search found no Ride The Lightning server that could use Eclair.
+    const RTL_ROW: LiveRow = (RTL, &[("Product(rtl)", NOT_AFFECTED)], NOT_AFFECTED, &[]);
+    // No BTCPay Server was found, regardless of the number of stores.
+    const BTCPAY_ROW: LiveRow = (BTCPAY, BTCPAY_ABSENT, NOT_AFFECTED, &[]);
+    // All five firmware entries are unmapped and both model and seed history are unknown.
+    const COLDCARD_ROW: LiveRow = (
+        COLDCARD,
+        &[("Entry", POSSIBLY)],
+        POSSIBLY,
+        &[UNMAPPED, HISTORY, MODEL],
+    );
+    // Both products of the Fedimint package were searched for and neither was found.
+    const FEDIMINT_ROW: LiveRow = (
+        FEDIMINT,
+        &[
+            ("Product(fedimintd)", NOT_AFFECTED),
+            ("Product(gatewayd)", NOT_AFFECTED),
+        ],
+        NOT_AFFECTED,
+        &[],
+    );
+    // With LND identified at 8080, nothing contradicts the complete search for Alby Hub.
+    const ALBY_ABSENT: LiveRow = (
+        ALBY,
+        &[("Product(alby-hub)", NOT_AFFECTED)],
+        NOT_AFFECTED,
+        &[],
+    );
+
+    const REGTEST_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // Pinned LndRest puts 0.21.6-beta past the 0.17.0-beta fix.
+        (C38359, LND_CLEAR, NOT_AFFECTED, &[]),
+        UMBREL_ROW,
+        // Core reports 32.1 past the 29.0 fix without corroboration.
+        (C52911, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]),
+        PAST_25_1,
+        // Only Core's reply puts it past 30.0 and inbound peers are optional.
+        (C46598, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]),
+        // Only Core's reply puts it past 29.2 and the scan cannot tell whether it has peers.
+        (C62859, CORE_ONLY_PA, POSSIBLY, &[PEERS, CORE_REPLY]),
+        // The reply is beyond both affected lines, but version and template building are unverified.
+        (
+            C62861,
+            CORE_ONLY_PA,
+            POSSIBLY,
+            &[BUILDS_TEMPLATES, CORE_REPLY],
+        ),
+        CORE_SCOPE,
+        // The reported 32.1 could be a release candidate before the 32.1 fix.
+        (C117349, CORE_ONLY_PA, POSSIBLY, &[RC]),
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        // Nut06 alone cannot confirm that the mint's 0.21.0 is past 0.18.0.
+        (
+            PYSEC,
+            &[("Instance(nutshell)", POSSIBLY)],
+            POSSIBLY,
+            &[MINT_REPLY],
+        ),
+        ALBY_ABSENT,
+        BTCPAY_ROW,
+        // Pinned ClnRest places 26.06.9 past 26.06.8 even with the details withheld.
+        (
+            CLN,
+            &[("Instance(core-lightning)", NOT_AFFECTED)],
+            NOT_AFFECTED,
+            &[],
+        ),
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // Pinned LND 0.21.6-beta is past the 0.20.0-beta fix.
+        (BRONTIDE, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND 0.21.6-beta is past both fixes even without a bound chain or setting.
+        (DNS, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND 0.21.6-beta is past the 0.20.1-beta fix.
+        (GOSSIP, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND is past 0.19.0-beta and both other affected products are absent.
+        (
+            TAPD,
+            &[
+                ("Instance(lnd)", NOT_AFFECTED),
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            NOT_AFFECTED,
+            &[],
+        ),
+    ];
+
+    // Both old scans have the same observations outside port 8080.
+    // Running Core 28.1 falls between 0.14.0 and the 29.0 fix.
+    const OLD_52911: LiveRow = (C52911, CORE_ONLY_A, AFFECTED, &[]);
+    // Running Core 28.1 precedes 30.0 and inbound peers are optional.
+    const OLD_46598: LiveRow = (C46598, CORE_ONLY_A, AFFECTED, &[]);
+    // Core 28.1 precedes 29.2, but no fact says whether it has peers.
+    const OLD_62859: LiveRow = (C62859, CORE_ONLY_PA, POSSIBLY, &[PEERS]);
+    // Core 28.1 is in [28.0, 28.3) and the scan cannot tell whether it builds templates.
+    const OLD_62861: LiveRow = (C62861, CORE_ONLY_PA, POSSIBLY, &[BUILDS_TEMPLATES]);
+    // Running Core 28.1 precedes 29.5 and neither inbound peers nor -blocksonly is required.
+    const OLD_117349: LiveRow = (C117349, CORE_ONLY_A, AFFECTED, &[]);
+    // The running mint reports 0.17.0 before 0.18.0 and neither NUT-14 nor exposure is required.
+    const OLD_MINT: LiveRow = (PYSEC, &[("Instance(nutshell)", AFFECTED)], AFFECTED, &[]);
+    // Core Lightning 25.12.1 precedes 26.06.8, but the vendor withheld the details.
+    const OLD_CLN: LiveRow = (
+        CLN,
+        &[("Instance(core-lightning)", POSSIBLY)],
+        POSSIBLY,
+        &[WITHHELD],
+    );
+
+    const OLD_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // Pinned LND 0.18.4-beta is past 0.17.0-beta.
+        (C38359, LND_CLEAR, NOT_AFFECTED, &[]),
+        UMBREL_ROW,
+        OLD_52911,
+        PAST_25_1,
+        OLD_46598,
+        OLD_62859,
+        OLD_62861,
+        CORE_SCOPE,
+        OLD_117349,
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        OLD_MINT,
+        ALBY_ABSENT,
+        BTCPAY_ROW,
+        OLD_CLN,
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // Running LND 0.18.4-beta precedes 0.20.0-beta and port exposure is optional.
+        (BRONTIDE, &[("Instance(lnd)", AFFECTED)], AFFECTED, &[]),
+        // LND is in range, Core's chain cannot speak for it and nobootstrap is unchecked.
+        (
+            DNS,
+            &[("Instance(lnd)", POSSIBLY)],
+            POSSIBLY,
+            &[NOBOOTSTRAP, CHAIN],
+        ),
+        // Pinned LND 0.18.4-beta predates the 0.19.0-beta introduction.
+        (GOSSIP, LND_CLEAR, NOT_AFFECTED, &[]),
+        // LND is at the 0.18.4-beta introduction and absent siblings cannot exclude other clients.
+        (
+            TAPD,
+            &[
+                ("Instance(lnd)", POSSIBLY),
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            POSSIBLY,
+            &[INTERCEPTOR],
+        ),
+    ];
+
+    // The unidentified reply is on Host. LND has no instance. Alby Hub's
+    // recorded instance remains, but the candidate defeats its absence.
+    const SHARED_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // An unidentified LND candidate cannot establish the 0.17.0-beta fix.
+        (C38359, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        UMBREL_ROW,
+        OLD_52911,
+        PAST_25_1,
+        OLD_46598,
+        OLD_62859,
+        OLD_62861,
+        CORE_SCOPE,
+        OLD_117349,
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        OLD_MINT,
+        // Alby Hub could have answered and nothing establishes internet reachability.
+        (
+            ALBY,
+            &[
+                ("Instance(alby-hub)", POSSIBLY),
+                ("Product(alby-hub)", POSSIBLY),
+            ],
+            POSSIBLY,
+            &[EXPOSED, ALBY_PORT],
+        ),
+        BTCPAY_ROW,
+        OLD_CLN,
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // The unidentified reply cannot rule out LND before 0.20.0-beta.
+        (BRONTIDE, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        // LND is unidentified and neither its chain nor its bootstrap setting was read.
+        (DNS, LND_UNKNOWN, POSSIBLY, &[NOBOOTSTRAP, LND_PORT, CHAIN]),
+        // The missing LND version leaves [0.19.0-beta, 0.20.1-beta) possible.
+        (GOSSIP, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        // The two other products are absent, but LND and use of any interceptor remain open.
+        (
+            TAPD,
+            &[
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(lnd)", POSSIBLY),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            POSSIBLY,
+            &[INTERCEPTOR, LND_PORT],
+        ),
+    ];
+
+    [
+        ("ls-regtest", REGTEST_ROWS),
+        ("ls-old", OLD_ROWS),
+        ("ls-old-shared-port", SHARED_ROWS),
+    ]
+};
+
 // ------------------------------------------------------------ the reference
 
 /// One hand-written outcome: a pair after one named operation, derived from
