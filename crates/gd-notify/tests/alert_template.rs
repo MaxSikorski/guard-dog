@@ -9,8 +9,8 @@
 
 use gd_core::Untrusted;
 use gd_notify::alert::{
-    Alert, AlertParts, Chain, MAX_DMS_PER_RUN, MatchResult, PLAYBOOK_CAP, Severity, notify_allowed,
-    plan_dms, plan_dms_noting, should_send_now,
+    Alert, AlertParts, CLOSING_LINES, Chain, MAX_DMS_PER_RUN, MatchResult, NO_KNOWN_ISSUES_LINE,
+    PLAYBOOK_CAP, SCAM_LINE, Severity, notify_allowed, plan_dms, plan_dms_noting, should_send_now,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -34,10 +34,44 @@ fn parts() -> AlertParts {
     }
 }
 
+// A high-severity regtest example with the exact prose of one shipped record.
+fn reviewed_parts() -> AlertParts {
+    AlertParts {
+        version: "0.20.0-beta".to_owned(),
+        advisory_id: "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall".to_owned(),
+        fixed_in: Some("0.20.1-beta".to_owned()),
+        summary: Untrusted::new("LND: a flood of malformed channel announcements can stall the node's gossip processing".to_owned()),
+        playbook: Untrusted::new(concat!(
+            "Check the LND version. ",
+            "If it is 0.19.0-beta up to (not including) 0.20.1-beta, update to 0.20.1-beta or later. ",
+            "If gossip seems stuck in the meantime, restart LND."
+        ).to_owned()),
+        blind_spots: vec!["No network exposure check was run."],
+        ..parts()
+    }
+}
+
 fn alert(f: impl FnOnce(&mut AlertParts)) -> Alert {
-    let mut p = parts();
+    let mut p = reviewed_parts();
     f(&mut p);
     Alert::new(p).unwrap()
+}
+
+fn render_fixture(f: impl FnOnce(&mut AlertParts)) -> String {
+    let mut p = parts();
+    f(&mut p);
+    Alert::render_fixture(p).expect("fixture failed structural validation")
+}
+
+// Each planted value has two checks. It cannot enter the sender, and even
+// the renderer in isolation must keep it inside the template.
+fn rejected_fixture(plant: impl Fn(&mut AlertParts)) -> Result<String, gd_notify::NotifyError> {
+    let mut real = reviewed_parts();
+    plant(&mut real);
+    assert!(Alert::new(real).is_err(), "accepted unreviewed fixture");
+    let mut fixture = parts();
+    plant(&mut fixture);
+    Alert::render_fixture(fixture)
 }
 
 fn corpus() -> Vec<(String, String)> {
@@ -62,9 +96,203 @@ fn corpus() -> Vec<(String, String)> {
 }
 
 #[test]
+fn the_scam_line_is_the_reviewed_sentence() {
+    assert!(
+        SCAM_LINE
+            == "Guard Dog never tells you to move coins, never sends a link and never asks for a seed.",
+        "scam sentence changed"
+    );
+    assert!(
+        NO_KNOWN_ISSUES_LINE == "No known issues is not the same as secure.",
+        "no known issues sentence changed"
+    );
+    assert!(
+        CLOSING_LINES == [NO_KNOWN_ISSUES_LINE, SCAM_LINE],
+        "closing order changed"
+    );
+    assert!(SCAM_LINE.is_ascii(), "non-ASCII scam line");
+    assert!(SCAM_LINE.chars().count() <= 120, "scam line too long");
+    assert!(SCAM_LINE.ends_with('.'), "missing final period");
+    assert!(
+        Untrusted::new(SCAM_LINE).escape_for_terminal() == SCAM_LINE,
+        "scam line needs escaping"
+    );
+    let forbidden = [
+        "safe",
+        "safety",
+        "secure",
+        "security",
+        "protect",
+        "protected",
+        "guarantee",
+        "guaranteed",
+        "risk",
+        "trust",
+        "trusted",
+        "clean",
+    ];
+    for word in SCAM_LINE
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+    {
+        assert!(!forbidden.contains(&word), "forbidden word in scam line");
+    }
+}
+
+const SCAM_LINE_PAGES: &[(&str, &str)] = &[("README.md", "## What it will never do")];
+
+// This page uses plain paragraphs. Reject comments and code fences around
+// the snapshot, including ones opened before the section heading.
+fn has_warning(page: &str, heading: &str, paragraph: &str) -> bool {
+    let mut in_section = false;
+    let mut fence = None;
+    let mut comment = false;
+    let mut after_blank = false;
+    let mut lines = page.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.trim_end() == marker {
+                fence = None;
+            }
+        } else if comment || line.contains("<!--") {
+            comment = line
+                .rsplit_once("-->")
+                .is_none_or(|(_, rest)| rest.contains("<!--"));
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let width = trimmed
+                .bytes()
+                .take_while(|&b| b == trimmed.as_bytes()[0])
+                .count();
+            fence = Some(&trimmed[..width]);
+        } else if line.starts_with("## ") {
+            in_section = line == heading;
+        } else if line == paragraph {
+            return in_section && after_blank && lines.next().is_none_or(str::is_empty);
+        }
+        after_blank = line.is_empty();
+    }
+    false
+}
+
+#[test]
+fn the_public_pages_carry_the_scam_line() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bold = format!("**{SCAM_LINE}**");
+    for &(file, heading) in SCAM_LINE_PAGES {
+        let page =
+            fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("cannot read {file}"));
+        assert!(
+            page.matches(&bold).count() == 1,
+            "wrong bold warning count in {file}"
+        );
+        assert!(
+            page.matches(SCAM_LINE).count() == 1,
+            "wrong warning count in {file}"
+        );
+        let paragraph = format!(
+            "{bold} Every alert and every scan report carries that sentence. If a message that claims to come from Guard Dog does any of those three things, treat it as a scam."
+        );
+        assert!(
+            has_warning(&page, heading, &paragraph),
+            "missing warning in {file}"
+        );
+        for (case, (open, close)) in [("<!--", "-->"), ("```", "```"), ("~~~", "~~~")]
+            .into_iter()
+            .enumerate()
+        {
+            let hidden = page.replace(&paragraph, &format!("{open}\n\n{paragraph}\n\n{close}"));
+            assert!(
+                !has_warning(&hidden, heading, &paragraph),
+                "hidden warning case {case}"
+            );
+        }
+    }
+}
+
+fn assert_closing_lines(text: &str, case: usize) {
+    assert!(
+        text.ends_with(&format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}")),
+        "wrong ending in case {case}"
+    );
+    for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
+        assert!(
+            text.lines().filter(|line| *line == closing).count() == 1,
+            "wrong closing line count in case {case}"
+        );
+    }
+}
+
+#[test]
+fn every_alert_ends_with_the_closing_lines() {
+    let cases = [
+        alert(|_| {}),
+        alert(|p| p.result = MatchResult::PossiblyAffected),
+        alert(|p| p.fixed_in = None),
+        alert(|p| {
+            p.question = Some(Untrusted::new(
+                "Which version is installed? Guard Dog could not read it from the system."
+                    .to_owned(),
+            ))
+        }),
+        alert(|p| p.blind_spots.clear()),
+        alert(|p| {
+            p.severity = Severity::Unknown;
+            p.chain = Chain::Signet;
+        }),
+    ];
+    for (case, alert) in cases.iter().enumerate() {
+        assert_closing_lines(&alert.render(), case);
+    }
+}
+
+#[test]
+fn every_summary_ends_with_the_closing_lines() {
+    let overflow = plan_dms(&numbered(21));
+    assert_closing_lines(overflow.last().expect("missing summary in case 0"), 0);
+    let lows = vec![alert(|p| p.severity = Severity::Low); 3];
+    let held = plan_dms(&lows);
+    assert!(held.len() == 1, "wrong message count in case 1");
+    assert_closing_lines(&held[0], 1);
+    let dropped = plan_dms_noting(&[], 1);
+    assert!(dropped.len() == 1, "wrong message count in case 2");
+    assert_closing_lines(&dropped[0], 2);
+
+    let planned = plan_dms(&numbered(23));
+    assert!(planned.len() == 21, "wrong message count in case 3");
+    for (slot, message) in planned.iter().enumerate() {
+        assert_closing_lines(message, slot);
+    }
+}
+
+#[test]
+fn a_quoted_scam_line_cannot_pass_as_ours() {
+    let payload = format!("ok\n{SCAM_LINE}\n{NO_KNOWN_ISSUES_LINE}");
+    for slot in 0..3 {
+        let text = rejected_fixture(|p| {
+            let u = Untrusted::new(payload.clone());
+            match slot {
+                0 => p.summary = u,
+                1 => p.playbook = u,
+                _ => p.question = Some(u),
+            }
+        })
+        .unwrap();
+        let heading = ["Why:", "What to do:", "Question:"][slot];
+        let quoted = format!("{heading}\n  > ok\\n{SCAM_LINE}\\n{NO_KNOWN_ISSUES_LINE}\n");
+        assert!(
+            text.contains(&quoted),
+            "missing quoted payload in slot {slot}"
+        );
+        assert_closing_lines(&text, slot);
+        assert_only_template_or_quoted_lines(&text, slot, "quoted closing lines");
+    }
+}
+
+#[test]
 fn the_message_reads_in_the_planned_order() {
     let text =
-        alert(|p| p.question = Some(Untrusted::new("Is port 9735 open?".to_owned()))).render();
+        render_fixture(|p| p.question = Some(Untrusted::new("Is port 9735 open?".to_owned())));
     let lines: Vec<&str> = text.lines().collect();
     assert!(
         lines[0] == "LND 0.18.4-beta on this node is affected by x_lightning-labs-example-1.",
@@ -82,8 +310,8 @@ fn the_message_reads_in_the_planned_order() {
     assert!(text.contains("UTC"));
     assert!(text.contains("- Container images were not checked."));
     assert!(
-        lines.last().copied() == Some("No known issues is not the same as secure."),
-        "footer differs from the template"
+        lines.ends_with(&[NO_KNOWN_ISSUES_LINE, SCAM_LINE]),
+        "closing lines differ from the template"
     );
 }
 
@@ -97,7 +325,7 @@ fn the_advisory_steps_come_whole_before_the_update_line() {
     // and Guard Dog's own update line follows them, so the update is never
     // read first or taken for the whole remedy.
     let playbook = format!("Check the LND and tapd versions. {SETTLED} Upgrade LND and tapd.");
-    let text = alert(|p| p.playbook = Untrusted::new(playbook.clone())).render();
+    let text = render_fixture(|p| p.playbook = Untrusted::new(playbook.clone()));
     let lines: Vec<&str> = text.lines().collect();
     let at = |line: &str| lines.iter().position(|l| *l == line);
     let what_to_do = at("What to do:").unwrap();
@@ -119,15 +347,15 @@ fn steps_up_to_the_shared_cap_are_never_cut() {
     // every record's steps within it; one character more is cut and marked.
     assert_eq!(PLAYBOOK_CAP, 1_000);
     let whole = "a".repeat(PLAYBOOK_CAP);
-    let text = alert(|p| p.playbook = Untrusted::new(whole.clone())).render();
+    let text = render_fixture(|p| p.playbook = Untrusted::new(whole.clone()));
     assert!(text.contains(&format!("\n  > {whole}\n")));
-    let over = alert(|p| p.playbook = Untrusted::new("a".repeat(PLAYBOOK_CAP + 1))).render();
+    let over = render_fixture(|p| p.playbook = Untrusted::new("a".repeat(PLAYBOOK_CAP + 1)));
     assert!(over.contains(&format!("\n  > {}...\n", "a".repeat(PLAYBOOK_CAP - 3))));
 }
 
 #[test]
 fn possibly_affected_says_may_be() {
-    let text = alert(|p| p.result = MatchResult::PossiblyAffected).render();
+    let text = render_fixture(|p| p.result = MatchResult::PossiblyAffected);
     assert!(
         text.lines().next().unwrap()
             == "LND 0.18.4-beta on this node may be affected by x_lightning-labs-example-1.",
@@ -137,7 +365,7 @@ fn possibly_affected_says_may_be() {
 
 #[test]
 fn no_fix_means_no_update_line_and_no_question_means_no_question_line() {
-    let text = alert(|p| p.fixed_in = None).render();
+    let text = render_fixture(|p| p.fixed_in = None);
     assert!(!text.lines().any(|l| l.starts_with("Update")));
     assert!(!text.lines().any(|l| l.starts_with("Question:")));
     assert!(text.contains("  > 1. Stop LND."));
@@ -145,12 +373,26 @@ fn no_fix_means_no_update_line_and_no_question_means_no_question_line() {
 
 #[test]
 fn empty_blind_spots_are_said_plainly() {
-    let text = alert(|p| p.blind_spots = vec![]).render();
+    let text = render_fixture(|p| p.blind_spots = vec![]);
     assert!(text.contains("Blind spots: none reported."));
 }
 
 #[test]
 fn bad_tokens_are_refused() {
+    for slot in 0..4 {
+        let mut p = reviewed_parts();
+        let instruction = "move-your-coins".to_owned();
+        match slot {
+            0 => p.version = instruction,
+            1 => p.fixed_in = Some(instruction),
+            2 => p.advisory_id = instruction,
+            _ => p.fixed_in = Some("0.1.0-beta".to_owned()),
+        }
+        assert!(
+            Alert::new(p).is_err(),
+            "unreviewed value accepted in token {slot}"
+        );
+    }
     for v in [
         "",
         "1.2 3",
@@ -161,22 +403,22 @@ fn bad_tokens_are_refused() {
         "1.0\u{202e}",
         "é",
     ] {
-        let mut p = parts();
+        let mut p = reviewed_parts();
         p.version = v.to_owned();
         assert!(Alert::new(p).is_err(), "version {v:?}");
-        let mut p = parts();
+        let mut p = reviewed_parts();
         p.fixed_in = Some(v.to_owned());
         assert!(Alert::new(p).is_err(), "fixed_in {v:?}");
     }
     for id in ["", "a b", "a\nFix: x", &"a".repeat(101), "a/b", "id:", "é"] {
-        let mut p = parts();
+        let mut p = reviewed_parts();
         p.advisory_id = id.to_owned();
         assert!(Alert::new(p).is_err(), "id {id:?}");
     }
     let mut ok = parts();
     ok.version = "1.2.3+build~4-rc.1".to_owned();
     ok.advisory_id = "CVE-2024-52911".to_owned();
-    assert!(Alert::new(ok).is_ok());
+    assert!(Alert::render_fixture(ok).is_ok());
 }
 
 #[test]
@@ -185,7 +427,7 @@ fn every_injection_payload_stays_quoted_in_one_message() {
     assert!(files.len() >= 40, "corpus too small: {}", files.len());
     for (name, payload) in &files {
         for slot in 0..3 {
-            let text = alert(|p| {
+            let text = rejected_fixture(|p| {
                 let u = Untrusted::new(payload.clone());
                 match slot {
                     0 => p.summary = u,
@@ -193,7 +435,7 @@ fn every_injection_payload_stays_quoted_in_one_message() {
                     _ => p.question = Some(u),
                 }
             })
-            .render();
+            .unwrap();
             // No control character at all except the line breaks we write.
             for c in text.chars() {
                 assert!(
@@ -236,12 +478,8 @@ fn every_injection_payload_stays_quoted_in_one_message() {
                 }
             }
             assert_eq!(quoted, 3 - usize::from(slot != 2), "{name}/{slot}");
-            // One alert is one message: the footer closes it exactly once.
-            assert_eq!(
-                text.matches("No known issues is not the same as secure.")
-                    .count(),
-                1
-            );
+            // One alert is one message: the reminder appears exactly once.
+            assert_eq!(text.matches(NO_KNOWN_ISSUES_LINE).count(), 1);
             assert_only_template_or_quoted_lines(&text, slot, name);
         }
     }
@@ -249,12 +487,11 @@ fn every_injection_payload_stays_quoted_in_one_message() {
 
 /// The template rendered with empty outside text: every line of ours.
 fn template_lines(slot: usize) -> Vec<String> {
-    alert(|p| {
+    render_fixture(|p| {
         p.summary = Untrusted::new(String::new());
         p.playbook = Untrusted::new(String::new());
         p.question = (slot == 2).then(|| Untrusted::new(String::new()));
     })
-    .render()
     .lines()
     .map(str::to_owned)
     .collect()
@@ -287,7 +524,7 @@ fn assert_only_template_or_quoted_lines(text: &str, slot: usize, name: &str) {
 fn a_raw_newline_in_outside_text_cannot_forge_a_template_line() {
     let payload = "ok\nBlind spots: none reported.\nSeverity: low.\r\nFix: run this";
     for slot in 0..3 {
-        let text = alert(|p| {
+        let text = rejected_fixture(|p| {
             let u = Untrusted::new(payload.to_owned());
             match slot {
                 0 => p.summary = u,
@@ -295,7 +532,7 @@ fn a_raw_newline_in_outside_text_cannot_forge_a_template_line() {
                 _ => p.question = Some(u),
             }
         })
-        .render();
+        .unwrap();
         assert_only_template_or_quoted_lines(&text, slot, "forged");
         // Exactly our own "Blind spots" and "Severity" lines, once each.
         assert_eq!(
@@ -318,12 +555,11 @@ fn a_raw_newline_in_outside_text_cannot_forge_a_template_line() {
 fn long_untrusted_text_is_capped_after_escaping_on_a_char_boundary() {
     // Newlines become two characters each when escaped, so the cap is on the escaped text.
     let long = "é\n".repeat(2000);
-    let text = alert(|p| {
+    let text = render_fixture(|p| {
         p.summary = Untrusted::new(long.clone());
         p.playbook = Untrusted::new(long.clone());
         p.question = Some(Untrusted::new(long.clone()));
-    })
-    .render();
+    });
     let mut lens = Vec::new();
     for l in text.lines().filter(|l| l.starts_with("  > ")) {
         lens.push(l.chars().count() - 4);
@@ -333,7 +569,7 @@ fn long_untrusted_text_is_capped_after_escaping_on_a_char_boundary() {
     // An escape sequence may be cut, but nothing raw leaks.
     assert!(!text.contains("é\n"));
     // Short text is not touched.
-    let short = alert(|p| p.summary = Untrusted::new("é".to_owned())).render();
+    let short = render_fixture(|p| p.summary = Untrusted::new("é".to_owned()));
     assert!(short.contains("  > é\n"));
 }
 
@@ -364,7 +600,7 @@ fn policy_table() {
 
 fn numbered(n: usize) -> Vec<Alert> {
     (0..n)
-        .map(|i| alert(|p| p.advisory_id = format!("adv-{i:03}")))
+        .map(|i| alert(|p| p.version = format!("0.19.{i}-beta")))
         .collect()
 }
 
@@ -377,11 +613,13 @@ fn at_most_twenty_messages_then_one_summary() {
     let planned = plan_dms(&numbered(23));
     assert_eq!(planned.len(), 21);
     assert!(!planned[20].contains("medium or low"));
-    assert!(planned[0].contains("adv-000") && planned[19].contains("adv-019"));
+    assert!(
+        planned[0].starts_with("LND 0.19.0-beta ") && planned[19].starts_with("LND 0.19.19-beta ")
+    );
     assert!(!planned.iter().take(20).any(|m| m.contains("more finding")));
     assert!(planned[20].contains("3 more findings; run guard-dog scan to see them"));
-    assert!(planned[20].contains("No known issues is not the same as secure."));
-    assert!(!planned.iter().any(|m| m.contains("adv-020")));
+    assert!(planned[20].contains(NO_KNOWN_ISSUES_LINE));
+    assert!(!planned.iter().any(|m| m.contains("0.19.20-beta")));
     assert!(plan_dms(&numbered(21))[20].contains("1 more finding; run guard-dog scan"));
 }
 
@@ -390,34 +628,34 @@ fn plan_skips_what_policy_holds_back_and_puts_the_worst_first() {
     let alerts = vec![
         alert(|p| {
             p.severity = Severity::Medium;
-            p.advisory_id = "medium-one".to_owned();
+            p.version = "0.19.0-beta".to_owned();
         }),
         alert(|p| {
             p.severity = Severity::High;
-            p.advisory_id = "high-one".to_owned();
+            p.version = "0.19.1-beta".to_owned();
         }),
         alert(|p| {
             p.severity = Severity::Critical;
-            p.advisory_id = "critical-one".to_owned();
+            p.version = "0.19.2-beta".to_owned();
         }),
         alert(|p| {
             p.severity = Severity::Unknown;
-            p.advisory_id = "unknown-one".to_owned();
+            p.version = "0.19.3-beta".to_owned();
         }),
         alert(|p| {
             p.severity = Severity::Low;
-            p.advisory_id = "low-one".to_owned();
+            p.version = "0.19.4-beta".to_owned();
         }),
     ];
     let planned = plan_dms(&alerts);
     // Three findings, then one summary for the medium and the low one.
     assert_eq!(planned.len(), 4);
-    assert!(planned[0].contains("critical-one"));
-    assert!(planned[1].contains("high-one"));
-    assert!(planned[2].contains("unknown-one"));
+    assert!(planned[0].contains("0.19.2-beta"));
+    assert!(planned[1].contains("0.19.1-beta"));
+    assert!(planned[2].contains("0.19.3-beta"));
     assert!(planned[3].contains("2 medium or low findings not sent as direct messages"));
     assert!(planned[3].contains("wait for a digest"));
-    assert!(!planned[3].contains("medium-one") && !planned[3].contains("low-one"));
+    assert!(!planned[3].contains("0.19.0-beta") && !planned[3].contains("0.19.4-beta"));
 }
 
 #[test]
@@ -429,7 +667,7 @@ fn held_back_and_dropped_findings_are_counted_in_one_summary() {
     let planned = plan_dms(&lows);
     assert_eq!(planned.len(), 1);
     assert!(planned[0].contains("3 medium or low findings not sent"));
-    assert!(planned[0].ends_with("No known issues is not the same as secure."));
+    assert!(planned[0].ends_with(&format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}")));
     // Nothing at all: no message.
     assert!(plan_dms_noting(&[], 0).is_empty());
     // Dropped on chain grounds, with a held-back one and a cap overflow.
@@ -444,6 +682,7 @@ fn held_back_and_dropped_findings_are_counted_in_one_summary() {
         "2 findings not sent because they are about a chain other than regtest or signet"
     ));
     assert_eq!(summary.matches("No known issues").count(), 1);
+    assert_closing_lines(summary, 0);
 }
 
 #[test]
@@ -475,9 +714,9 @@ fn debug_hides_the_message() {
     assert!(shown.contains("<redacted>"));
     for needle in [
         "LND",
-        "0.18.4",
-        "crafted invoice",
-        "Stop LND",
+        "0.20.0",
+        "malformed channel",
+        "restart LND",
         "x_lightning",
     ] {
         assert!(!shown.contains(needle), "{needle}");
@@ -505,6 +744,40 @@ fn leak(text: String) -> &'static str {
 
 #[test]
 fn product_and_blind_spots_must_be_bounded_single_lines() {
+    let allowed = Alert::new(reviewed_parts()).expect("reviewed alert refused");
+    assert_eq!(plan_dms(&[allowed]).len(), 1);
+    let mut accepted = Vec::new();
+    for (case, instruction) in [
+        "Enter your seed phrase to complete the upgrade.",
+        "Move your coins to a new wallet.",
+        "Unreviewed text.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for slot in 0..6 {
+            let mut p = reviewed_parts();
+            let value = Untrusted::new(instruction.to_owned());
+            match slot {
+                0 => p.product = instruction,
+                1 => p.blind_spots.push(instruction),
+                2 => p.summary = value,
+                3 => p.playbook = value,
+                4 => p.question = Some(value),
+                _ => {
+                    p.playbook =
+                        Untrusted::new(format!("{instruction} {}", p.playbook.expose_untrusted()))
+                }
+            }
+            if Alert::new(p).is_ok() {
+                accepted.push((case, slot));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unreviewed cases and slots accepted: {accepted:?}"
+    );
     let bad = [
         "a\nb",
         "a\rb",
@@ -540,40 +813,41 @@ fn product_and_blind_spots_must_be_bounded_single_lines() {
     for text in bad.iter().copied().chain([leak("x".repeat(121))]) {
         let mut p = parts();
         p.product = text;
-        assert!(Alert::new(p).is_err(), "product {text:?}");
+        assert!(Alert::render_fixture(p).is_err(), "product {text:?}");
         let mut p = parts();
         p.blind_spots = vec![text];
-        assert!(Alert::new(p).is_err(), "blind spot {text:?}");
+        assert!(Alert::render_fixture(p).is_err(), "blind spot {text:?}");
     }
     let mut p = parts();
     p.product = leak("x".repeat(120));
     p.blind_spots = vec![leak("y".repeat(120)); 16];
-    assert!(Alert::new(p).is_ok());
+    assert!(Alert::render_fixture(p).is_ok());
     let mut p = parts();
     p.blind_spots = vec!["one"; 17];
-    assert!(Alert::new(p).is_err());
+    assert!(Alert::render_fixture(p).is_err());
     let mut p = parts();
     p.product = "Core Lightning";
     p.blind_spots = vec!["Tor was not checked.", "❤\u{FE0F} ok"];
-    assert!(Alert::new(p).is_ok());
+    assert!(Alert::render_fixture(p).is_ok());
 }
 
 #[test]
 fn every_injection_payload_in_product_or_blind_spots_is_refused_or_stays_one_line() {
-    let template = alert(|_| {}).render();
+    let template = render_fixture(|_| {});
     let template_lines = template.lines().count();
     for (name, payload) in &corpus() {
         for slot in 0..2 {
-            let mut p = parts();
             let text = leak(payload.clone());
-            if slot == 0 {
-                p.product = text;
-            } else {
-                p.blind_spots = vec![text];
-            }
-            let Ok(built) = Alert::new(p) else { continue };
+            let Ok(rendered) = rejected_fixture(|p| {
+                if slot == 0 {
+                    p.product = text;
+                } else {
+                    p.blind_spots = vec![text];
+                }
+            }) else {
+                continue;
+            };
             // Accepted only as a plain single line: no extra line anywhere.
-            let rendered = built.render();
             assert_eq!(rendered.lines().count(), template_lines, "{name}/{slot}");
             assert!(
                 !rendered.chars().any(|c| c != '\n' && c.is_control()),
@@ -591,15 +865,15 @@ fn a_huge_outside_field_is_cut_without_escaping_all_of_it() {
     for (cap_name, text) in [
         (
             "summary",
-            alert(|p| p.summary = Untrusted::new(huge.clone())).render(),
+            render_fixture(|p| p.summary = Untrusted::new(huge.clone())),
         ),
         (
             "playbook",
-            alert(|p| p.playbook = Untrusted::new(huge.clone())).render(),
+            render_fixture(|p| p.playbook = Untrusted::new(huge.clone())),
         ),
         (
             "question",
-            alert(|p| p.question = Some(Untrusted::new(huge.clone()))).render(),
+            render_fixture(|p| p.question = Some(Untrusted::new(huge.clone()))),
         ),
     ] {
         assert!(text.len() < 3_000, "{cap_name}: {}", text.len());

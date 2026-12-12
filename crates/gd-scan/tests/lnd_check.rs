@@ -5,6 +5,7 @@ use gd_core::{
     Untrusted,
     catalog::{self, Call, CallKind, ProbeKind},
 };
+use gd_notify::alert::{NO_KNOWN_ISSUES_LINE, SCAM_LINE};
 use gd_scan::{
     ScanError,
     lnd::{Finding, LndSource, scan_lnd_with_corpus, scan_lnd_with_euid},
@@ -321,6 +322,171 @@ fn advisory_steps_reach_the_report_and_the_dm_whole() {
     assert_eq!(checked, 26, "a different number of findings was checked");
 }
 
+fn holds_a_link(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    if text.contains("://") {
+        return true;
+    }
+
+    let at_boundary = |at: usize| !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
+    if text.match_indices("www.").any(|(at, _)| at_boundary(at)) {
+        return true;
+    }
+
+    let schemes = [
+        "http:",
+        "https:",
+        "ws:",
+        "wss:",
+        "ftp:",
+        "mailto:",
+        "nostr:",
+        "lightning:",
+        "bitcoin:",
+        "tel:",
+    ];
+    if schemes.iter().any(|scheme| {
+        text.match_indices(scheme).any(|(at, matched)| {
+            at_boundary(at) && text[at + matched.len()..].starts_with(|c: char| !c.is_whitespace())
+        })
+    }) {
+        return true;
+    }
+
+    text.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let host = token.split(['/', ':', '?', '#']).next().unwrap_or_default();
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && matches!(
+                host.rsplit_once('.'),
+                Some((
+                    _,
+                    "com"
+                        | "org"
+                        | "net"
+                        | "io"
+                        | "dev"
+                        | "app"
+                        | "xyz"
+                        | "info"
+                        | "engineering"
+                        | "onion"
+                        | "link"
+                ))
+            )
+    })
+}
+
+#[test]
+fn the_link_check_catches_planted_links() {
+    let cases = [
+        ("https://example.com", true),
+        ("HTTP://EXAMPLE.COM/x", true),
+        ("wss://relay.example", true),
+        ("see www.example.com now", true),
+        ("example.com", true),
+        ("go to example.org/path.", true),
+        ("(example.io)", true),
+        ("example.com:443", true),
+        ("abcdef.onion", true),
+        ("nostr:npub1example", true),
+        ("lightning:lnbc1example", true),
+        ("bitcoin:bc1example", true),
+        ("mailto:a@example.com", true),
+        ("ipfs://bafyexample", true),
+        ("visit www.example", true),
+        ("http:example", true),
+        ("HTTPS:example", true),
+        ("ws:relay", true),
+        ("wss:relay", true),
+        ("ftp:example", true),
+        ("tel:123", true),
+        ("", false),
+        ("LND: a peer sending heavy message traffic", false),
+        ("Core Lightning: a crash", false),
+        ("Bitcoin: a note", false),
+        ("set nobootstrap=true in lnd.conf.", false),
+        ("Guard Dog scan: LND at 127.0.0.1:8080", false),
+        ("Update to 0.20.2-beta or later.", false),
+        ("Checked: 2026-11-17 12:00 UTC.", false),
+        ("Is port 9735 open?", false),
+        ("awww. nice", false),
+        ("follows:this", false),
+        (SCAM_LINE, false),
+        (NO_KNOWN_ISSUES_LINE, false),
+    ];
+    for (index, (text, expected)) in cases.into_iter().enumerate() {
+        assert!(holds_a_link(text) == expected, "case {}", index + 1);
+    }
+}
+
+#[test]
+fn no_report_dm_or_summary_holds_a_link() {
+    let mut reports = 0;
+    let mut dms = 0;
+    let mut summaries = 0;
+    for version in [
+        "0.16.4-beta",
+        "0.17.0-beta",
+        "0.18.4-beta",
+        "0.18.5-beta",
+        "0.19.0-beta",
+        "0.19.3-beta",
+        "0.20.0-beta",
+        "0.20.1-beta",
+        "0.20.2-beta",
+        "0.21.0-beta",
+        "0.21.1-beta",
+        "0.20.0-beta commit=x",
+    ] {
+        let report = scan_lnd_with_euid(&Fake::new(version), Some(1000))
+            .unwrap_or_else(|_| panic!("report {version}"));
+        assert!(!holds_a_link(&render(&report)), "report {version}");
+        reports += 1;
+
+        let alerts = alerts(&report, 0).unwrap_or_else(|_| panic!("DM {version}"));
+        for alert in &alerts {
+            assert!(!holds_a_link(&alert.render()), "DM {version}");
+            dms += 1;
+        }
+
+        // One dropped finding forces a summary even when there are no alerts.
+        let messages = gd_notify::alert::plan_dms_noting(&alerts, 1);
+        let summary = messages
+            .last()
+            .unwrap_or_else(|| panic!("summary {version}"));
+        assert!(summary.ends_with(SCAM_LINE), "summary ending {version}");
+        assert!(!summary.starts_with("LND "), "summary opening {version}");
+        assert!(!holds_a_link(summary), "summary {version}");
+        summaries += 1;
+    }
+    assert_eq!(reports, 12);
+    assert_eq!(dms, 26);
+    assert_eq!(summaries, 12);
+}
+
+#[test]
+fn no_corpus_summary_or_step_holds_a_link() {
+    let corpus = gd_scan::lnd::embedded_corpus();
+    assert_eq!(corpus.len(), 23);
+    for &(file, bytes) in corpus {
+        let advisory =
+            gd_advisories::parse_advisory_from(bytes, gd_advisories::Source::GuardDogCorpus)
+                .unwrap_or_else(|_| panic!("{file}"));
+        let summary = advisory.summary.unwrap_or_else(|| panic!("{file} summary"));
+        assert!(!holds_a_link(summary.expose_untrusted()), "{file} summary");
+        assert!(!advisory.curation.playbook.is_empty(), "{file} playbook");
+        for (index, step) in advisory.curation.playbook.iter().enumerate() {
+            assert!(
+                !holds_a_link(step.expose_untrusted()),
+                "{file} step {}",
+                index + 1
+            );
+        }
+    }
+}
+
 #[test]
 fn gossip_dm_keeps_single_fix_guidance() {
     let report = scan_lnd_with_euid(&Fake::new("0.20.0-beta"), Some(1000)).unwrap();
@@ -553,6 +719,7 @@ fn other_fixes_must_be_newer_and_clear_every_range() {
 fn confirmed_fix_preserves_the_curated_playbook() {
     let record = format!(
         r#"{{"id": "x_test-1", "modified": "2026-11-17T00:00:00Z",
+        "summary": "ok\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\nend",
         "affected": [{}], "database_specific": {{"guard_dog": {{"playbook": ["Read the release notes."]}}}}}}"#,
         entry(&range(OPENING)),
     );
@@ -566,6 +733,13 @@ fn confirmed_fix_preserves_the_curated_playbook() {
         matches!(report.findings(), [Finding::AffectedVersion(details)]
         if details.fixed() == ["0.20.2-beta"] && details.playbook().expose_untrusted() == "Read the release notes.")
     );
+    let output = render(&report);
+    let escaped = format!(r"  ok\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\nend");
+    assert!(
+        output.lines().any(|line| line == escaped),
+        "summary lost or split"
+    );
+    assert_report_ending(&output, 0);
 }
 
 #[test]
@@ -829,19 +1003,43 @@ fn embedded_corpus_matches_the_directory() {
     }
 }
 
-#[test]
-fn reports_never_promise_safety() {
-    let mut fakes: Vec<_> = CASES
+fn report_cases() -> impl Iterator<Item = Fake> {
+    CASES
         .iter()
         .map(|(version, _)| Fake::new(version))
-        .collect();
-    fakes.extend([Fake::new("0.20.0-beta commit=x"), two_chains()]);
-    for fake in fakes {
+        .chain([Fake::new("0.20.0-beta commit=x"), two_chains()])
+}
+
+fn assert_report_ending(output: &str, case: usize) {
+    let ending = format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\n");
+    assert!(output.ends_with(&ending), "wrong ending in case {case}");
+    for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
+        assert!(
+            output.lines().filter(|line| *line == closing).count() == 1,
+            "wrong closing line count in case {case}"
+        );
+    }
+}
+
+#[test]
+fn every_scan_report_ends_with_the_closing_lines() {
+    let mut checked = 0;
+    for fake in report_cases() {
+        let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
+        assert_report_ending(&output, checked);
+        checked += 1;
+    }
+    assert!(checked == 8, "wrong report count");
+}
+
+#[test]
+fn reports_never_promise_safety() {
+    for fake in report_cases() {
         let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
         let mut text = String::new();
         let mut lines = output.lines();
         while let Some(line) = lines.next() {
-            if line == "No known issues is not the same as secure." {
+            if line == NO_KNOWN_ISSUES_LINE {
                 continue;
             }
             if let Some((prefix, rest)) = line.split_once(". That is not a promise that this version is safe: the list is small and only knows what is in it.")
