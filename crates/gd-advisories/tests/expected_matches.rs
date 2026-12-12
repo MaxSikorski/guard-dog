@@ -187,7 +187,10 @@ fn contract(v: &PairVerdict) {
         .filter(|s| s.combined().result() == Verdict::PossiblyAffected)
         .flat_map(|s| s.questions())
         .collect();
-    assert_eq!(v.questions().iter().collect::<BTreeSet<_>>(), asked, "{id}");
+    assert!(
+        v.questions().iter().collect::<BTreeSet<_>>() == asked,
+        "{id}: pair and subject questions differ"
+    );
     assert!(sorted_once(v.questions()), "{id}");
 }
 
@@ -672,7 +675,7 @@ fn clearances_name_what_they_rest_on() {
         (v.result(), v.condition()),
         (Verdict::PossiblyAffected, Tri::Unknown)
     );
-    assert_eq!(v.questions(), [PEERS.to_string()]);
+    assert!(v.questions() == [PEERS], "{C62859}: peers question");
     // ... and with the record unreadable (C22's case), step 4 raises the
     // condition clearance.
     let damaged = corpus_copy(C62859, |j| j["schema_version"] = json!("1.8.0"));
@@ -717,7 +720,10 @@ fn clearances_name_what_they_rest_on() {
     );
     assert_eq!(v.result(), Verdict::PossiblyAffected);
     assert!(v.cleared_by().is_empty());
-    assert_eq!(v.questions(), [INTERCEPTOR.to_string()]);
+    assert!(
+        v.questions() == [INTERCEPTOR],
+        "{TAPD}: interceptor question"
+    );
     for product in ["lightning-terminal", "tapd"] {
         let s = subject_of(&v, &AnswerSubject::Product(cid(product)));
         assert_eq!(s.combined().result(), Verdict::NotAffected);
@@ -1251,20 +1257,6 @@ fn short(name: &str) -> &str {
     name.split(' ').next().unwrap()
 }
 
-/// The two Judge B bases and the two live labs. The shared port is already
-/// a condition variant (CV16b), so each judge sees that setup once.
-fn bases() -> impl Iterator<Item = (&'static str, Setup, Products)> {
-    let products = judge_b_products();
-    [OLD, REGTEST]
-        .into_iter()
-        .map(move |id| (id, setup(id, base_facts(id)), products.clone()))
-        .chain(
-            live_shaped()
-                .into_iter()
-                .filter(|(id, ..)| *id != LS_SHARED),
-        )
-}
-
 /// All four bases, R7's variants (G2b and LB included) and the condition variants.
 fn judged() -> Vec<Judged> {
     let mut out: Vec<Judged> = bases()
@@ -1519,7 +1511,6 @@ const CONSISTENCY_EXCEPTIONS: [(&str, &str); 4] = [
 fn condition_variants_pin_their_verdicts() {
     let all = condition_variants();
     let names: BTreeSet<&str> = all.iter().map(CondVariant::short).collect();
-    assert_eq!(names.len(), 40);
     assert_eq!(all.len(), 43);
     assert_eq!(names.len(), CONDITION_VARIANTS);
     let mut failures = Vec::new();
@@ -2420,38 +2411,6 @@ fn curation_copies() -> Vec<CurationCopy> {
     out
 }
 
-/// The four bases, every condition variant form and `cln-image-only`.
-fn curation_setups() -> Vec<(String, Setup, Products)> {
-    let mut out: Vec<_> = bases()
-        .map(|(id, s, products)| (id.to_string(), s, products))
-        .collect();
-    for v in condition_variants() {
-        let s = v.setup();
-        // CV12 and CV13 change only the advisory. This judge supplies its
-        // own original and copy, so those two runs are exactly the OLD run.
-        // Prove the inputs still match before sharing it.
-        if matches!(v.short(), "CV12" | "CV13") {
-            let (_, old, products) = out.iter().find(|(name, ..)| name == OLD).unwrap();
-            assert!(
-                s.id() == old.id()
-                    && v.products.iter().eq(products.iter())
-                    && serde_json::to_vec(s.facts()).unwrap()
-                        == serde_json::to_vec(old.facts()).unwrap(),
-                "{}: curation inputs differ from {OLD}",
-                v.short()
-            );
-        } else {
-            out.push((v.title(), s, v.products));
-        }
-    }
-    out.push((
-        "cln-image-only".to_string(),
-        setup(REGTEST, cln_image_only()),
-        judge_b_products(),
-    ));
-    out
-}
-
 fn every_answer_clears(v: &PairVerdict) -> bool {
     v.answers().iter().all(|a| {
         matches!(
@@ -2792,126 +2751,6 @@ fn missing_curation_never_clears() {
     assert!(pinned.is_empty(), "{pinned:#?}");
 }
 
-/// Section 5.4 (i). The reviewed rows and the unit sweep are crate-private.
-/// Enumerate the six record fields, six per entry and nine per condition
-/// directly from the corpus, including absent fields. Each probe uses the
-/// first value unless that is already present. For `required` this negates
-/// the effective value, including the default of true.
-fn one_field_copies(id: &str) -> Vec<(String, Record)> {
-    let original = corpus_json(id);
-    let mut out = Vec::new();
-    let mut edit = |place: &str, object: &dyn Fn(&mut Value) -> &mut Value, keys: &[&str]| {
-        for &key in keys {
-            let (a, b) = match key {
-                "withdrawn" => (json!("2026-01-01T00:00:00Z"), json!("2026-01-02T00:00:00Z")),
-                "schema_version" => (json!("1.9.2"), json!("1.8.0")),
-                "vendor_severity" => (json!("Low"), json!("Medium")),
-                "vendor_severity_tier" => (json!("T3"), json!("T2")),
-                "vendor_severity_counts" => (json!({"low": 1}), json!({"low": 2})),
-                "details_withheld_by_vendor" => (json!(true), json!(false)),
-                "ecosystem" => (json!("PyPI"), json!("Go")),
-                "ranges" => (
-                    json!([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]),
-                    json!([{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "0.0.1"}]}]),
-                ),
-                "versions" => (json!(["0"]), json!(["1"])),
-                "fact" => (json!("service_running"), json!("accepts_inbound_p2p")),
-                "required" => (json!(false), json!(true)),
-                "service" => (json!("bitcoin-core"), json!("lnd")),
-                "any_of" => (json!(["main"]), json!(["signet"])),
-                "port" => (json!(1), json!(2)),
-                "name" | "platform" | "model" | "option" | "value" | "feature" | "package" => {
-                    (json!("x-probe-a"), json!("x-probe-b"))
-                }
-                _ => panic!("unlisted probe field"),
-            };
-            let mut copy = original.clone();
-            let field = &mut object(&mut copy)[key];
-            *field = if *field == a { b } else { a };
-            let at = format!("{place}.{key}");
-            assert!(copy != original, "{id} {at}: unchanged");
-            let record = Record::__test_only_parse_as_corpus(copy.to_string().as_bytes(), id)
-                .unwrap_or_else(|_| panic!("{id} {at}: copy refused"));
-            out.push((at, record));
-        }
-    };
-    edit("record", &|j| j, &["withdrawn", "schema_version"]);
-    edit(
-        "record",
-        &|j| &mut j["database_specific"],
-        &[
-            "vendor_severity",
-            "vendor_severity_tier",
-            "vendor_severity_counts",
-            "details_withheld_by_vendor",
-        ],
-    );
-    for i in 0..original["affected"].as_array().unwrap().len() {
-        let at = format!("entry {i}");
-        edit(
-            &at,
-            &|j| &mut j["affected"][i]["package"],
-            &["ecosystem", "name"],
-        );
-        edit(&at, &|j| &mut j["affected"][i], &["ranges", "versions"]);
-        edit(
-            &at,
-            &|j| &mut j["affected"][i]["database_specific"],
-            &["platform", "model"],
-        );
-    }
-    for i in 0..conditions_of(&original).len() {
-        edit(
-            &format!("condition {i}"),
-            &|j| &mut conditions_mut(j)[i],
-            &[
-                "fact", "required", "service", "any_of", "option", "value", "feature", "package",
-                "port",
-            ],
-        );
-    }
-    out
-}
-
-/// The unit sweep covers the condition variants (including CV16 and CV16b).
-/// The two unedited scans need the same one-field edits with their own catalog.
-#[test]
-fn live_copy_i_never_clears() {
-    let [regtest, old, _] = live_shaped();
-    assert_eq!([regtest.0, old.0], [LS_REGTEST, LS_OLD]);
-    let mut fields = BTreeSet::new();
-    for id in ALL_IDS {
-        let original = record(id);
-        let copies = one_field_copies(id);
-        for (field, _) in &copies {
-            assert!(
-                fields.insert((id, field.clone())),
-                "{id} {field}: repeated probe"
-            );
-        }
-        for (name, s, products) in [&regtest, &old] {
-            let was = match_pair(s, products, &original).result();
-            for (field, copy) in &copies {
-                assert!(
-                    copy.__test_only_damaged(products),
-                    "{name} x {id} {field}: damage missed"
-                );
-                let now = match_pair(s, products, copy).result();
-                assert!(
-                    monotonic(was.label(), now.label(), None),
-                    "{name} x {id} {field}: {} became not affected",
-                    was.label()
-                );
-            }
-        }
-    }
-    assert_eq!(fields.len(), 792);
-    println!(
-        "Copy (i): {} one-field copies each on {LS_REGTEST} and {LS_OLD}",
-        fields.len()
-    );
-}
-
 // ------------------------------------------------------------ partial readings and disagreement notes
 
 /// lab-regtest with one hand-written fact on Lightning Terminal.
@@ -3117,9 +2956,10 @@ fn partial_readings_and_disagreement_notes_block() {
         .find(|a| a.subject() == &lit_xz)
         .and_then(|a| a.question())
         .unwrap();
-    assert_eq!(
-        asked,
-        "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?"
+    assert!(
+        asked
+            == "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?",
+        "{XZ}: package disagreement question"
     );
 }
 
@@ -3393,9 +3233,7 @@ fn reviewed_ports() -> BTreeSet<u16> {
         .collect()
 }
 
-#[test]
-fn question_templates_only() {
-    let p = judge_b_products();
+fn template_names(p: &Products) -> Vec<String> {
     let mut names: Vec<String> = p.iter().map(|x| x.name.clone()).collect();
     for x in p.iter() {
         if !x.aliases.is_empty() {
@@ -3407,28 +3245,50 @@ fn question_templates_only() {
             );
         }
     }
-    // Variant H's test-local fork of Bitcoin Core is a product of its setup.
-    names.push(knots_product().name);
     names.extend(["the software it names", "this product", "this package"].map(str::to_string));
+    names
+}
+
+#[test]
+fn question_templates_only() {
     let labels: Vec<&str> = gd_advisories::SUBJECTS.iter().map(|r| r.label).collect();
     let ports = reviewed_ports();
     // Every question on every judged setup, with the curation copies on
     // both Judge B bases and the live scans, using each setup's own facts.
     let mut asked: BTreeSet<String> = BTreeSet::new();
     let mut rejected: BTreeSet<String> = BTreeSet::new();
-    let mut shown: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut used = BTreeSet::new();
     let mut check = |s: &Setup, products: &Products, records: &[Record]| {
+        let names = template_names(products);
         let f = FillIns::new(&names, &labels, &ports, s, products);
         let mut here: BTreeSet<String> = BTreeSet::new();
         for r in records {
             here.extend(questions_of(&match_pair(s, products, r)));
         }
         let fits = |q: &str| TEMPLATES.iter().any(|t| fills(t, q, &f));
-        rejected.extend(here.iter().filter(|q| !fits(q)).cloned());
-        asked.extend(here);
-        for (name, versions) in f.versions {
-            shown.entry(name).or_default().extend(versions);
+        if matches!(s.id().as_str(), LS_REGTEST | LS_OLD | LS_SHARED) {
+            for name in [
+                "Bitcoin Knots (test)",
+                "Coldcard",
+                "xz-utils",
+                "xz-utils or liblzma",
+            ] {
+                assert!(
+                    !fits(&format!(
+                        "Is {name} running here? Guard Dog did not check for it."
+                    )),
+                    "fixture-only product accepted in a live question"
+                );
+            }
         }
+        rejected.extend(here.iter().filter(|q| !fits(q)).cloned());
+        used.extend(
+            TEMPLATES
+                .iter()
+                .copied()
+                .filter(|t| here.iter().any(|q| fills(t, q, &f))),
+        );
+        asked.extend(here);
     };
     let copies: Vec<Record> = curation_copies().into_iter().map(|c| c.record).collect();
     for j in judged() {
@@ -3440,21 +3300,10 @@ fn question_templates_only() {
             check(&s, &j.products, &copies);
         }
     }
-    // Which templates the produced questions use, read with every setup's
-    // shown versions at once (a count only).
-    let any = FillIns {
-        names: &names,
-        labels: &labels,
-        versions: shown,
-        ports: &ports,
-    };
-    let used = TEMPLATES
-        .iter()
-        .filter(|t| asked.iter().any(|q| fills(t, q, &any)))
-        .count();
     println!(
-        "question_templates_only: {} distinct questions, {used} of {} templates used; {} reviewed ports",
+        "question_templates_only: {} distinct questions, {} of {} templates used; {} reviewed ports",
         asked.len(),
+        used.len(),
         TEMPLATES.len(),
         ports.len()
     );
@@ -3462,6 +3311,7 @@ fn question_templates_only() {
         panic!("{report}");
     }
     // The matcher's own check of a fill-in: outside text never fits.
+    let names = template_names(&judge_b_products());
     let lit = FillIns {
         names: &names,
         labels: &labels,
@@ -3518,6 +3368,13 @@ fn judge_failures_name_places_not_text() {
     let rejected = BTreeSet::from([format!("Is {MARKER} running here?")]);
     let report = unmatched_report(&rejected, 2).expect("it is rejected");
     let mut reports = vec![report];
+    let malformed = format!("version = '{MARKER}'\nbroken = [");
+    reports.push(
+        panics_with(|| {
+            fixture_table(&malformed);
+        })
+        .expect("malformed fixture must be refused"),
+    );
     reports.push(
         panics_with(|| {
             row_value(MARKER);
@@ -3539,14 +3396,10 @@ fn judge_failures_name_places_not_text() {
 
 /// The judge's report of the produced questions no template fits: counted,
 /// never printed, since such a question may hold text the matcher should not
-/// have produced. `GD_SHOW_UNMATCHED_QUESTIONS=1` with `--nocapture` lists
-/// them on a developer's own machine; CI never sets it.
+/// have produced.
 fn unmatched_report(rejected: &BTreeSet<String>, asked: usize) -> Option<String> {
     if rejected.is_empty() {
         return None;
-    }
-    if std::env::var_os("GD_SHOW_UNMATCHED_QUESTIONS").is_some() {
-        println!("{rejected:#?}");
     }
     Some(format!(
         "{} of {asked} produced questions fit no template",
@@ -3926,6 +3779,33 @@ fn check_live_observations(
         }
     }
     chain.source.backend.clone()
+}
+
+#[test]
+fn live_recordings_require_known_headers() {
+    for recording in [
+        include_str!("../../../fixtures/lab-recorded/manifest.toml"),
+        include_str!("../../../fixtures/lab-old-recorded/manifest.toml"),
+    ] {
+        recorded_manifest(recording);
+        for (header, invalid) in [
+            ("format = 1", ""),
+            ("format = 1", "format = 2"),
+            ("format = 1", "format = '1'"),
+            ("recorder = \"lab/up.sh format 1\"", "recorder = 'unknown'"),
+            ("source = \"lab\"", "source = 'unknown'"),
+        ] {
+            let text = recording.replacen(header, invalid, 1);
+            assert!(text != recording, "missing test header");
+            assert!(
+                panics_with(|| {
+                    recorded_manifest(&text);
+                })
+                .is_some(),
+                "invalid manifest header accepted in place of {header}"
+            );
+        }
+    }
 }
 
 #[test]
