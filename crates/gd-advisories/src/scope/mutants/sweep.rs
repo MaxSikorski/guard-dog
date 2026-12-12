@@ -7,8 +7,8 @@
 //! or record row record uncertainty, with R7's answers exactly the original's,
 //! every clearing answer converted, plus at most one parsed positive for a
 //! subject that had none: Revision 16 (3) and Revision 17), and never makes a
-//! pair not affected that was not, on both Judge B bases, every condition
-//! variant and `cln-image-only`.
+//! pair not affected that was not, on the same 46 setups as the other
+//! curation copies, each with its own products.
 //!
 //! Test code only: `scope.rs` declares the grandparent module `#[cfg(test)]`.
 
@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 
 use super::common::*;
 use crate::condition::read_condition_shapes;
-use crate::matcher::{Verdict, match_pair};
+use crate::matcher::{PairVerdict, Verdict, match_pair};
 use crate::pins::{self, Pin, PinField, PinPlace, REVIEWED_FIELDS, canonical_json, derive_rows};
-use crate::range::UnknownReason;
-use crate::range::VersionEvidence;
+use crate::range::{self, Place, UnknownReason, VersionEvidence};
 use crate::scope::{
     AnswerSubject, EntryAnswer, EntryFix, EntryOutcome, EntryReading, Intake, Products, Record,
-    Setup, UncorroboratedReason, record_damaged, record_uncertain, version_answers,
+    Setup, UncorroboratedReason, located_for, presence, record_damaged, record_uncertain,
+    version_answers,
 };
 
 /// The field's JSON key.
@@ -161,60 +161,61 @@ fn clearing(o: &EntryOutcome) -> bool {
     )
 }
 
-/// What an original answer must become on an entry or record row's copy.
-#[derive(Debug)]
-enum Becomes {
-    /// The same outcome.
-    Same(EntryOutcome),
-    /// `RecordUncertain` (a clearing answer).
-    RecordUncertain,
-    /// `Version(Unknown { reason: RecordUncertain })`, the evaluator's own
-    /// answer on a `SchemaVersion` copy (Revision 17).
-    UnknownVersion,
-}
-
-impl Becomes {
-    /// Section 5.4, Revision 16 (3): every clearing answer becomes
-    /// `RecordUncertain`, every other answer stays as it was. Revision 17: on
-    /// the `SchemaVersion` copies, whose `UnexpectedSchemaVersion` gap makes
-    /// the evaluator answer before R7 converts anything, an answer the
-    /// original reached through an evaluator `OutOfRange` (a
-    /// `Version(OutOfRange)`, or an `Uncorroborated` built on one, which is
-    /// the one with a reported version) is `Version(Unknown { RecordUncertain })`.
-    fn of(pin: &Pin, a: &EntryAnswer) -> Becomes {
-        let schema = pin.field == PinField::SchemaVersion;
-        match a.outcome() {
-            EntryOutcome::Version(VersionEvidence::OutOfRange) if schema => Becomes::UnknownVersion,
-            EntryOutcome::Uncorroborated(_) if schema && a.reported().is_some() => {
-                Becomes::UnknownVersion
-            }
-            o if clearing(o) => Becomes::RecordUncertain,
-            o => Becomes::Same(o.clone()),
-        }
+/// An original answer must come from the reviewed reading even if a parsed
+/// positive would give the same outcome. Revision 17's schema probe reaches
+/// the evaluator's guard first, including for a reported version that was
+/// out of range but had no witness.
+fn matches_reviewed(
+    setup: &Setup,
+    products: &Products,
+    pin: &Pin,
+    before: &EntryAnswer,
+    after: &EntryAnswer,
+) -> bool {
+    if after.from_file()
+        || after.entry() != before.entry()
+        || after.product() != before.product()
+        || after.reported() != before.reported()
+        || after.shown() != before.shown()
+    {
+        return false;
     }
-
-    fn fits(&self, a: &EntryAnswer) -> bool {
-        match (self, a.outcome()) {
-            (Becomes::Same(o), got) => o == got,
-            (Becomes::RecordUncertain, got) => *got == EntryOutcome::RecordUncertain,
-            (Becomes::UnknownVersion, got) => matches!(
-                got,
-                EntryOutcome::Version(VersionEvidence::Unknown {
-                    reason: UnknownReason::RecordUncertain,
-                    ..
-                })
-            ),
-        }
+    let evaluated_out = match before.outcome() {
+        EntryOutcome::Version(VersionEvidence::OutOfRange) => true,
+        EntryOutcome::Uncorroborated(_) => before.reported().is_some(),
+        _ => false,
+    };
+    if pin.field == PinField::SchemaVersion && evaluated_out {
+        let Some(product) = before.product() else {
+            return false;
+        };
+        let expected = range::unknown(before.entry(), Place::Entry, UnknownReason::RecordUncertain);
+        let located = presence(setup, products, product);
+        return matches!(after.outcome(), EntryOutcome::Version(got @ VersionEvidence::Unknown { question, .. })
+            if *got == expected && after.question() == Some(question.as_str()))
+            && located_for(&located, before.subject())
+                .is_some_and(|item| after.decided_by() == item.sources());
+    }
+    if clearing(before.outcome()) {
+        *after.outcome() == EntryOutcome::RecordUncertain
+    } else {
+        after == before
     }
 }
 
 /// Copy (i)'s property for an entry or record row on one setup (section 5.4,
 /// Revision 16 (3) and Revision 17), per subject: the copy's answers are
-/// exactly the original's, each as [`Becomes::of`] says (entry and outcome,
+/// exactly the original's, each as [`matches_reviewed`] says (entry and outcome,
 /// as a multiset: no answer lost, changed or left clearing), plus at most one
 /// parsed `Version(InRange)` (`from_file`, fix `NoneNamed`), and only for a
 /// subject whose original answers had none.
-fn entry_row_failures(pin: &Pin, before: &[EntryAnswer], after: &[EntryAnswer]) -> Vec<String> {
+fn entry_row_failures(
+    setup: &Setup,
+    products: &Products,
+    pin: &Pin,
+    before: &[EntryAnswer],
+    after: &[EntryAnswer],
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut subjects: Vec<&AnswerSubject> =
         before.iter().chain(after).map(|a| a.subject()).collect();
@@ -225,16 +226,15 @@ fn entry_row_failures(pin: &Pin, before: &[EntryAnswer], after: &[EntryAnswer]) 
         let original: Vec<&EntryAnswer> =
             before.iter().filter(|a| a.subject() == subject).collect();
         for b in &original {
-            let want = Becomes::of(pin, b);
             match left
                 .iter()
-                .position(|a| a.entry() == b.entry() && want.fits(a))
+                .position(|a| matches_reviewed(setup, products, pin, b, a))
             {
                 Some(i) => {
                     left.remove(i);
                 }
                 None => out.push(format!(
-                    "subject {n}: entry {}'s answer is lost or not {want:?}",
+                    "subject {n}: entry {}'s reviewed answer is missing or incorrectly converted",
                     b.entry()
                 )),
             }
@@ -254,17 +254,162 @@ fn entry_row_failures(pin: &Pin, before: &[EntryAnswer], after: &[EntryAnswer]) 
         };
         let fine = match left.as_slice() {
             [] => true,
-            [a] => !had_positive && parsed_positive(a),
+            // Only an edited entry can add a positive. A record field
+            // (including schema_version) leaves all entries unchanged.
+            [a] => {
+                matches!(pin.place, PinPlace::Entry(i) if i == a.entry())
+                    && !had_positive
+                    && parsed_positive(a)
+            }
             _ => false,
         };
         if !fine {
             out.push(format!(
-                "subject {n}: {} added answers, not one parsed positive where none was",
+                "subject {n}: {} unexpected extra answers",
                 left.len()
             ));
         }
     }
     out
+}
+
+/// The verdict check applied to every copy on every setup.
+fn copy_failures(
+    setup: &Setup,
+    products: &Products,
+    pin: &Pin,
+    copy: &Record,
+    before: &PairVerdict,
+    after: &PairVerdict,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if !record_damaged(copy, products) {
+        failures.push("not damaged".into());
+    }
+    match pin.place {
+        PinPlace::Condition(_) => {
+            if after.result() == Verdict::NotAffected && before.result() != Verdict::NotAffected {
+                failures.push(format!("{} -> not-affected", before.result().label()));
+            }
+        }
+        PinPlace::Entry(_) | PinPlace::Record => {
+            if !record_uncertain(copy, products)
+                || after.result() == Verdict::NotAffected
+                || after
+                    .subjects()
+                    .iter()
+                    .any(|s| s.combined().result() == Verdict::NotAffected)
+            {
+                failures.push("record uncertainty must block every clearance".into());
+            }
+            failures.extend(entry_row_failures(
+                setup,
+                products,
+                pin,
+                before.answers(),
+                after.answers(),
+            ));
+        }
+    }
+    failures
+}
+
+/// A damaged record can leave the pair open while giving a wrong answer,
+/// or leave a previously cleared pair closed. Reject both stale readings.
+#[test]
+fn live_copy_i_rejects_unchanged_answers() {
+    let [(id, s, products), ..] = live_shaped();
+    assert_eq!(id, LS_REGTEST);
+    let all = copies();
+    let mut missed = Vec::new();
+    for (advisory, field) in [
+        (C62859, PinField::SchemaVersion),
+        (C38359, PinField::Withdrawn),
+    ] {
+        let c = all
+            .iter()
+            .find(|c| c.pin.id == advisory && c.pin.field == field)
+            .unwrap();
+        let original = match_pair(&s, &products, &record(advisory));
+        let copy = parse(c);
+        let after = match_pair(&s, &products, &copy);
+        let check = |pair| copy_failures(&s, &products, c.pin, &copy, &original, pair);
+        assert!(
+            check(&after).is_empty(),
+            "{advisory}: correct copy rejected"
+        );
+        if check(&original).is_empty() {
+            missed.push(advisory);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "unchanged answers accepted for {missed:?}"
+    );
+}
+
+#[test]
+fn copy_i_includes_each_live_case_once() {
+    let runs = curation_setups();
+    let mut names: Vec<_> = runs
+        .iter()
+        .filter(|(_, s, _)| matches!(s.id().as_str(), LS_REGTEST | LS_OLD | LS_SHARED))
+        .map(|(n, ..)| n.split_whitespace().next().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["CV16", "CV16b", LS_OLD, LS_REGTEST]);
+    assert_eq!(runs.len(), 46);
+}
+
+/// A widened range can flag Core on the old live lab only where the
+/// reviewed entry did not already flag it. Only the edited entry changed.
+#[test]
+fn live_copy_i_limits_parsed_positives() {
+    let [_, (id, s, products), _] = live_shaped();
+    assert_eq!(id, LS_OLD);
+    let all = copies();
+    for advisory in [C35202, C52911] {
+        let c = all
+            .iter()
+            .find(|c| c.pin.id == advisory && c.pin.field == PinField::Ranges)
+            .unwrap();
+        let before = version_answers(&s, &products, &record(advisory));
+        let after = version_answers(&s, &products, &parse(c));
+        let check =
+            |answers: &[EntryAnswer]| entry_row_failures(&s, &products, c.pin, &before, answers);
+        assert!(check(&after).is_empty());
+        assert_eq!(
+            after.iter().filter(|a| a.from_file()).count(),
+            usize::from(advisory == C35202)
+        );
+        let mut extra = after
+            .iter()
+            .find(|a| {
+                matches!(
+                    a.outcome(),
+                    EntryOutcome::Version(VersionEvidence::InRange(_))
+                )
+            })
+            .unwrap()
+            .clone();
+        extra.reading = EntryReading::File;
+        extra.fix = EntryFix::NoneNamed;
+        let mut duplicate = after.clone();
+        duplicate.push(extra);
+        assert!(!check(&duplicate).is_empty());
+        if advisory == C35202 {
+            let rejected = |edit: fn(&mut EntryAnswer)| {
+                let mut wrong = after.clone();
+                edit(wrong.iter_mut().find(|a| a.from_file()).unwrap());
+                !check(&wrong).is_empty()
+            };
+            assert!(rejected(|a| a.reading = EntryReading::Reviewed));
+            assert!(rejected(|a| a.fix = EntryFix::NextFixedBoundary(
+                crate::scope::FixVersion::SeeAdvisory
+            )));
+            assert!(rejected(|a| a.entry += 1));
+        }
+    }
 }
 
 /// The copy (i) copy of `id`'s row at `place`, `field`.
@@ -297,19 +442,29 @@ fn copy_i_property_has_teeth() {
     let copy = copy_of(&all, C62859, PinPlace::Record, PinField::SchemaVersion);
     let before = version_answers(&regtest, &products, &record(C62859));
     let after = version_answers(&regtest, &products, &copy);
-    assert!(entry_row_failures(pin, &before, &after).is_empty());
+    let check =
+        |answers: &[EntryAnswer]| entry_row_failures(&regtest, &products, pin, &before, answers);
+    assert!(check(&after).is_empty());
     let mut plain = after.clone();
     for a in &mut plain {
         a.outcome = EntryOutcome::RecordUncertain;
     }
-    assert!(!entry_row_failures(pin, &before, &plain).is_empty());
+    let mut no_sources = after.clone();
+    no_sources[0].decided_by.clear();
+    let mut no_question = after.clone();
+    no_question[0].question = None;
+    for broken in [plain, no_sources, no_question] {
+        assert!(!check(&broken).is_empty());
+    }
     // lab-old-synthetic x CVE-2024-52911's `withdrawn` copy: Core's in-range
     // answer dropped, changed, or given a second parsed positive.
     let pin = pin_of(C52911, PinPlace::Record, PinField::Withdrawn);
     let copy = copy_of(&all, C52911, PinPlace::Record, PinField::Withdrawn);
     let before = version_answers(&old, &products, &record(C52911));
     let after = version_answers(&old, &products, &copy);
-    assert!(entry_row_failures(pin, &before, &after).is_empty());
+    let check =
+        |answers: &[EntryAnswer]| entry_row_failures(&old, &products, pin, &before, answers);
+    assert!(check(&after).is_empty());
     let dropped: Vec<EntryAnswer> = Vec::new();
     let mut changed = after.clone();
     changed[0].outcome = EntryOutcome::Uncorroborated(UncorroboratedReason::NoClearingSource);
@@ -317,9 +472,10 @@ fn copy_i_property_has_teeth() {
     let mut parsed = after[0].clone();
     parsed.reading = EntryReading::File;
     parsed.fix = EntryFix::NoneNamed;
-    second.push(parsed);
-    for broken in [dropped, changed, second] {
-        assert!(!entry_row_failures(pin, &before, &broken).is_empty());
+    second.push(parsed.clone());
+    let parsed_only = vec![parsed];
+    for broken in [dropped, changed, second, parsed_only] {
+        assert!(!check(&broken).is_empty());
     }
 }
 
@@ -380,24 +536,6 @@ fn copy_i_exact_controls() {
     }
 }
 
-/// The setups: both bases, every condition variant form and `cln-image-only`.
-fn setups() -> Vec<(String, Setup, Products)> {
-    let products = judge_b_products();
-    let mut out: Vec<(String, Setup, Products)> = [OLD, REGTEST]
-        .into_iter()
-        .map(|id| (id.to_string(), setup(id, base_facts(id)), products.clone()))
-        .collect();
-    for v in condition_variants() {
-        out.push((v.title(), v.setup(), v.products.clone()));
-    }
-    out.push((
-        "cln-image-only".to_string(),
-        setup(REGTEST, cln_image_only()),
-        products,
-    ));
-    out
-}
-
 #[test]
 fn copy_i_generator_changes_exactly_one_row() {
     let all = copies();
@@ -438,51 +576,26 @@ fn copy_i_generator_changes_exactly_one_row() {
 #[test]
 fn copy_i_never_clears() {
     let all = copies();
-    let products = judge_b_products();
-    // Each copy reads its place's way.
-    let mut failures = Vec::new();
+    assert_eq!(all.len(), 792);
     let records: Vec<Record> = all.iter().map(parse).collect();
-    let bases = [
-        setup(OLD, base_facts(OLD)),
-        setup(REGTEST, base_facts(REGTEST)),
-    ];
+    // Condition shape and optionality depend only on the record.
     for (c, copy) in all.iter().zip(&records) {
-        let at = format!("{} {:?} {:?}", c.pin.id, c.pin.place, c.pin.field);
-        if !record_damaged(copy, &products) {
-            failures.push(format!("{at}: not damaged"));
-        }
-        match c.pin.place {
-            PinPlace::Condition(i) => {
-                let rows = copy.rows();
-                let optional = pins::optional_conditions(rows).iter().any(|(k, _)| *k == i);
-                let shapes = read_condition_shapes(copy);
-                let item = shapes.items.iter().find(|s| s.index == i);
-                let ok = shapes.damaged
-                    && item.is_some_and(|s| s.parsed.is_none() && s.required == !optional);
-                if !ok {
-                    failures.push(format!(
-                        "{at}: not an Unreadable call with the row's optionality"
-                    ));
-                }
-            }
-            PinPlace::Entry(_) | PinPlace::Record => {
-                if !record_uncertain(copy, &products) {
-                    failures.push(format!("{at}: not uncertain"));
-                }
-                let original = record(c.pin.id);
-                for s in &bases {
-                    let before = version_answers(s, &products, &original);
-                    let after = version_answers(s, &products, copy);
-                    for f in entry_row_failures(c.pin, &before, &after) {
-                        failures.push(format!("{at} on {}: {f}", s.id().as_str()));
-                    }
-                }
-            }
+        if let PinPlace::Condition(i) = c.pin.place {
+            let optional = pins::optional_conditions(copy.rows())
+                .iter()
+                .any(|(k, _)| *k == i);
+            let shapes = read_condition_shapes(copy);
+            let item = shapes.items.iter().find(|s| s.index == i);
+            assert!(
+                shapes.damaged
+                    && item.is_some_and(|s| s.parsed.is_none() && s.required == !optional),
+                "{} condition {i} {:?}: expected an Unreadable call with the row's optionality",
+                c.pin.id,
+                c.pin.field
+            );
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
-    // No copy makes a pair not affected that was not.
-    let setups = setups();
+    let setups = curation_setups();
     let records = &records;
     let all = &all;
     let failures: Vec<String> = std::thread::scope(|scope| {
@@ -494,26 +607,19 @@ fn copy_i_never_clears() {
                     for (name, s, products) in part {
                         // Each copy is compared with the corpus record it was
                         // made from (a variant's own copies are not originals).
-                        let mut was: BTreeMap<&str, Verdict> = BTreeMap::new();
-                        for r in &corpus() {
-                            let id = r.reviewed_id().unwrap();
-                            was.insert(
-                                ALL_IDS.iter().find(|x| **x == id).unwrap(),
-                                match_pair(s, products, r).result(),
-                            );
-                        }
+                        let originals = corpus();
+                        let was: BTreeMap<_, _> = originals
+                            .iter()
+                            .map(|r| (r.reviewed_id().unwrap(), match_pair(s, products, r)))
+                            .collect();
+                        assert!(was.keys().copied().eq(ALL_IDS), "{name}: original records");
                         for (c, copy) in all.iter().zip(records.iter()) {
-                            let Some(before) = was.get(c.pin.id) else {
-                                continue;
-                            };
-                            let now = match_pair(s, products, copy).result();
-                            if now == Verdict::NotAffected && *before != Verdict::NotAffected {
+                            let before = &was[c.pin.id];
+                            let now = match_pair(s, products, copy);
+                            for failure in copy_failures(s, products, c.pin, copy, before, &now) {
                                 out.push(format!(
-                                    "{name} x {} {:?} {:?}: {} -> not-affected",
-                                    c.pin.id,
-                                    c.pin.place,
-                                    c.pin.field,
-                                    before.label()
+                                    "{name} x {} {:?} {:?}: {failure}",
+                                    c.pin.id, c.pin.place, c.pin.field,
                                 ));
                             }
                         }

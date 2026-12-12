@@ -243,12 +243,33 @@ pub fn unrecognized(candidates: &[&str]) -> Claim {
 
 // ------------------------------------------------------------ the fixture
 
+/// The TOML error's Debug output includes the input, even service replies.
+pub fn fixture_table(text: &str) -> toml::Table {
+    toml::from_str(text).unwrap_or_else(|_| panic!("invalid fixture TOML"))
+}
+
+/// Only the lab recorder's known format can supply observations or absences.
+pub fn recorded_manifest(text: &str) -> toml::Table {
+    let lab = fixture_table(text);
+    assert!(
+        lab.get("format").and_then(toml::Value::as_integer) == Some(1),
+        "unsupported lab manifest format"
+    );
+    assert!(
+        s(&lab, "recorder") == "lab/up.sh format 1",
+        "unexpected recorder"
+    );
+    assert!(s(&lab, "source") == "lab", "unexpected recording source");
+    assert!(s(&lab, "chain") == "regtest", "expected regtest");
+    lab
+}
+
 /// The answer key, read once per test binary.
 pub fn judge_b_doc() -> toml::Table {
     static DOC: OnceLock<toml::Table> = OnceLock::new();
     DOC.get_or_init(|| {
         let text = std::fs::read_to_string(repo().join("fixtures/expected-matches.toml")).unwrap();
-        toml::from_str(&text).unwrap()
+        fixture_table(&text)
     })
     .clone()
 }
@@ -372,7 +393,7 @@ pub fn judge_b_setups(doc: &toml::Table, products: &Products) -> Vec<(String, Ve
 /// The recorder's own manifest must say what the answer key's lab setup says.
 fn check_manifest(t: &toml::Table) {
     let text = std::fs::read_to_string(repo().join("fixtures/lab-recorded/manifest.toml")).unwrap();
-    let m: toml::Table = toml::from_str(&text).unwrap();
+    let m = recorded_manifest(&text);
     for k in ["platform", "chain", "arch", "block_storage", "exposure"] {
         assert!(
             s(&m, k) == s(t, k),
@@ -1820,9 +1841,7 @@ fn live_setup(id: &str, products: &Products) -> Setup {
         LS_OLD | LS_SHARED => include_str!("../../../../fixtures/lab-old-recorded/manifest.toml"),
         _ => panic!("unknown live-shaped setup"),
     };
-    let lab: toml::Table =
-        toml::from_str(manifest).unwrap_or_else(|_| panic!("{id}: invalid manifest"));
-    assert!(s(&lab, "chain") == "regtest", "{id}: expected regtest");
+    let lab = recorded_manifest(manifest);
     let services = lab["service"].as_array().expect("lab service list");
     // The five targets lab/up.sh reads. Check the whole list before treating
     // any other catalog service as absent.
@@ -3363,6 +3382,52 @@ pub fn cln_image_only() -> Vec<Fact> {
         )
     });
     facts
+}
+
+/// The two Judge B bases and the two live labs. The shared port is already
+/// a condition variant (CV16b), so each judge sees that setup once.
+pub fn bases() -> impl Iterator<Item = (&'static str, Setup, Products)> {
+    let products = judge_b_products();
+    [OLD, REGTEST]
+        .into_iter()
+        .map(move |id| (id, setup(id, base_facts(id)), products.clone()))
+        .chain(
+            live_shaped()
+                .into_iter()
+                .filter(|(id, ..)| *id != LS_SHARED),
+        )
+}
+
+/// The four bases, every condition variant form and `cln-image-only`.
+pub fn curation_setups() -> Vec<(String, Setup, Products)> {
+    let mut out: Vec<_> = bases()
+        .map(|(id, s, products)| (id.to_string(), s, products))
+        .collect();
+    for v in condition_variants() {
+        let s = v.setup();
+        // CV12 and CV13 change only the advisory. This judge supplies its
+        // own original and copy, so those two runs are exactly the OLD run.
+        // Prove the inputs still match before sharing it.
+        if matches!(v.short(), "CV12" | "CV13") {
+            let (_, old, products) = out.iter().find(|(name, ..)| name == OLD).unwrap();
+            assert!(
+                s.id() == old.id()
+                    && v.products.iter().eq(products.iter())
+                    && serde_json::to_vec(s.facts()).unwrap()
+                        == serde_json::to_vec(old.facts()).unwrap(),
+                "{}: curation inputs differ from {OLD}",
+                v.short()
+            );
+        } else {
+            out.push((v.title(), s, v.products));
+        }
+    }
+    out.push((
+        "cln-image-only".to_string(),
+        setup(REGTEST, cln_image_only()),
+        judge_b_products(),
+    ));
+    out
 }
 
 /// Every advisory id, in corpus order.
