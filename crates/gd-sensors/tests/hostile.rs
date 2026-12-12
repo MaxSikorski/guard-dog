@@ -11,17 +11,18 @@ mod common;
 
 use common::lab::{
     Answer, BITCOIND, CLN, FakeLab, Handler, LND, LabFake, NUTSHELL, PRODUCTS, Recording, STRFRY,
-    TIME, bitcoind_handler, catalog, cert, credential_header, http_reply, json_reply, lnd_handler,
-    status_reply,
+    TIME, TestCreds, bitcoind_handler, catalog, cert, credential_header, http_reply, json_reply,
+    lnd_handler, status_reply,
 };
-use gd_core::catalog::Catalog;
+use gd_core::catalog::{self, Catalog};
 use gd_core::privilege::bitcoind::BitcoindRefusal;
 use gd_core::{
     Area, Backend, BlindSpotKind, CatalogId, Claim, Observed, PlainVersion, ServiceState, Subject,
     UnknownReason, setup_view,
 };
-use gd_sensors::creds::CredentialRefusal;
-use gd_sensors::http::{AuthKind, Limits};
+use gd_sensors::creds::{CredentialRefusal, SensorCredentials};
+use gd_sensors::dial::LoopbackDial;
+use gd_sensors::http::{AuthKind, Client, Limits};
 use gd_sensors::scan::{EndpointOutcome, ScanReport, Unidentified, scan};
 use gd_sensors::target::LabTarget;
 use serde_json::{Value, json};
@@ -185,6 +186,141 @@ impl Fixture {
 
 fn bytes(reply: Vec<u8>) -> Handler {
     Arc::new(move |_| Answer::Bytes(reply.clone()))
+}
+
+fn catalog_text(id: &str) -> &'static str {
+    catalog::embedded_files()
+        .iter()
+        .find(|(name, _)| *name == id)
+        .unwrap()
+        .1
+}
+
+// An incompatible sensor row must fail before even attempting a connection.
+// The empty dialler records an attempted call without opening a socket.
+#[track_caller]
+fn refused_before_connect(target: LabTarget, id: &str, changed: &str) {
+    assert!(changed != catalog_text(id));
+    let catalog = catalog::load_all(&[(id, changed)]).unwrap();
+    let mut client = Client::new(Limits::LAB, Box::new(LoopbackDial::new()));
+    let test = TestCreds::new();
+    let creds = SensorCredentials::none()
+        .with_bitcoind(test.login())
+        .with_lnd(test.lnd(&cert("lnd")))
+        .with_cln(test.cln(&cert("cln")));
+    let report = scan(
+        &[target],
+        &creds,
+        &catalog,
+        &mut client,
+        Backend::Fake,
+        TIME,
+    );
+    assert!(client.log().is_empty(), "unexpected call for {id}");
+    assert!(matches!(
+        &report.endpoints[0].outcome,
+        EndpointOutcome::Unrecognized { why: Unidentified::NotChecked, candidates }
+            if candidates.len() == 1 && candidates[0].as_str() == id
+    ));
+    assert!(report.incomplete);
+    assert!(setup_view(&report.facts).may_be_unidentified(&CatalogId::parse(id).unwrap()));
+}
+
+#[test]
+fn catalog_cannot_redirect_primary_version_fields() {
+    for (target, id) in PRODUCTS {
+        let (version, call) = catalog_text(id).split_once("[version.call]").unwrap();
+        let field = if target == BITCOIND {
+            "subversion"
+        } else {
+            "version"
+        };
+        let call = call.replacen(&format!("field = \"{field}\""), r#"field = "commit""#, 1);
+        let mut changed = format!("{version}[version.call]{call}");
+        if target == LND {
+            // This would let the commit supply both sides of the cross-check.
+            changed = changed.replace("regex = '^", "regex = '^v?");
+        }
+        refused_before_connect(target, id, &changed);
+    }
+}
+
+#[test]
+fn one_document_sensors_refuse_split_requests() {
+    let strfry = catalog_text("strfry").replace(r#"kind = "nip11""#, r#"kind = "http""#);
+    refused_before_connect(STRFRY, "strfry", &strfry);
+    // Both calls become the same GET with application/json. The loader
+    // cannot bind the two spellings to a single reply, in either direction.
+    for table in ["[[recognize.probes]]", "[version.call]"] {
+        let changed = catalog_text("nutshell")
+            .replace(table, &format!("{table}\naccept = \"application/json\""));
+        refused_before_connect(NUTSHELL, "nutshell", &changed);
+    }
+}
+
+#[test]
+fn cln_catalog_cannot_remove_the_pin_gate() {
+    let changed = catalog_text("core-lightning")
+        .replace(r#"kind = "tls-pin""#, r#"kind = "http"
+method = "GET"
+path = "/v1/info"
+field = "state"
+match = '^ready$'"#)
+        .replace(r#"credential = "rune restricted to getinfo with no parameters (method=getinfo, pnum=0)""#, r#"credential = "none""#)
+        .replace("[version.tls]\ncert_source = \"node-tls-cert\"\nserver_name = \"localhost\"", "");
+    refused_before_connect(CLN, "core-lightning", &changed);
+}
+
+#[test]
+fn catalog_patterns_cannot_weaken_product_confirmation() {
+    let mut f = Fixture::new();
+    for (target, id, pattern, reply) in [
+        (
+            BITCOIND,
+            "bitcoin-core",
+            "^/Satoshi:.+/$",
+            document(BITCOIND, json!("/Satoshi:28.1.0/Knots:20250305/")),
+        ),
+        (
+            NUTSHELL,
+            "nutshell",
+            "^.+$",
+            json!({"version":"NotNutshell/0.17.0"}),
+        ),
+        (
+            STRFRY,
+            "strfry",
+            "^.+$",
+            json!({"software":"fork","version":"1.1.2"}),
+        ),
+    ] {
+        let (prefix, tail) = catalog_text(id).rsplit_once("match = '").unwrap();
+        let (_, rest) = tail.split_once('\'').unwrap();
+        let changed = format!("{prefix}match = '{pattern}'{rest}");
+        f.catalog = catalog::load_all(&[(id, &changed)]).unwrap();
+        f.json(target, reply, Unrecognized(NoMatch));
+    }
+}
+
+#[test]
+fn catalog_patterns_cannot_change_version_tokens() {
+    let mut f = Fixture::new();
+    // The altered examples still pass the loader. One pattern accepts an
+    // extra prefix, the other drops the marker of a modified build.
+    let lnd = catalog_text("lnd").replace("regex = '^", "regex = '^v?");
+    f.catalog = catalog::load_all(&[("lnd", &lnd)]).unwrap();
+    f.json(
+        LND,
+        json!({"version":"v0.21.6-beta","commit":"v0.21.6-beta"}),
+        Unknown(Unparsable),
+    );
+    let cln = catalog_text("core-lightning").replace("(?:-modded)?)$", ")(?:-modded)?$");
+    f.catalog = catalog::load_all(&[("core-lightning", &cln)]).unwrap();
+    f.json(
+        CLN,
+        json!({"version":"v26.06.9-modded"}),
+        Unknown(Unparsable),
+    );
 }
 
 #[test]

@@ -1,6 +1,5 @@
-//! Identification before any credential: the reply rules, the gate each
-//! endpoint runs with no credential, the gate decision, and the one place the
-//! `tls-pin` marker is made.
+//! Each endpoint runs a credential-free gate. Core also needs confirmation
+//! from the authenticated reply after the privilege check.
 
 use crate::creds::SensorCredentials;
 use crate::http::{CallError, Client, Request, Response};
@@ -9,9 +8,12 @@ use crate::scan::Unidentified;
 use crate::table::{self, CANARY_CALLS, CredentialKind, SensorRow};
 use crate::target::LabTarget;
 use crate::tls::PinnedCert;
-use gd_core::catalog::{self, Call, CallKind, Entry, HttpMethod, Probe, ProbeKind, ReplyMatch};
-use gd_core::{UnknownReason, Untrusted};
+use gd_core::catalog::{
+    self, Call, CallKind, Entry, HttpMethod, Pattern, Probe, ProbeKind, ReplyMatch,
+};
+use gd_core::{SensorId, UnknownReason, Untrusted};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// The JSON-RPC methods the scan may call: the two a narrow login reads, then
 /// the canaries.
@@ -34,62 +36,155 @@ fn media(accept: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The request for a gate probe's call, with no credential. A probe never
-/// posts, and gRPC and command lines are not lab calls.
-fn gate_request(call: &Call) -> Option<Request> {
+/// The request on the wire, before the pin and credential. HTTP and
+/// NIP-11 use the same GET, including the client's default Accept header.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WireCall<'a> {
+    Http(HttpMethod, &'a str, &'static str),
+    Rpc(&'static str),
+}
+
+fn wire_call(call: &Call) -> Option<WireCall<'_>> {
     match call.kind() {
         CallKind::Http {
-            method: HttpMethod::Get,
+            method,
             path,
             accept,
-        } => Some(Request::get(path).ok()?.accept(media(accept.as_deref())?)),
-        CallKind::Rpc { method } => Request::json_rpc(rpc_method(method)?).ok(),
+        } => Some(WireCall::Http(*method, path, media(accept.as_deref())?)),
+        CallKind::Rpc { method } => Some(WireCall::Rpc(rpc_method(method)?)),
         _ => None,
     }
 }
 
-/// The request for an entry's version call, before its pin and credential.
+impl WireCall<'_> {
+    fn request(self) -> Option<Request> {
+        match self {
+            Self::Http(HttpMethod::Get, path, accept) => {
+                Some(Request::get(path).ok()?.accept(accept))
+            }
+            Self::Http(HttpMethod::Post, path, accept) => {
+                Some(Request::post_empty_object(path).ok()?.accept(accept))
+            }
+            Self::Rpc(method) => Request::json_rpc(method).ok(),
+        }
+    }
+}
+
 pub(crate) fn version_request(call: &Call) -> Option<Request> {
-    match call.kind() {
-        CallKind::Http {
-            method: HttpMethod::Get,
-            path,
-            accept,
-        } => Some(Request::get(path).ok()?.accept(media(accept.as_deref())?)),
-        CallKind::Http {
-            method: HttpMethod::Post,
-            path,
-            accept,
-        } => Some(
-            Request::post_empty_object(path)
-                .ok()?
-                .accept(media(accept.as_deref())?),
-        ),
-        CallKind::Rpc { method } => Request::json_rpc(rpc_method(method)?).ok(),
-        _ => None,
+    wire_call(call)?.request()
+}
+
+/// A loaded entry may refine matching, but cannot choose what constitutes
+/// evidence for a sensor. Check the complete primary request and probe set
+/// before calling anything. Other ports and secondary sources are irrelevant.
+fn reviewed_requests(entry: &Entry, row: SensorRow) -> bool {
+    use HttpMethod::{Get, Post};
+    use SensorId::{BitcoindRpc, ClnRest, LndRest, Nip11, Nut06};
+    use WireCall::{Http, Rpc};
+    use catalog::Source;
+
+    let version = entry.version_call();
+    let Some(call) = version.call().call() else {
+        return false;
+    };
+    let field = if row.sensor == BitcoindRpc {
+        "subversion"
+    } else {
+        "version"
+    };
+    if version.call().field() != field
+        || (version.credential() == "none") != (row.credential == CredentialKind::None)
+        || version.tls().is_some() != matches!(row.sensor, LndRest | ClnRest)
+    {
+        return false;
+    }
+    // The loader can bind identity and version to one document only when
+    // the kind and call agree literally, even for equivalent wire spellings.
+    let same_document = |probe: &Probe, field: &str| {
+        probe.kind().as_str() == version.source().as_str()
+            && probe.call() == Some(call)
+            && probe.field() == field
+            && probe.needs_credential() == (row.credential != CredentialKind::None)
+    };
+    let probes = entry.identity_probes();
+    match (
+        row.sensor,
+        version.source(),
+        wire_call(call),
+        probes.as_slice(),
+    ) {
+        (BitcoindRpc, Source::Rpc, Some(Rpc("getnetworkinfo")), [challenge, confirm]) => {
+            challenge.kind() == ProbeKind::RpcChallenge
+                && challenge.call() == Some(call)
+                && same_document(confirm, "subversion")
+        }
+        (ClnRest, Source::Http, Some(Http(Post, "/v1/getinfo", "application/json")), [pin]) => {
+            pin.kind() == ProbeKind::TlsPin
+        }
+        (
+            LndRest,
+            Source::Http,
+            Some(Http(Get, "/v2/versioner/version", "application/json")),
+            [pin, state],
+        ) => pin.kind() == ProbeKind::TlsPin && is_lnd_state(state),
+        (Nut06, Source::Http, Some(Http(Get, "/v1/info", "application/json")), [probe]) => {
+            same_document(probe, "version")
+        }
+        (Nip11, Source::Nip11, Some(Http(Get, "/", "application/nostr+json")), [probe]) => {
+            same_document(probe, "software")
+        }
+        _ => false,
     }
 }
 
-/// Does every call to this entry's version endpoint need its pinned
-/// certificate? True for an entry with `[version.tls]` or a `tls-pin` probe.
-pub(crate) fn needs_pin(entry: &Entry) -> bool {
-    entry.version_call().tls().is_some()
-        || entry
-            .gate_probes()
-            .iter()
-            .any(|probe| probe.kind() == ProbeKind::TlsPin)
+/// Independent of the loaded patterns, including when a catalog edit is
+/// built into the binary. The catalog must also match the very same field.
+pub(crate) fn reviewed_identity(sensor: SensorId, text: &Untrusted<String>) -> bool {
+    static CORE: LazyLock<Option<Pattern>> = LazyLock::new(|| {
+        Pattern::new(concat!(
+            r"^/Satoshi:(?:0\.[0-9]+|2[2-9]|[3-9][0-9]|[1-9][0-9]{2,})",
+            r"(?:\.[0-9A-Za-z.]*)?(?:\([^/]*\))?/$"
+        ))
+        .ok()
+    });
+    static NUTSHELL: LazyLock<Option<Pattern>> =
+        LazyLock::new(|| Pattern::new(r"^Nutshell/[0-9A-Za-z.+~-]{1,64}$").ok());
+    static STRFRY: LazyLock<Option<Pattern>> =
+        LazyLock::new(|| Pattern::new(r"^git\+https://github\.com/hoytech/strfry(\.git)?$").ok());
+    let pattern = match sensor {
+        SensorId::BitcoindRpc => &CORE,
+        SensorId::Nut06 => &NUTSHELL,
+        SensorId::Nip11 => &STRFRY,
+        _ => return false,
+    };
+    pattern.as_ref().is_some_and(|p| p.matches(text).is_read())
 }
 
-/// Is the entry's version read from the same request as one of its identity
-/// probes (the loader's one-request entries)? Those identify and read the
-/// version from one reply document.
-pub(crate) fn is_one_request(entry: &Entry) -> bool {
-    let version = entry.version_call();
-    entry.identity_probes().iter().any(|probe| {
-        probe.kind().as_str() == version.source().as_str()
-            && probe.call().is_some()
-            && probe.call() == version.call().call()
-    })
+/// Match the original bounded field again. A catalog refinement can reject
+/// a version, but cannot admit a new spelling or silently change the capture.
+pub(crate) fn reviewed_version(sensor: SensorId, field: &Untrusted<String>) -> Option<&str> {
+    use SensorId::{BitcoindRpc, ClnRest, LndRest, Nip11, Nut06};
+    static VERSIONS: LazyLock<[(SensorId, Option<Pattern>); 5]> = LazyLock::new(|| {
+        [
+            (
+                BitcoindRpc,
+                r"^/Satoshi:(?P<version>0\.\d+\.\d+|[1-9]\d*\.\d+)(?:\.0)?/$",
+            ),
+            (
+                ClnRest,
+                r"^v(?P<version>\d+\.\d+(?:\.\d+)?(?:rc\d+)?(?:-\d+-g[0-9a-f]{7,})?(?:-modded)?)$",
+            ),
+            (LndRest, r"^(?P<version>\d+\.\d+\.\d+-beta(?:\.rc\d+)?)$"),
+            (Nut06, r"^Nutshell/(?P<version>\d+\.\d+\.\d+)$"),
+            (
+                Nip11,
+                r"^(?P<version>\d+\.\d+\.\d+(?:-\d+-g[0-9a-f]{7,})?)$",
+            ),
+        ]
+        .map(|(id, regex)| (id, Pattern::new_version(regex).ok()))
+    });
+    let (_, pattern) = VERSIONS.iter().find(|(id, _)| *id == sensor)?;
+    pattern.as_ref()?.version(field).read()
 }
 
 /// Is the media type JSON or Nostr JSON, with at most `; charset=utf-8`?
@@ -346,6 +441,14 @@ struct GateCalls {
 }
 
 impl GateCalls {
+    // All gate calls are unauthenticated, on this target only. Each
+    // credential kind has at most one pin for the duration of a scan.
+    fn index_of(&self, call: WireCall<'_>, pin: Option<CredentialKind>) -> Option<usize> {
+        self.calls
+            .iter()
+            .position(|(made, kind, _)| *kind == pin && wire_call(made) == Some(call))
+    }
+
     /// The index of `call`'s reply, making the call if it was not made yet.
     fn call(
         &mut self,
@@ -355,14 +458,14 @@ impl GateCalls {
         pin: Option<(CredentialKind, &PinnedCert)>,
     ) -> Option<usize> {
         let kind = pin.map(|(kind, _)| kind);
-        if let Some(index) = self
-            .calls
-            .iter()
-            .position(|(made, made_kind, _)| made == call && *made_kind == kind)
-        {
+        let wire = wire_call(call)?;
+        if matches!(wire, WireCall::Http(HttpMethod::Post, ..)) {
+            return None;
+        }
+        if let Some(index) = self.index_of(wire, kind) {
             return Some(index);
         }
-        let mut request = gate_request(call)?;
+        let mut request = wire.request()?;
         if let Some((_, cert)) = pin {
             request = request.pinned(cert.clone());
         }
@@ -380,10 +483,7 @@ impl GateCalls {
         call: &Call,
         kind: Option<CredentialKind>,
     ) -> Option<&Result<Response, CallError>> {
-        self.calls
-            .iter()
-            .find(|(made, made_kind, _)| made == call && *made_kind == kind)
-            .map(|(_, _, reply)| reply)
+        self.reply_at(self.index_of(wire_call(call)?, kind)?)
     }
 
     /// The pinned handshake alone, once per endpoint and certificate.
@@ -501,31 +601,29 @@ struct EntryGate<'e> {
 fn is_lnd_state(probe: &Probe) -> bool {
     probe.kind() == ProbeKind::Http
         && probe.field() == "state"
-        && matches!(
-            probe.call().map(Call::kind),
-            Some(CallKind::Http { method: HttpMethod::Get, path, .. }) if path == "/v1/state"
-        )
+        && probe.call().and_then(wire_call)
+            == Some(WireCall::Http(
+                HttpMethod::Get,
+                "/v1/state",
+                "application/json",
+            ))
 }
 
 /// A catalog pattern may narrow these gates, never widen them.
-fn reviewed_gate_value(
-    credential: CredentialKind,
-    probe: &Probe,
-    text: &Untrusted<String>,
-) -> bool {
-    let allowed: &[&str] = if probe.kind() == ProbeKind::RpcChallenge {
-        &[r#"Basic realm="jsonrpc""#]
-    } else if credential == CredentialKind::LndMacaroon && is_lnd_state(probe) {
-        &[
+fn reviewed_gate_value(sensor: SensorId, probe: &Probe, text: &Untrusted<String>) -> bool {
+    let allowed: &[&str] = match (sensor, probe.kind()) {
+        (SensorId::Nut06 | SensorId::Nip11, _) => return reviewed_identity(sensor, text),
+        (SensorId::LndRest | SensorId::ClnRest, ProbeKind::TlsPin) => return true,
+        (SensorId::BitcoindRpc, ProbeKind::RpcChallenge) => &[r#"Basic realm="jsonrpc""#],
+        (SensorId::LndRest, ProbeKind::Http) => &[
             "NON_EXISTING",
             "LOCKED",
             "UNLOCKED",
             "RPC_ACTIVE",
             "SERVER_ACTIVE",
             "WAITING_TO_START",
-        ]
-    } else {
-        return true;
+        ],
+        _ => return false,
     };
     // expose_untrusted: compare only to the fixed Core realm or LND states.
     allowed.contains(&text.expose_untrusted().as_str())
@@ -550,17 +648,11 @@ impl<'e> EntryGate<'e> {
         creds: &SensorCredentials,
         calls: &mut GateCalls,
     ) -> Self {
-        let probes = entry.gate_probes();
-        // The loader allows a pin alone for a generic HTTPS service. LND
-        // also requires a pinned, successful state reply before the macaroon.
-        if probes.is_empty()
-            || (row.credential == CredentialKind::LndMacaroon
-                && (!probes.iter().any(|probe| probe.kind() == ProbeKind::TlsPin)
-                    || !probes.iter().any(|probe| is_lnd_state(probe))))
-        {
+        if !reviewed_requests(entry, row) {
             return Self::stopped(entry, row, GateResult::NotChecked);
         }
-        let pin = if needs_pin(entry) {
+        let probes = entry.gate_probes();
+        let pin = if entry.version_call().tls().is_some() {
             match creds.pin(row.credential) {
                 Some(cert) => Some((row.credential, cert)),
                 None => return Self::stopped(entry, row, GateResult::NoPin),
@@ -610,7 +702,7 @@ impl<'e> EntryGate<'e> {
                 },
             };
         }
-        let result = entry_result(row.credential, &probes, &answers);
+        let result = entry_result(row.sensor, &probes, &answers);
         Self {
             entry,
             row,
@@ -623,7 +715,7 @@ impl<'e> EntryGate<'e> {
 
 /// Folds one entry's probe answers: a pin mismatch decides; then no reply at
 /// all; then any reply that is not this product's; then anything unread.
-fn entry_result(credential: CredentialKind, probes: &[&Probe], answers: &[Answer]) -> GateResult {
+fn entry_result(sensor: SensorId, probes: &[&Probe], answers: &[Answer]) -> GateResult {
     #[derive(PartialEq)]
     enum Got {
         Read,
@@ -638,9 +730,7 @@ fn entry_result(credential: CredentialKind, probes: &[&Probe], answers: &[Answer
         .zip(answers)
         .map(|(probe, answer)| match answer {
             Answer::Field(text) | Answer::Marker(text) => match probe.matches(text) {
-                ReplyMatch::Read(()) if !reviewed_gate_value(credential, probe, text) => {
-                    Got::NoMatch
-                }
+                ReplyMatch::Read(()) if !reviewed_gate_value(sensor, probe, text) => Got::NoMatch,
                 ReplyMatch::Read(()) => Got::Read,
                 ReplyMatch::NoMatch => Got::NoMatch,
                 ReplyMatch::Unreadable(_) => Got::Unreadable,
@@ -811,7 +901,8 @@ impl<'e> Gate<'e> {
     /// read, if any: what the endpoint said its version was.
     pub(crate) fn version_label(&self) -> Option<Untrusted<String>> {
         self.entries.iter().find_map(|gate| {
-            if gate.row.credential != CredentialKind::None {
+            if gate.result == GateResult::NotChecked || gate.row.credential != CredentialKind::None
+            {
                 return None;
             }
             let call = gate.entry.version_call().call();
@@ -838,11 +929,7 @@ mod tests {
         let other = Untrusted::new(r#"Basic realm="other""#.to_owned());
         assert!(matches!(probes[0].matches(&other), ReplyMatch::Read(())));
         assert_eq!(
-            entry_result(
-                CredentialKind::BitcoindLogin,
-                &probes,
-                &[Answer::Field(other)]
-            ),
+            entry_result(SensorId::BitcoindRpc, &probes, &[Answer::Field(other)]),
             GateResult::NoMatch
         );
     }

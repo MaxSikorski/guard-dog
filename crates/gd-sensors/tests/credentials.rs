@@ -517,6 +517,92 @@ fn equivalent_credentials_stay_out_of_public_gate_fields() {
     }
 }
 
+#[test]
+fn escaped_credentials_stay_out_of_public_facts() {
+    let mut lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
+    // Exercise common escapes and escapes specific to each output format.
+    // Never print the strings on failure.
+    for (password, decoded) in [
+        (r"gd\ncanary", "gd\ncanary"),
+        (r"gd\u003ccanary", "gd<canary"),
+        (r"gd\u{1b}canary", "gd\x1bcanary"),
+        (r#"gd\"<canary"#, "gd\"<canary"),
+        ("gd&lt;canary", "gd<canary"),
+    ] {
+        lab.creds.password = password;
+        let value = format!("{}:{decoded}", lab.creds.user);
+        let outside = gd_core::Untrusted::new(&value);
+        assert!(!value.contains(password));
+        assert!(
+            [
+                to_ascii_json(&value).unwrap(),
+                serde_json::to_string(&value).unwrap(),
+                outside.escape_for_terminal(),
+                outside.escape_for_html(),
+            ]
+            .iter()
+            .any(|text| text.contains(password))
+        );
+        let reply = serde_json::json!({ "version": value });
+        let fake = LabFake::plain(routes(vec![(
+            "GET",
+            "/v1/info",
+            json_reply(&reply.to_string()),
+        )]))
+        .expect("the Nutshell fake needs a loopback socket");
+        lab.set(NUTSHELL, fake);
+        let (report, _) = lab.scan(&[NUTSHELL], &lab.credentials());
+        assert_no_echo(&report, &lab.creds);
+        assert!(report.facts.iter().any(|fact| {
+            matches!(
+                fact.claim,
+                Claim::Unrecognized {
+                    version_label: None,
+                    ..
+                }
+            ) && fact.evidence().is_empty()
+        }));
+    }
+}
+
+#[test]
+fn original_version_fields_cannot_echo_credentials() {
+    let mut lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
+    // Each capture drops a prefix, a suffix, or both. The password is the
+    // complete version field and the capture must also stay out of Debug.
+    let cln = "v26.06.9-1-g0123456789abcdef";
+    set_cln_reply(&mut lab, cln, "regtest");
+    for (target, password) in [
+        (CLN, cln),
+        (NUTSHELL, "Nutshell/0.21.0"),
+        (BITCOIND, "/Satoshi:32.1.0/"),
+    ] {
+        let clean = lab.credentials().with_bitcoind(TestCreds::new().login());
+        let (control, _) = lab.scan(&[target], &clean);
+        let EndpointOutcome::Identified {
+            version: Observed::Seen(token),
+            ..
+        } = &control.endpoints[0].outcome
+        else {
+            panic!("the control must supply a version");
+        };
+        assert!(password.contains(token.as_str()) && password != token.as_str());
+        lab.creds.password = password;
+        if target == BITCOIND {
+            lab.set(BITCOIND, lab.service(BITCOIND).unwrap());
+        }
+        let (report, _) = lab.scan(&[target], &lab.credentials());
+        assert_unknown_version(&report);
+        assert_no_echo(&report, &lab.creds);
+        assert!(
+            !to_ascii_json(&report.facts)
+                .unwrap()
+                .contains(token.as_str())
+        );
+        assert!(!format!("{report:?}").contains(token.as_str()));
+    }
+}
+
 fn assert_no_echo(report: &ScanReport, creds: &TestCreds) {
     let json = to_ascii_json(&report.facts).unwrap();
     let debug = format!("{report:?}");

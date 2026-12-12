@@ -1,5 +1,5 @@
-//! Identification before any credential, each credential on its one route,
-//! and the facts the lab scan emits (N2b).
+//! The credential-free gate, each credential on its one route, Core's
+//! authenticated confirmation, and the facts the lab scan emits (N2b).
 
 #![allow(
     clippy::expect_used,
@@ -974,6 +974,31 @@ fn identified_service_keeps_other_port_candidates() {
         }
         assert!(report.incomplete);
     }
+}
+
+#[test]
+fn repeated_targets_do_not_resend_credentials() {
+    let lab = fake_lab();
+    let targets = [BITCOIND, LND, CLN, LND, BITCOIND, CLN];
+    let (report, _) = lab.scan(&targets, &lab.credentials());
+    assert_eq!(assert_routed(&lab), 7);
+    assert_eq!(report.endpoints.len(), targets.len());
+    for (endpoint, target) in report.endpoints.iter().zip(targets) {
+        assert_eq!(endpoint.target, target);
+        assert!(matches!(
+            endpoint.outcome,
+            EndpointOutcome::Identified { .. }
+        ));
+    }
+    assert_eq!(
+        report
+            .facts
+            .iter()
+            .filter(|fact| matches!(fact.claim, Claim::Service { .. }))
+            .count(),
+        3
+    );
+    assert!(report.incomplete);
 }
 
 #[test]

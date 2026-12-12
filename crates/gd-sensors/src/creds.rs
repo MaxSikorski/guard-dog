@@ -2,13 +2,14 @@
 //!
 //! A macaroon and a rune are proved narrow offline when they are built; a
 //! Bitcoin Core login is checked for the cookie user here and proved narrow
-//! online by its canaries before its version is read. None of these types can
-//! be cloned, printed or serialised: `Debug` writes `<redacted>`, and every
-//! secret byte is wiped when its value is dropped. A credential leaves only as
+//! online by its canaries before its version is read. The sensor credential
+//! types cannot be cloned or serialised. Their debug output is redacted and
+//! their own credential buffers are wiped on drop. A credential leaves only as
 //! the header of a request to its one reviewed destination
 //! (`table::CREDENTIAL_ROUTES`), after that destination gated as its product.
 //! The echo check covers individual fields in the accepted credential
-//! formats. A host that already knows a secret can still disguise it by
+//! formats, including the renderings of retained outside text. A host
+//! that already knows a secret can still disguise it by
 //! splitting it across fields or encoding it in an unrelated format.
 
 use crate::base64;
@@ -62,11 +63,6 @@ impl SensorCredentials {
     pub fn with_cln(mut self, access: ClnAccess) -> Self {
         self.cln = Some(access);
         self
-    }
-
-    /// Whether outside text needs checking before any truncation.
-    pub(crate) fn has_credentials(&self) -> bool {
-        self.bitcoind.is_some() || self.lnd.is_some() || self.cln.is_some()
     }
 
     /// The pinned certificate given with a credential, if any.
@@ -137,6 +133,33 @@ impl SensorCredentials {
             echoed |= contains(bytes, base64_prefix(&access.rune));
         }
         echoed
+    }
+
+    /// Check each representation of a field before retaining it. Escaping a
+    /// control character can recreate a printable password. Check before
+    /// any truncation, since cutting an echo could leave part of it visible.
+    pub(crate) fn may_retain(&self, text: &str) -> bool {
+        if self.bitcoind.is_none() && self.lnd.is_none() && self.cln.is_none() {
+            return true;
+        }
+        if text.len() > gd_core::MAX_EVIDENCE_BYTES.min(gd_core::MAX_OUTSIDE_TEXT_BYTES) {
+            return false;
+        }
+        let outside = gd_core::Untrusted::new(text);
+        let (Ok(ascii), Ok(stored)) = (gd_core::to_ascii_json(&text), serde_json::to_string(text))
+        else {
+            return false;
+        };
+        let mut echoed = self.echoed_in(text);
+        for rendered in [
+            Zeroizing::new(ascii),
+            Zeroizing::new(stored),
+            Zeroizing::new(outside.escape_for_terminal()),
+            Zeroizing::new(outside.escape_for_html()),
+        ] {
+            echoed |= self.echoed_in(&rendered);
+        }
+        !echoed
     }
 }
 

@@ -6,10 +6,10 @@
 
 use crate::canary;
 use crate::creds::{CredentialRefusal, SensorCredentials, routed};
-use crate::http::{Auth, CallError, Client};
+use crate::http::{CallError, Client};
 use crate::identify::{
     Gate, GateDecision, Gated, ReplyFailure, credentialed_document, cross_check, field,
-    is_one_request, needs_pin, rpc_document, successful_http, version_request,
+    reviewed_identity, reviewed_version, rpc_document, successful_http, version_request,
 };
 use crate::table::{self, CredentialKind, LAB_TARGETS, SENSOR_TABLE, SensorRow};
 use crate::target::LabTarget;
@@ -56,8 +56,7 @@ pub enum Unidentified {
     NoCredential,
     /// The online privilege check refused the login.
     Refused,
-    /// No product Guard Dog checks has its version endpoint on this port, so
-    /// nothing was sent.
+    /// No reviewed check fits the port or the catalog entry.
     NotChecked,
 }
 
@@ -75,7 +74,7 @@ impl Unidentified {
                 "Guard Dog has no login it can use on this endpoint, so it could not confirm what it is"
             }
             Self::Refused => "Guard Dog did not use this login",
-            Self::NotChecked => "Guard Dog has no check for this port, so it did not connect",
+            Self::NotChecked => "Guard Dog has no reviewed check for this endpoint",
         }
     }
 }
@@ -140,8 +139,9 @@ pub struct ScanReport {
     pub incomplete: bool,
 }
 
-/// Scans each target in order, one at a time. `backend` and `observed_at`
-/// come from the caller and go on every fact.
+/// Scans each distinct target once, in input order. Repeated targets get
+/// their first outcome again, without additional calls or facts. `backend`
+/// and `observed_at` come from the caller and go on every fact.
 pub fn scan(
     targets: &[LabTarget],
     creds: &SensorCredentials,
@@ -236,17 +236,25 @@ impl Identity {
     fn read_version(
         &mut self,
         matched: Option<VersionMatch>,
+        raw: Option<Untrusted<String>>,
         document: &Value,
         creds: &SensorCredentials,
     ) {
-        let Some(token) = matched
+        let token = matched
             .as_ref()
             .and_then(VersionMatch::read)
-            // A valid token can still contain a credential. Check it before
-            // it can enter either the service fact or the endpoint summary.
-            .filter(|token| !creds.echoed_in(token))
-            .and_then(|token| PlainVersion::parse(token).ok())
-        else {
+            .zip(raw.as_ref())
+            .filter(|(token, field)| reviewed_version(self.row.sensor, field) == Some(*token))
+            .filter(|(token, field)| {
+                // expose_untrusted: both patterns bounded the field. Check it
+                // before losing any prefix or suffix to the version capture.
+                !(creds.echoed_in(field.expose_untrusted()) | creds.echoed_in(token))
+            })
+            .and_then(|(token, _)| PlainVersion::parse(token).ok());
+        if self.row.credential == CredentialKind::None {
+            self.raw = raw;
+        }
+        let Some(token) = token else {
             self.version = unknown(UnknownReason::Unparsable);
             return;
         };
@@ -302,9 +310,7 @@ struct Walk<'s> {
     backend: Backend,
     observed_at: Timestamp,
     facts: Vec<Fact>,
-    endpoints: Vec<EndpointReport>,
     refusals: Vec<CredentialRefusal>,
-    refused: BTreeMap<LabTarget, EndpointReport>,
 }
 
 impl<'s> Walk<'s> {
@@ -320,9 +326,7 @@ impl<'s> Walk<'s> {
             backend,
             observed_at,
             facts: Vec::new(),
-            endpoints: Vec::new(),
             refusals: Vec::new(),
-            refused: BTreeMap::new(),
         }
     }
 
@@ -332,14 +336,17 @@ impl<'s> Walk<'s> {
         entries: &Entries<'_>,
         rows: &[SensorRow],
     ) -> ScanReport {
-        for target in targets {
-            // Public callers can bypass the target-list parser. Preserve
-            // input order, but never retry a refused login in this walk.
-            if let Some(report) = self.refused.get(target) {
-                self.endpoints.push(report.clone());
-                continue;
-            }
-            self.endpoint(*target, entries, rows);
+        // Public callers can bypass the target-list parser. Report in
+        // input order, but collect facts and send credentials only once
+        // per target in this walk, whatever its first outcome.
+        let mut visited = BTreeMap::new();
+        let mut endpoints = Vec::with_capacity(targets.len());
+        for &target in targets {
+            let outcome = visited
+                .entry(target)
+                .or_insert_with(|| self.endpoint(target, entries, rows))
+                .clone();
+            endpoints.push(EndpointReport { target, outcome });
         }
         for (area, what, hint) in [
             (Area::Containers, BlindSpotKind::NotChecked, NO_DOCKER_PROXY),
@@ -358,13 +365,12 @@ impl<'s> Walk<'s> {
                 .facts
                 .iter()
                 .any(|fact| matches!(fact.claim, Claim::Unrecognized { .. }))
-            || self
-                .endpoints
+            || endpoints
                 .iter()
                 .any(|endpoint| !matches!(endpoint.outcome, EndpointOutcome::Identified { .. }));
         ScanReport {
             facts: self.facts,
-            endpoints: self.endpoints,
+            endpoints,
             refusals: self.refusals,
             incomplete,
         }
@@ -408,16 +414,10 @@ impl<'s> Walk<'s> {
 
     /// Outside text for a fact, unless it carries a given credential.
     fn outside<'t>(&self, text: &'t Untrusted<String>) -> Option<&'t str> {
-        // expose_untrusted: checked in memory for the given credentials, then handed
-        // straight to Evidence or OutsideText. With credentials, refuse
-        // overlong fields before redaction so a cut cannot retain a prefix.
+        // expose_untrusted: check the bounded field and its renderings for
+        // credential echoes before passing it to Evidence or OutsideText.
         let text = text.expose_untrusted();
-        if self.creds.has_credentials()
-            && text.len() > gd_core::MAX_EVIDENCE_BYTES.min(gd_core::MAX_OUTSIDE_TEXT_BYTES)
-        {
-            return None;
-        }
-        (!self.creds.echoed_in(text)).then_some(text)
+        self.creds.may_retain(text).then_some(text)
     }
 
     fn evidence(&self, call: &str, text: &Untrusted<String>) -> Option<Evidence> {
@@ -427,7 +427,12 @@ impl<'s> Walk<'s> {
         ))
     }
 
-    fn endpoint(&mut self, target: LabTarget, entries: &Entries<'_>, rows: &[SensorRow]) {
+    fn endpoint(
+        &mut self,
+        target: LabTarget,
+        entries: &Entries<'_>,
+        rows: &[SensorRow],
+    ) -> EndpointOutcome {
         let key = EndpointKey::new(
             SocketAddr::new(IpAddr::V4(target.host.addr()), target.port),
             target.host.name(),
@@ -448,13 +453,12 @@ impl<'s> Walk<'s> {
                 NOT_RECORDED,
             );
             let gate = Gate::run(self.client, target, &[], self.creds);
-            self.record(
+            return self.record(
                 target,
                 ids,
                 &gate,
                 Step::Unrecognized(Unidentified::Unreadable),
             );
-            return;
         }
         let attempted: Vec<(&Entry, SensorRow)> = candidates
             .iter()
@@ -472,7 +476,7 @@ impl<'s> Walk<'s> {
             GateDecision::Ambiguous => Step::Unrecognized(Unidentified::Ambiguous),
             GateDecision::Unrecognized(why) => Step::Unrecognized(why),
         };
-        self.record(target, ids, &gate, step);
+        self.record(target, ids, &gate, step)
     }
 
     /// The steps after one entry gated: identity, its credential on its own
@@ -483,7 +487,12 @@ impl<'s> Walk<'s> {
         let Ok(product) = CatalogId::parse(entry.id()) else {
             return Step::Unrecognized(Unidentified::Unreadable);
         };
-        if is_one_request(entry) {
+        // The sensor determines whether a second document is allowed.
+        // A catalog spelling can never turn a public gate into two GETs.
+        if matches!(
+            row.credential,
+            CredentialKind::None | CredentialKind::BitcoindLogin
+        ) {
             return self.one_request(key, gate, gated, product);
         }
         // Several requests: identity from the gate replies alone, before any
@@ -499,33 +508,19 @@ impl<'s> Walk<'s> {
         let Some(call) = entry.version_call().call().call() else {
             return Step::Unrecognized(Unidentified::NotChecked);
         };
-        let pinned = needs_pin(entry)
-            || matches!(
-                row.credential,
-                CredentialKind::LndMacaroon | CredentialKind::ClnRune
-            );
-        let pin = match (pinned, self.creds.pin(row.credential)) {
-            (false, _) => None,
-            (true, Some(pin)) => Some(pin),
-            (true, None) => return Step::Unrecognized(Unidentified::NoPin),
+        let Some(pin) = self.creds.pin(row.credential) else {
+            return Step::Unrecognized(Unidentified::NoPin);
         };
         let (form, descriptor) = call.descriptor();
-        let auth = match row.credential {
-            CredentialKind::None => Auth::None,
-            // A changed catalog must never send a login around its canaries.
-            CredentialKind::BitcoindLogin => return Step::Unrecognized(Unidentified::NoCredential),
-            _ => match self.creds.auth_for(gated, (form, descriptor.as_str())) {
-                Some(auth) => auth,
-                None => return Step::Unrecognized(Unidentified::NoCredential),
-            },
+        let Some(auth) = self.creds.auth_for(gated, (form, descriptor.as_str())) else {
+            return Step::Unrecognized(Unidentified::NoCredential);
         };
-        let Some(mut request) = version_request(call) else {
+        let Some(request) = version_request(call) else {
             return Step::Unrecognized(Unidentified::NotChecked);
         };
-        if let Some(pin) = pin {
-            request = request.pinned(pin.clone());
-        }
-        let reply = self.client.call(&gated.target(), &request.auth(auth));
+        let reply = self
+            .client
+            .call(&gated.target(), &request.pinned(pin.clone()).auth(auth));
         let post = matches!(
             call.kind(),
             CallKind::Http {
@@ -579,12 +574,10 @@ impl<'s> Walk<'s> {
         let raw = field(&document, entry.version_call().call().field());
         identity.read_version(
             raw.as_ref().map(|value| proof.read_version(key, value)),
+            raw,
             &document,
             self.creds,
         );
-        if row.credential == CredentialKind::None {
-            identity.raw = raw;
-        }
         if let Some(chain) = table::chain_call(entry.id())
             && (chain.form, chain.descriptor) == (form, descriptor.as_str())
         {
@@ -647,8 +640,19 @@ impl<'s> Walk<'s> {
             ReplyMatch::NoMatch => return Step::Unrecognized(Unidentified::NoMatch),
             ReplyMatch::Unreadable(_) => return Step::Unrecognized(Unidentified::Unreadable),
         }
+        let raw = if cached.is_some() {
+            let Some(subversion) = field(&document, "result.subversion") else {
+                return Step::Unrecognized(Unidentified::Unreadable);
+            };
+            if !reviewed_identity(row.sensor, &subversion) {
+                return Step::Unrecognized(Unidentified::NoMatch);
+            }
+            Some(subversion)
+        } else {
+            field(&document, entry.version_call().call().field())
+        };
         let mut identity = Identity::new(product, row);
-        identity.read_version(version, &document, self.creds);
+        identity.read_version(version, raw, &document, self.creds);
         if let Some((_, blockchain)) = cached {
             identity.chain = Some(
                 rpc_document(&blockchain)
@@ -658,8 +662,6 @@ impl<'s> Walk<'s> {
                         |(doc, call)| chain_of(&doc, call, self.creds),
                     ),
             );
-        } else {
-            identity.raw = field(&document, entry.version_call().call().field());
         }
         Step::Identified(identity)
     }
@@ -670,11 +672,11 @@ impl<'s> Walk<'s> {
         candidates: Vec<CatalogId>,
         gate: &Gate<'_>,
         step: Step,
-    ) {
+    ) -> EndpointOutcome {
         let (why, refusal) = match step {
             Step::Identified(identity) => {
                 match self.record_identified(target, identity, &candidates) {
-                    Ok(()) => return,
+                    Ok(outcome) => return outcome,
                     Err(why) => (why, None),
                 }
             }
@@ -717,11 +719,7 @@ impl<'s> Walk<'s> {
                 TWO_PRODUCTS,
             );
         }
-        let report = EndpointReport { target, outcome };
-        if matches!(report.outcome, EndpointOutcome::Refused { .. }) {
-            self.refused.insert(target, report.clone());
-        }
-        self.endpoints.push(report);
+        outcome
     }
 
     fn record_unrecognized(
@@ -752,7 +750,7 @@ impl<'s> Walk<'s> {
         target: LabTarget,
         identity: Identity,
         candidates: &[CatalogId],
-    ) -> Result<(), Unidentified> {
+    ) -> Result<EndpointOutcome, Unidentified> {
         let instance =
             InstanceName::parse(target.host.name()).map_err(|_| Unidentified::Unreadable)?;
         let subject = Subject::Service(InstanceRef {
@@ -815,14 +813,10 @@ impl<'s> Walk<'s> {
                 Vec::new(),
             );
         }
-        self.endpoints.push(EndpointReport {
-            target,
-            outcome: EndpointOutcome::Identified {
-                product: identity.product,
-                version: identity.version,
-            },
-        });
-        Ok(())
+        Ok(EndpointOutcome::Identified {
+            product: identity.product,
+            version: identity.version,
+        })
     }
 }
 
