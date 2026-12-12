@@ -20,12 +20,13 @@ impl CanaryRpc for RpcCanary<'_> {
         let Some(method) = rpc_method(method) else {
             return CanaryReply::NoReply;
         };
-        let Some(auth @ Auth::Basic(_)) = self.creds.auth_for(self.gated, ("rpc", method)) else {
+        let Some(Auth::Basic(basic)) = self.creds.auth_for(self.gated, ("rpc", method)) else {
             return CanaryReply::NoReply;
         };
         let Ok(request) = Request::json_rpc(method) else {
             return CanaryReply::NoReply;
         };
+        let auth = Auth::Basic(basic.for_gated_core(self.gated));
         let Ok(response) = self.client.call(&self.gated.target(), &request.auth(auth)) else {
             return CanaryReply::NoReply;
         };

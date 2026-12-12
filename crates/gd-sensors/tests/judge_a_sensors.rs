@@ -8,7 +8,7 @@ use common::lab::{
     Answer, FakeLab, Handler, PRODUCTS, Recording, Seen, TIME, TestCreds, bitcoind_handler,
     catalog, cln_handler, lnd_handler, nutshell_handler, strfry_handler,
 };
-use gd_core::{Backend, Chain, Claim, Observed, SetupId, Subject};
+use gd_core::{Backend, Chain, Claim, Observed, RunsAs, ServiceState, SetupId, Subject};
 use gd_sensors::scan::{EndpointOutcome, scan};
 use std::{collections::BTreeMap, fs};
 
@@ -89,8 +89,34 @@ fn judge(recording: Recording, name: &str) {
         );
     }
 
+    // Grade the facts consumed by the matcher independently of the endpoint
+    // summary. A duplicate cannot stand in for a missing service.
+    let mut services = BTreeMap::new();
     let mut chains = Vec::new();
     for fact in &report.facts {
+        if let Claim::Service {
+            state,
+            version,
+            runs_as,
+            ..
+        } = &fact.claim
+        {
+            let (
+                Subject::Service(instance),
+                RunsAs::Endpoint { host, port },
+                Observed::Seen(token),
+            ) = (&fact.subject, runs_as, version)
+            else {
+                panic!("service fact without a version or endpoint");
+            };
+            let id = instance.catalog.as_str();
+            let (target, _) = PRODUCTS.iter().find(|(_, product)| *product == id).unwrap();
+            assert!(matches!(state, Observed::Seen(ServiceState::Running)));
+            assert!(instance.instance.as_str() == target.host.name());
+            assert!(host.untrusted().escape_for_terminal() == target.host.name());
+            assert_eq!(*port, target.port);
+            assert!(services.insert(id, token.as_str()).is_none());
+        }
         if let Claim::Chain(chain) = &fact.claim {
             assert!(matches!(chain, Observed::Seen(Chain::Regtest)));
             let Subject::Service(instance) = &fact.subject else {
@@ -99,12 +125,16 @@ fn judge(recording: Recording, name: &str) {
             chains.push((instance.catalog.as_str(), instance.instance.as_str()));
         }
     }
+    assert!(
+        services == versions,
+        "service facts disagree with the manifest"
+    );
     chains.sort_unstable();
     assert!(chains == [("bitcoin-core", "bitcoind"), ("core-lightning", "cln")]);
     println!(
         "Judge A sensor fixture: {name} {}/5 services, {}/5 versions, {}/2 chains",
-        report.endpoints.len(),
-        versions.len(),
+        services.len(),
+        services.len(),
         chains.len()
     );
 }

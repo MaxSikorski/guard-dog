@@ -139,6 +139,7 @@ pub(crate) fn cross_check(
     kind: CredentialKind,
     token: &str,
     document: &Value,
+    creds: &SensorCredentials,
 ) -> Result<(), UnknownReason> {
     use UnknownReason::{Conflict, Unparsable};
     let agrees = match kind {
@@ -156,9 +157,15 @@ pub(crate) fn cross_check(
                 return Ok(());
             }
             let commit = field(document, "commit").ok_or(Unparsable)?;
-            // expose_untrusted: match the fixed LND tag or hash grammar in
-            // memory. No part of the commit becomes evidence or an error.
+            if commit.byte_len() > catalog::MAX_REPLY {
+                return Err(Unparsable);
+            }
+            // expose_untrusted: check for credential echoes and match the fixed LND tag
+            // or hash grammar in memory. No commit text becomes evidence or an error.
             let commit = commit.expose_untrusted();
+            if creds.echoed_in(commit) {
+                return Err(Unparsable);
+            }
             if commit.is_empty() || lower_hash(commit) {
                 return Ok(());
             }
@@ -231,6 +238,11 @@ pub(crate) enum ReplyFailure {
     TooBig,
 }
 
+/// A completed HTTP call can confirm a service even if its JSON is unreadable.
+pub(crate) fn successful_http(response: &Response, post: bool) -> bool {
+    response.status == 200 || (post && response.status == 201)
+}
+
 /// The JSON of a credentialed reply: status 200 (or 201 for a POST), a JSON
 /// media type and a bounded document.
 pub(crate) fn credentialed_document(
@@ -252,9 +264,7 @@ pub(crate) fn credentialed_document(
     if matches!(response.status, 401 | 403) {
         return Err(ReplyFailure::NoPermission);
     }
-    if !(response.status == 200 || (post && response.status == 201))
-        || !media_ok(response.content_type.as_ref())
-    {
+    if !successful_http(response, post) || !media_ok(response.content_type.as_ref()) {
         return Err(ReplyFailure::Unparsable);
     }
     parse_bounded(&response.body).map_err(|_| ReplyFailure::Unparsable)
@@ -486,6 +496,41 @@ struct EntryGate<'e> {
     answers: Vec<Answer>,
 }
 
+/// The macaroon gate needs this exact field from this exact request on
+/// the version endpoint. An arbitrary HTTP probe cannot stand in for it.
+fn is_lnd_state(probe: &Probe) -> bool {
+    probe.kind() == ProbeKind::Http
+        && probe.field() == "state"
+        && matches!(
+            probe.call().map(Call::kind),
+            Some(CallKind::Http { method: HttpMethod::Get, path, .. }) if path == "/v1/state"
+        )
+}
+
+/// A catalog pattern may narrow these gates, never widen them.
+fn reviewed_gate_value(
+    credential: CredentialKind,
+    probe: &Probe,
+    text: &Untrusted<String>,
+) -> bool {
+    let allowed: &[&str] = if probe.kind() == ProbeKind::RpcChallenge {
+        &[r#"Basic realm="jsonrpc""#]
+    } else if credential == CredentialKind::LndMacaroon && is_lnd_state(probe) {
+        &[
+            "NON_EXISTING",
+            "LOCKED",
+            "UNLOCKED",
+            "RPC_ACTIVE",
+            "SERVER_ACTIVE",
+            "WAITING_TO_START",
+        ]
+    } else {
+        return true;
+    };
+    // expose_untrusted: compare only to the fixed Core realm or LND states.
+    allowed.contains(&text.expose_untrusted().as_str())
+}
+
 impl<'e> EntryGate<'e> {
     fn stopped(entry: &'e Entry, row: SensorRow, result: GateResult) -> Self {
         Self {
@@ -506,7 +551,13 @@ impl<'e> EntryGate<'e> {
         calls: &mut GateCalls,
     ) -> Self {
         let probes = entry.gate_probes();
-        if probes.is_empty() {
+        // The loader allows a pin alone for a generic HTTPS service. LND
+        // also requires a pinned, successful state reply before the macaroon.
+        if probes.is_empty()
+            || (row.credential == CredentialKind::LndMacaroon
+                && (!probes.iter().any(|probe| probe.kind() == ProbeKind::TlsPin)
+                    || !probes.iter().any(|probe| is_lnd_state(probe))))
+        {
             return Self::stopped(entry, row, GateResult::NotChecked);
         }
         let pin = if needs_pin(entry) {
@@ -559,7 +610,7 @@ impl<'e> EntryGate<'e> {
                 },
             };
         }
-        let result = entry_result(&probes, &answers);
+        let result = entry_result(row.credential, &probes, &answers);
         Self {
             entry,
             row,
@@ -572,7 +623,7 @@ impl<'e> EntryGate<'e> {
 
 /// Folds one entry's probe answers: a pin mismatch decides; then no reply at
 /// all; then any reply that is not this product's; then anything unread.
-fn entry_result(probes: &[&Probe], answers: &[Answer]) -> GateResult {
+fn entry_result(credential: CredentialKind, probes: &[&Probe], answers: &[Answer]) -> GateResult {
     #[derive(PartialEq)]
     enum Got {
         Read,
@@ -587,12 +638,7 @@ fn entry_result(probes: &[&Probe], answers: &[Answer]) -> GateResult {
         .zip(answers)
         .map(|(probe, answer)| match answer {
             Answer::Field(text) | Answer::Marker(text) => match probe.matches(text) {
-                // expose_untrusted: even a changed catalog cannot broaden the
-                // lab login's challenge. Compare only to the fixed realm.
-                ReplyMatch::Read(())
-                    if probe.kind() == ProbeKind::RpcChallenge
-                        && text.expose_untrusted() != r#"Basic realm="jsonrpc""# =>
-                {
+                ReplyMatch::Read(()) if !reviewed_gate_value(credential, probe, text) => {
                     Got::NoMatch
                 }
                 ReplyMatch::Read(()) => Got::Read,
@@ -792,8 +838,89 @@ mod tests {
         let other = Untrusted::new(r#"Basic realm="other""#.to_owned());
         assert!(matches!(probes[0].matches(&other), ReplyMatch::Read(())));
         assert_eq!(
-            entry_result(&probes, &[Answer::Field(other)]),
+            entry_result(
+                CredentialKind::BitcoindLogin,
+                &probes,
+                &[Answer::Field(other)]
+            ),
             GateResult::NoMatch
+        );
+    }
+
+    #[test]
+    fn lnd_state_cannot_be_removed_or_relaxed_by_the_catalog() {
+        use crate::common::lab::{TestCreds, altered_lnd_catalog, cert};
+        use crate::creds::LndAccess;
+        use crate::dial::LoopbackDial;
+        use crate::http::Limits;
+        use crate::target::LabHost;
+
+        let row = table::row(&table::SENSOR_TABLE, "lnd").unwrap();
+        let target = LabTarget {
+            host: LabHost::Lnd,
+            port: 8080,
+        };
+        let access =
+            LndAccess::new(&TestCreds::new().macaroon, cert("lnd").pem.as_bytes()).unwrap();
+        let creds = SensorCredentials::none().with_lnd(access);
+        // Give the real gate a cached pinned reply or standalone handshake.
+        // The dialler has no routes, so this check needs no sockets.
+        let check = |catalog: &catalog::Catalog, status, state| {
+            let mut client = Client::new(Limits::LAB, Box::new(LoopbackDial::new()));
+            let entry = catalog.get("lnd").unwrap();
+            let mut calls = GateCalls::default();
+            calls.handshakes.push((row.credential, Ok(())));
+            for call in entry.gate_probes().into_iter().filter_map(Probe::call) {
+                let reply = Ok(Response {
+                    status,
+                    content_type: Some(Untrusted::new("application/json".to_owned())),
+                    www_authenticate: None,
+                    body: Untrusted::new(format!(r#"{{"state":"{state}","other":"{state}"}}"#)),
+                });
+                calls
+                    .calls
+                    .push((call.clone(), Some(row.credential), reply));
+            }
+            let gate = EntryGate::run(&mut client, target, entry, row, &creds, &mut calls);
+            assert!(client.log().is_empty());
+            gate.result
+        };
+        let relaxed = altered_lnd_catalog(Some(("/v1/state", "state")));
+        for state in [
+            "NON_EXISTING",
+            "LOCKED",
+            "UNLOCKED",
+            "RPC_ACTIVE",
+            "SERVER_ACTIVE",
+            "WAITING_TO_START",
+        ] {
+            assert_eq!(check(&relaxed, 200, state), GateResult::Matched);
+        }
+        assert_eq!(
+            check(&relaxed, 201, "SERVER_ACTIVE"),
+            GateResult::Unreadable
+        );
+        assert_eq!(
+            [
+                check(&altered_lnd_catalog(None), 200, "SERVER_ACTIVE"),
+                check(&relaxed, 200, "UNREVIEWED"),
+                check(
+                    &altered_lnd_catalog(Some(("/v1/info", "state"))),
+                    200,
+                    "SERVER_ACTIVE"
+                ),
+                check(
+                    &altered_lnd_catalog(Some(("/v1/state", "other"))),
+                    200,
+                    "SERVER_ACTIVE"
+                ),
+            ],
+            [
+                GateResult::NotChecked,
+                GateResult::NoMatch,
+                GateResult::NotChecked,
+                GateResult::NotChecked
+            ]
         );
     }
 
@@ -804,6 +931,7 @@ mod tests {
                 CredentialKind::BitcoindLogin,
                 token,
                 &serde_json::json!({"result": {"version": number}}),
+                &SensorCredentials::none(),
             )
         };
         for (number, token) in [
@@ -834,7 +962,8 @@ mod tests {
             cross_check(
                 CredentialKind::BitcoindLogin,
                 "32.1",
-                &serde_json::json!({"result":{}})
+                &serde_json::json!({"result":{}}),
+                &SensorCredentials::none(),
             ),
             Err(UnknownReason::Unparsable)
         );
@@ -847,13 +976,15 @@ mod tests {
                 CredentialKind::LndMacaroon,
                 "0.21.6-beta.rc1",
                 &serde_json::json!({"commit": commit}),
+                &SensorCredentials::none(),
             )
         };
         assert_eq!(
             cross_check(
                 CredentialKind::LndMacaroon,
                 "0.21.6-beta.rc1",
-                &serde_json::json!({})
+                &serde_json::json!({}),
+                &SensorCredentials::none(),
             ),
             Ok(())
         );
@@ -871,6 +1002,12 @@ mod tests {
         for commit in ["v0.21.6-beta", "v0.21.6-beta.rc2-4-g123abcd-dirty"] {
             assert_eq!(check(commit.into()), Err(UnknownReason::Conflict));
         }
+        let tag = |len: usize| {
+            let digits = "1".repeat(len - "v0.21.6-beta.rc1--g123abcd".len());
+            format!("v0.21.6-beta.rc1-{digits}-g123abcd")
+        };
+        assert_eq!(check(tag(256).into()), Ok(()));
+        assert_eq!(check(tag(257).into()), Err(UnknownReason::Unparsable));
         for commit in [
             "123456",
             "0123456789abcdef0123456789abcdef012345678",

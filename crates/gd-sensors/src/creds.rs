@@ -7,6 +7,9 @@
 //! secret byte is wiped when its value is dropped. A credential leaves only as
 //! the header of a request to its one reviewed destination
 //! (`table::CREDENTIAL_ROUTES`), after that destination gated as its product.
+//! The echo check covers individual fields in the accepted credential
+//! formats. A host that already knows a secret can still disguise it by
+//! splitting it across fields or encoding it in an unrelated format.
 
 use crate::base64;
 use crate::http::{Auth, BasicAuth, HeaderSecret};
@@ -61,6 +64,11 @@ impl SensorCredentials {
         self
     }
 
+    /// Whether outside text needs checking before any truncation.
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.bitcoind.is_some() || self.lnd.is_some() || self.cln.is_some()
+    }
+
     /// The pinned certificate given with a credential, if any.
     pub(crate) fn pin(&self, kind: CredentialKind) -> Option<&PinnedCert> {
         match kind {
@@ -104,6 +112,7 @@ impl SensorCredentials {
     /// was given in? Such text never enters a fact. Compared in memory only.
     pub(crate) fn echoed_in(&self, text: &str) -> bool {
         let bytes = text.as_bytes();
+        let mut echoed = false;
         if let Some(login) = &self.bitcoind {
             let mut pair = Zeroizing::new(Vec::with_capacity(
                 login.user.len() + 1 + login.password.len(),
@@ -113,22 +122,21 @@ impl SensorCredentials {
             pair.extend_from_slice(&login.password);
             let mut wire = Zeroizing::new(Vec::with_capacity(4 * pair.len().div_ceil(3)));
             base64::encode(&pair, &mut wire);
-            if [login.password.as_slice(), pair.as_slice(), wire.as_slice()]
-                .into_iter()
-                .any(|needle| contains(bytes, needle))
-            {
-                return true;
-            }
+            // The password check also covers the complete user:password pair.
+            echoed |= contains(bytes, &login.password);
+            echoed |= contains(bytes, base64_prefix(&wire));
         }
         if let Some(access) = &self.lnd {
-            let lower = Zeroizing::new(text.to_ascii_lowercase());
-            if contains(lower.as_bytes(), &access.macaroon_hex) {
-                return true;
+            echoed |= contains(&normalized_hex(bytes), &access.macaroon_hex);
+            // A binary v2 macaroon can itself fit in an escaped JSON string.
+            if bytes.contains(&2) {
+                echoed |= contains(&encoded_hex(bytes), &access.macaroon_hex);
             }
         }
-        self.cln
-            .as_ref()
-            .is_some_and(|access| contains(bytes, &access.rune))
+        if let Some(access) = &self.cln {
+            echoed |= contains(bytes, base64_prefix(&access.rune));
+        }
+        echoed
     }
 }
 
@@ -148,12 +156,35 @@ impl fmt::Debug for SensorCredentials {
     }
 }
 
+// Match all complete sextets. The rune reader accepts optional padding
+// and ignores unused low bits in the last partial sextet.
+fn base64_prefix(encoded: &[u8]) -> &[u8] {
+    let unpadded = encoded
+        .strip_suffix(b"==")
+        .or_else(|| encoded.strip_suffix(b"="))
+        .unwrap_or(encoded);
+    if unpadded.len().is_multiple_of(4) {
+        unpadded
+    } else {
+        unpadded.split_last().map_or(unpadded, |(_, prefix)| prefix)
+    }
+}
+
+// Redact case variants too. For given lengths, visit every byte of every
+// possible match, even after a mismatch or a complete match.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    if needle.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    for window in haystack.windows(needle.len()) {
+        let mut same = true;
+        for (a, b) in window.iter().zip(needle) {
+            same &= a.eq_ignore_ascii_case(b);
+        }
+        found |= same;
+    }
+    found
 }
 
 /// A Bitcoin Core RPC login. Proved narrow online, by its canaries, before
@@ -209,21 +240,9 @@ impl LndAccess {
     pub fn new(macaroon: &[u8], cert_pem: &[u8]) -> Result<Self, CredentialRefusal> {
         macaroon::check(macaroon).map_err(CredentialRefusal::Macaroon)?;
         let macaroon_hex = if macaroon.first() == Some(&2) {
-            let mut hex = Zeroizing::new(Vec::with_capacity(macaroon.len() * 2));
-            for byte in macaroon {
-                hex.push(hex_digit(byte >> 4));
-                hex.push(hex_digit(byte & 0x0f));
-            }
-            hex
+            encoded_hex(macaroon)
         } else {
-            let mut hex = Zeroizing::new(Vec::with_capacity(macaroon.len()));
-            hex.extend(
-                macaroon
-                    .iter()
-                    .filter(|byte| !is_space(**byte))
-                    .map(u8::to_ascii_lowercase),
-            );
-            hex
+            normalized_hex(macaroon)
         };
         HeaderSecret::new(&macaroon_hex).map_err(|_| CredentialRefusal::Shape)?;
         let pin = PinnedCert::from_pem(cert_pem).map_err(CredentialRefusal::Pin)?;
@@ -235,6 +254,25 @@ impl fmt::Debug for LndAccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
+}
+
+fn encoded_hex(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut hex = Zeroizing::new(Vec::with_capacity(bytes.len() * 2));
+    for byte in bytes {
+        hex.push(hex_digit(byte >> 4));
+        hex.push(hex_digit(byte & 0x0f));
+    }
+    hex
+}
+
+fn normalized_hex(text: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut hex = Zeroizing::new(Vec::with_capacity(text.len()));
+    hex.extend(
+        text.iter()
+            .filter(|byte| !is_space(**byte))
+            .map(u8::to_ascii_lowercase),
+    );
+    hex
 }
 
 fn hex_digit(nibble: u8) -> u8 {
@@ -321,3 +359,62 @@ impl fmt::Display for CredentialRefusal {
 }
 
 impl std::error::Error for CredentialRefusal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::creds::{B64, hex, rune_text};
+    use crate::common::lab::{TestCreds, cert};
+
+    #[test]
+    fn echo_guard_recognizes_equivalent_credentials() {
+        let mut test = TestCreds::new();
+        // An ASCII test signature makes the complete binary macaroon valid
+        // UTF-8, so it can appear in a JSON string with escaped controls.
+        let signature = test.macaroon.len() - 32;
+        test.macaroon[signature..].fill(b'Z');
+        let binary = std::str::from_utf8(&test.macaroon).expect("ASCII fixture");
+        let wrapped = hex(&test.macaroon)
+            .to_uppercase()
+            .as_bytes()
+            .chunks(31)
+            .map(|line| std::str::from_utf8(line).expect("hex fixture"))
+            .collect::<Vec<_>>()
+            .join(" \t\r\n");
+        let padded = rune_text("=0&method=getinfo&pnum=0", true);
+        let pin = cert("lnd");
+        let pem = pin.pem.as_bytes();
+        // This rune has one padding character. The decoder ignores the
+        // final two unused bits, so changing one still gives the same rune.
+        let mut alternate = test.rune.clone();
+        let last = alternate.pop().unwrap();
+        let index = B64
+            .iter()
+            .position(|byte| char::from(*byte) == last)
+            .unwrap();
+        alternate.push(char::from(B64[index ^ 1]));
+        assert!(ClnAccess::new(alternate.as_bytes(), pem).is_ok());
+        let creds = SensorCredentials::none()
+            .with_bitcoind(
+                BitcoindLogin::new(test.user.as_bytes(), test.password.as_bytes()).unwrap(),
+            )
+            .with_lnd(LndAccess::new(wrapped.as_bytes(), pem).unwrap())
+            .with_cln(ClnAccess::new(padded.as_bytes(), pem).unwrap());
+        for echo in [
+            wrapped,
+            binary.to_owned(),
+            test.macaroon_hex(),
+            padded,
+            test.rune.clone(),
+            alternate,
+            test.password.to_ascii_uppercase(),
+            test.basic_wire(),
+        ] {
+            assert!(
+                creds.echoed_in(&format!("before {echo} after")),
+                "echo missed"
+            );
+        }
+        assert!(!creds.echoed_in("1.1.2-148-g4cd3cf6"));
+    }
+}

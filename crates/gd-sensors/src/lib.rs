@@ -1,5 +1,6 @@
-//! Bounded HTTP transport for the Guard Dog lab, and the lab scan that
-//! identifies each service before sending it any credential.
+//! Bounded HTTP transport for the Guard Dog lab. The scan checks a
+//! credential-free gate before sending a login. It confirms Bitcoin Core
+//! from the authenticated reply after the privilege check.
 
 mod base64;
 mod canary;

@@ -1,15 +1,15 @@
 //! The lab scan: each target endpoint in the order given, one at a time.
 //! First the gate, with no credential; then, for the one entry that gated,
 //! its own credential on its own reviewed route; then identity and version.
-//! Every target yields at least one fact, and an endpoint that is not
-//! identified names every product it might be.
+//! Every target names every candidate in the facts, including candidates
+//! still unresolved beside an identified service.
 
 use crate::canary;
 use crate::creds::{CredentialRefusal, SensorCredentials, routed};
-use crate::http::{Auth, Client};
+use crate::http::{Auth, CallError, Client};
 use crate::identify::{
     Gate, GateDecision, Gated, ReplyFailure, credentialed_document, cross_check, field,
-    is_one_request, needs_pin, rpc_document, version_request,
+    is_one_request, needs_pin, rpc_document, successful_http, version_request,
 };
 use crate::table::{self, CredentialKind, LAB_TARGETS, SENSOR_TABLE, SensorRow};
 use crate::target::LabTarget;
@@ -23,6 +23,7 @@ use gd_core::{
     Source, Subject, Timestamp, Unknown, UnknownReason, Untrusted,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 // The blind-spot hints this scan writes. Each is a literal that `HintId::parse`
@@ -71,7 +72,7 @@ impl Unidentified {
             Self::Unreadable => "answered, but the reply could not be read",
             Self::Ambiguous => "answered like more than one product",
             Self::NoCredential => {
-                "no login given for this endpoint, so Guard Dog could not confirm what it is"
+                "Guard Dog has no login it can use on this endpoint, so it could not confirm what it is"
             }
             Self::Refused => "Guard Dog did not use this login",
             Self::NotChecked => "Guard Dog has no check for this port, so it did not connect",
@@ -134,7 +135,7 @@ pub struct ScanReport {
     pub endpoints: Vec<EndpointReport>,
     /// The credentials refused while scanning.
     pub refusals: Vec<CredentialRefusal>,
-    /// True when any endpoint was not identified, or the targets were not
+    /// True when any endpoint or candidate is unresolved, or the targets were not
     /// exactly the five reviewed lab targets.
     pub incomplete: bool,
 }
@@ -232,16 +233,24 @@ impl Identity {
         }
     }
 
-    fn read_version(&mut self, matched: Option<VersionMatch>, document: &Value) {
+    fn read_version(
+        &mut self,
+        matched: Option<VersionMatch>,
+        document: &Value,
+        creds: &SensorCredentials,
+    ) {
         let Some(token) = matched
             .as_ref()
             .and_then(VersionMatch::read)
+            // A valid token can still contain a credential. Check it before
+            // it can enter either the service fact or the endpoint summary.
+            .filter(|token| !creds.echoed_in(token))
             .and_then(|token| PlainVersion::parse(token).ok())
         else {
             self.version = unknown(UnknownReason::Unparsable);
             return;
         };
-        if let Err(reason) = cross_check(self.row.credential, token.as_str(), document) {
+        if let Err(reason) = cross_check(self.row.credential, token.as_str(), document, creds) {
             self.version = unknown(reason);
             if reason == UnknownReason::Conflict {
                 self.notes
@@ -265,16 +274,21 @@ fn reply_unknown(failure: ReplyFailure) -> UnknownReason {
 }
 
 /// The chain a reply names, when the value is one the table lists.
-fn chain_of(document: &Value, call: &table::ChainCall) -> Observed<Chain> {
+fn chain_of(
+    document: &Value,
+    call: &table::ChainCall,
+    creds: &SensorCredentials,
+) -> Observed<Chain> {
     let Some(value) = field(document, call.field) else {
         return unknown(UnknownReason::Unparsable);
     };
-    // expose_untrusted: compared for equality with the table's fixed chain names;
-    // only the matching `Chain` value leaves.
+    // expose_untrusted: compare with fixed names and check for an echoed
+    // credential. Only the matching Chain value leaves.
     let value = value.expose_untrusted();
     call.values
         .iter()
         .find(|(name, _)| name == value)
+        .filter(|_| !creds.echoed_in(value))
         .map_or_else(
             || unknown(UnknownReason::Unparsable),
             |(_, chain)| Observed::Seen(*chain),
@@ -290,6 +304,7 @@ struct Walk<'s> {
     facts: Vec<Fact>,
     endpoints: Vec<EndpointReport>,
     refusals: Vec<CredentialRefusal>,
+    refused: BTreeMap<LabTarget, EndpointReport>,
 }
 
 impl<'s> Walk<'s> {
@@ -307,6 +322,7 @@ impl<'s> Walk<'s> {
             facts: Vec::new(),
             endpoints: Vec::new(),
             refusals: Vec::new(),
+            refused: BTreeMap::new(),
         }
     }
 
@@ -317,6 +333,12 @@ impl<'s> Walk<'s> {
         rows: &[SensorRow],
     ) -> ScanReport {
         for target in targets {
+            // Public callers can bypass the target-list parser. Preserve
+            // input order, but never retry a refused login in this walk.
+            if let Some(report) = self.refused.get(target) {
+                self.endpoints.push(report.clone());
+                continue;
+            }
             self.endpoint(*target, entries, rows);
         }
         for (area, what, hint) in [
@@ -332,6 +354,10 @@ impl<'s> Walk<'s> {
         let reviewed = targets.len() == LAB_TARGETS.len()
             && LAB_TARGETS.iter().all(|lab| targets.contains(lab));
         let incomplete = !reviewed
+            || self
+                .facts
+                .iter()
+                .any(|fact| matches!(fact.claim, Claim::Unrecognized { .. }))
             || self
                 .endpoints
                 .iter()
@@ -383,9 +409,14 @@ impl<'s> Walk<'s> {
     /// Outside text for a fact, unless it carries a given credential.
     fn outside<'t>(&self, text: &'t Untrusted<String>) -> Option<&'t str> {
         // expose_untrusted: checked in memory for the given credentials, then handed
-        // straight to `Evidence::new` or `OutsideText::new`, which wrap it as untrusted
-        // again and cut it to 1 KiB. Text carrying a credential is dropped.
+        // straight to Evidence or OutsideText. With credentials, refuse
+        // overlong fields before redaction so a cut cannot retain a prefix.
         let text = text.expose_untrusted();
+        if self.creds.has_credentials()
+            && text.len() > gd_core::MAX_EVIDENCE_BYTES.min(gd_core::MAX_OUTSIDE_TEXT_BYTES)
+        {
+            return None;
+        }
         (!self.creds.echoed_in(text)).then_some(text)
     }
 
@@ -468,7 +499,12 @@ impl<'s> Walk<'s> {
         let Some(call) = entry.version_call().call().call() else {
             return Step::Unrecognized(Unidentified::NotChecked);
         };
-        let pin = match (needs_pin(entry), self.creds.pin(row.credential)) {
+        let pinned = needs_pin(entry)
+            || matches!(
+                row.credential,
+                CredentialKind::LndMacaroon | CredentialKind::ClnRune
+            );
+        let pin = match (pinned, self.creds.pin(row.credential)) {
             (false, _) => None,
             (true, Some(pin)) => Some(pin),
             (true, None) => return Step::Unrecognized(Unidentified::NoPin),
@@ -483,9 +519,8 @@ impl<'s> Walk<'s> {
                 None => return Step::Unrecognized(Unidentified::NoCredential),
             },
         };
-        let mut identity = Identity::new(product, row);
         let Some(mut request) = version_request(call) else {
-            return Step::Identified(identity);
+            return Step::Unrecognized(Unidentified::NotChecked);
         };
         if let Some(pin) = pin {
             request = request.pinned(pin.clone());
@@ -498,6 +533,34 @@ impl<'s> Walk<'s> {
                 ..
             }
         );
+        // LND already supplied a pinned 200 on /v1/state. CLN has only
+        // proved possession of the certificate so far. Require this very
+        // call to succeed, never an earlier call in the client's log.
+        if row.credential == CredentialKind::ClnRune
+            && !reply
+                .as_ref()
+                .is_ok_and(|response| successful_http(response, post))
+        {
+            let why = match reply {
+                Err(CallError::PinMismatch) => Unidentified::PinMismatch,
+                Err(
+                    CallError::NotLab | CallError::Connect | CallError::Timeout | CallError::Tls,
+                ) => Unidentified::NoReply,
+                Err(CallError::BodyTooBig) => {
+                    self.blind_spot(
+                        Subject::Setup,
+                        SensorId::EndpointProbe,
+                        Area::Services,
+                        BlindSpotKind::TooBig,
+                        REPLY_TOO_BIG,
+                    );
+                    Unidentified::Unreadable
+                }
+                _ => Unidentified::Unreadable,
+            };
+            return Step::Unrecognized(why);
+        }
+        let mut identity = Identity::new(product, row);
         let document = match credentialed_document(&reply, post) {
             Ok(document) => document,
             Err(failure) => {
@@ -517,6 +580,7 @@ impl<'s> Walk<'s> {
         identity.read_version(
             raw.as_ref().map(|value| proof.read_version(key, value)),
             &document,
+            self.creds,
         );
         if row.credential == CredentialKind::None {
             identity.raw = raw;
@@ -524,7 +588,7 @@ impl<'s> Walk<'s> {
         if let Some(chain) = table::chain_call(entry.id())
             && (chain.form, chain.descriptor) == (form, descriptor.as_str())
         {
-            identity.chain = Some(chain_of(&document, chain));
+            identity.chain = Some(chain_of(&document, chain, self.creds));
         }
         Step::Identified(identity)
     }
@@ -584,14 +648,14 @@ impl<'s> Walk<'s> {
             ReplyMatch::Unreadable(_) => return Step::Unrecognized(Unidentified::Unreadable),
         }
         let mut identity = Identity::new(product, row);
-        identity.read_version(version, &document);
+        identity.read_version(version, &document, self.creds);
         if let Some((_, blockchain)) = cached {
             identity.chain = Some(
                 rpc_document(&blockchain)
                     .zip(table::chain_call(entry.id()))
                     .map_or_else(
                         || unknown(UnknownReason::Unparsable),
-                        |(doc, call)| chain_of(&doc, call),
+                        |(doc, call)| chain_of(&doc, call, self.creds),
                     ),
             );
         } else {
@@ -608,10 +672,12 @@ impl<'s> Walk<'s> {
         step: Step,
     ) {
         let (why, refusal) = match step {
-            Step::Identified(identity) => match self.record_identified(target, identity) {
-                Ok(()) => return,
-                Err(why) => (why, None),
-            },
+            Step::Identified(identity) => {
+                match self.record_identified(target, identity, &candidates) {
+                    Ok(()) => return,
+                    Err(why) => (why, None),
+                }
+            }
             Step::Unrecognized(why) => (why, None),
             Step::Refused(product, reason) => (Unidentified::Refused, Some((product, reason))),
         };
@@ -641,6 +707,31 @@ impl<'s> Walk<'s> {
             .iter()
             .filter_map(|(call, text)| self.evidence(call, text))
             .collect();
+        self.record_unrecognized(target, candidates, version_label, source_label, evidence);
+        if why == Unidentified::Ambiguous {
+            self.blind_spot(
+                Subject::Setup,
+                SensorId::EndpointProbe,
+                Area::Services,
+                BlindSpotKind::MethodsDisagree,
+                TWO_PRODUCTS,
+            );
+        }
+        let report = EndpointReport { target, outcome };
+        if matches!(report.outcome, EndpointOutcome::Refused { .. }) {
+            self.refused.insert(target, report.clone());
+        }
+        self.endpoints.push(report);
+    }
+
+    fn record_unrecognized(
+        &mut self,
+        target: LabTarget,
+        candidates: Vec<CatalogId>,
+        version_label: Option<OutsideText>,
+        source_label: OutsideText,
+        evidence: Vec<Evidence>,
+    ) {
         self.push(
             Subject::Setup,
             Claim::Unrecognized {
@@ -652,16 +743,6 @@ impl<'s> Walk<'s> {
             SensorId::EndpointProbe,
             evidence,
         );
-        if why == Unidentified::Ambiguous {
-            self.blind_spot(
-                Subject::Setup,
-                SensorId::EndpointProbe,
-                Area::Services,
-                BlindSpotKind::MethodsDisagree,
-                TWO_PRODUCTS,
-            );
-        }
-        self.endpoints.push(EndpointReport { target, outcome });
     }
 
     /// The facts of an identified endpoint: the service, its chain and any
@@ -670,6 +751,7 @@ impl<'s> Walk<'s> {
         &mut self,
         target: LabTarget,
         identity: Identity,
+        candidates: &[CatalogId],
     ) -> Result<(), Unidentified> {
         let instance =
             InstanceName::parse(target.host.name()).map_err(|_| Unidentified::Unreadable)?;
@@ -716,6 +798,22 @@ impl<'s> Walk<'s> {
         }
         for (what, hint) in identity.notes {
             self.blind_spot(subject.clone(), sensor, Area::Services, what, hint);
+        }
+        // A service's version and evidence belong only to that product.
+        // Keep every other candidate open on this same endpoint.
+        let others: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| **candidate != identity.product)
+            .cloned()
+            .collect();
+        if !others.is_empty() {
+            self.record_unrecognized(
+                target,
+                others,
+                None,
+                OutsideText::new("Guard Dog could not rule out other products on this port"),
+                Vec::new(),
+            );
         }
         self.endpoints.push(EndpointReport {
             target,

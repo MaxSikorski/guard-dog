@@ -130,7 +130,7 @@ pub fn head(recording: Recording, service: &str, call: &str) -> Head {
             "status" => status = Some(value.parse().unwrap()),
             "content_type" => content_type = Some(quoted()),
             "www_authenticate" => www_authenticate = Some(quoted()),
-            other => panic!("unknown head key {other} in {path:?}"),
+            _ => panic!("unknown key in recorded head"),
         }
     }
     Head {
@@ -199,7 +199,7 @@ pub fn challenge(recording: Recording) -> Vec<u8> {
 // ---------------------------------------------------------------- the fake server
 
 /// One request a fake read.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Seen {
     pub method: String,
     pub path: String,
@@ -207,6 +207,12 @@ pub struct Seen {
     pub body: Vec<u8>,
     /// The whole request as it arrived (after TLS).
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seen(<redacted>)")
+    }
 }
 
 impl Seen {
@@ -747,4 +753,30 @@ impl FakeLab {
             .map(LabFake::connections)
             .unwrap_or_default()
     }
+}
+
+/// Keep the pin but remove LND's HTTP gate, or replace it with one that
+/// accepts an extra state and may read a different path or field.
+pub fn altered_lnd_catalog(probe: Option<(&str, &str)>) -> Catalog {
+    let text = catalog::embedded_files()
+        .iter()
+        .find(|(id, _)| *id == "lnd")
+        .unwrap()
+        .1;
+    let (prefix, rest) = text.rsplit_once("[[recognize.probes]]").unwrap();
+    let (http, version) = rest.split_once("[version]").unwrap();
+    assert!(http.contains(r#"path = "/v1/state""#));
+    let mut changed = prefix.to_owned();
+    if let Some((path, field)) = probe {
+        changed.push_str("[[recognize.probes]]");
+        changed.push_str(
+            &http
+                .replace("/v1/state", path)
+                .replace(r#""state""#, &format!(r#""{field}""#))
+                .replace("SERVER_ACTIVE", "SERVER_ACTIVE|UNREVIEWED"),
+        );
+    }
+    changed.push_str("[version]");
+    changed.push_str(version);
+    catalog::load_all(&[("lnd", &changed)]).unwrap()
 }

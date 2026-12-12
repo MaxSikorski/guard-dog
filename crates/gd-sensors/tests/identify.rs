@@ -12,8 +12,8 @@ mod common;
 
 use common::lab::{
     Answer, BITCOIND, CLN, FakeLab, LAB, LND, LabFake, NUTSHELL, PRODUCTS, Recording, STRFRY, Seen,
-    TIME, bitcoind_handler, catalog, cert, cln_handler, contains, credential_header, http_reply,
-    json_reply, lnd_handler, recorded, status_reply,
+    TIME, altered_lnd_catalog, bitcoind_handler, catalog, cert, cln_handler, contains,
+    credential_header, http_reply, json_reply, lnd_handler, recorded, status_reply,
 };
 use gd_core::catalog::{self, READ_ONLY_CALLS};
 use gd_core::privilege::bitcoind::BitcoindRefusal;
@@ -466,6 +466,40 @@ fn no_credential_without_identity() {
             .all(|record| record.auth == AuthKind::None && record.pinned)
     );
 
+    // Even with the correct certificate, a missing or weakened state
+    // probe must never let a non-LND reply unlock the macaroon.
+    for (probe, why) in [
+        (None, Unidentified::NotChecked),
+        (Some(("/v1/state", "state")), Unidentified::NoMatch),
+    ] {
+        let mut lab = fake_lab();
+        let fake = LabFake::tls(
+            Arc::new(|_| Answer::Bytes(json_reply(r#"{"state":"UNREVIEWED"}"#))),
+            &lab.lnd_cert,
+        )
+        .expect("the LND fake needs a loopback socket");
+        lab.set(LND, fake);
+        let mut client = lab.client();
+        let report = scan(
+            &[LND],
+            &lab.credentials(),
+            &altered_lnd_catalog(probe),
+            &mut client,
+            Backend::Fake,
+            TIME,
+        );
+        assert_eq!(unrecognized(&report, LND), (vec![id("lnd")], why));
+        never_absent(&report, "lnd", "lnd");
+        assert_eq!(assert_routed(&lab), 0);
+        assert_eq!(lab.connections(LND), usize::from(probe.is_some()));
+        assert!(
+            client
+                .log()
+                .iter()
+                .all(|call| call.pinned && call.auth == AuthKind::None)
+        );
+    }
+
     // No LND or Core Lightning access given: no connection at all.
     let lab = fake_lab();
     let creds = SensorCredentials::none().with_bitcoind(lab.creds.login());
@@ -676,9 +710,7 @@ fn two_products_on_one_endpoint_is_a_blind_spot() {
             version_call_id: "strfry-nip11",
         },
     ];
-    let Some(lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let lab = fake_lab();
     let mut client = lab.client();
     let report = scan_with_entries(
         &[STRFRY],
@@ -717,14 +749,11 @@ fn two_products_on_one_endpoint_is_a_blind_spot() {
 
 #[test]
 fn two_unresolved_endpoints_keep_both_candidate_sets() {
-    let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let mut lab = fake_lab();
     lab.drop_target(LND);
     let other = cert("other");
-    let Some(fake) = LabFake::tls(cln_handler(CURRENT, &lab.creds), &other) else {
-        return;
-    };
+    let fake = LabFake::tls(cln_handler(CURRENT, &lab.creds), &other)
+        .expect("the CLN fake needs a loopback socket");
     lab.set(CLN, fake);
     let (report, _) = lab.scan(&LAB, &lab.credentials());
     assert_eq!(
@@ -745,9 +774,7 @@ fn two_unresolved_endpoints_keep_both_candidate_sets() {
 
     // Two hosts on one port, both silent: two facts, the same candidates,
     // different hosts, both kept.
-    let Some(mut lab) = FakeLab::recorded(CURRENT) else {
-        return;
-    };
+    let mut lab = fake_lab();
     lab.drop_target(LND);
     let elsewhere = LabTarget {
         host: LabHost::Nutshell,
@@ -887,4 +914,115 @@ fn facts_carry_sensor_method_and_endpoint() {
             ),
         ]
     );
+}
+
+#[test]
+fn identified_service_keeps_other_port_candidates() {
+    // The loader permits shared TCP 9735. It also permits different
+    // protocols on one port number, which share the same candidate list.
+    let mut lab = fake_lab();
+    let shared = LabTarget {
+        port: 9735,
+        ..STRFRY
+    };
+    lab.set(shared, lab.service(STRFRY).unwrap());
+    for target in [shared, STRFRY] {
+        let mut files = catalog::embedded_files().to_vec();
+        let (entry, old, new) = if target == shared {
+            ("strfry", "port = 7777", "port = 9735")
+        } else {
+            (
+                "lnd",
+                "port = 9735\nproto = \"tcp\"",
+                "port = 7777\nproto = \"udp\"",
+            )
+        };
+        let (_, text) = files.iter_mut().find(|(name, _)| *name == entry).unwrap();
+        let changed = text.replace(old, new);
+        assert!(*text != changed);
+        *text = &changed;
+        let catalog = catalog::load_all(&files).unwrap();
+        let (mut client, credentials, mut targets) = lab.parts();
+        *targets.iter_mut().find(|t| **t == STRFRY).unwrap() = target;
+        let report = scan(
+            &targets,
+            &credentials,
+            &catalog,
+            &mut client,
+            Backend::Fake,
+            TIME,
+        );
+        assert_eq!(report.endpoints.len(), 5);
+        assert!(
+            report
+                .endpoints
+                .iter()
+                .all(|e| matches!(e.outcome, EndpointOutcome::Identified { .. }))
+        );
+        assert!(matches!(outcome(&report, target),
+            EndpointOutcome::Identified { product, version: Observed::Seen(_) } if product == &id("strfry")));
+        let mut others = vec![id("lnd")];
+        if target == shared {
+            others.insert(0, id("core-lightning"));
+        }
+        assert_eq!(
+            unrecognized_facts(&report),
+            [("strfry".to_owned(), target.port, others.clone())]
+        );
+        for product in others {
+            never_absent(&report, product.as_str(), "strfry");
+        }
+        assert!(report.incomplete);
+    }
+}
+
+#[test]
+fn repeated_targets_never_retry_a_refused_login() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut lab = fake_lab();
+    let normal = bitcoind_handler(CURRENT, &lab.creds);
+    let first = AtomicBool::new(true);
+    let fake = LabFake::plain(Arc::new(move |seen| {
+        if seen.header("Authorization").is_some() && first.swap(false, Ordering::Relaxed) {
+            Answer::Bytes(status_reply(401))
+        } else {
+            normal(seen)
+        }
+    }))
+    .expect("the Core fake needs a loopback socket");
+    lab.set(BITCOIND, fake);
+    let targets = [BITCOIND, STRFRY, BITCOIND, BITCOIND];
+    let (report, client) = lab.scan(&targets, &lab.credentials());
+    assert_eq!(lab.requests(BITCOIND).len(), 2);
+    assert_eq!(
+        client.log().iter().filter(|r| r.target == BITCOIND).count(),
+        2
+    );
+    assert_eq!(
+        report.refusals,
+        [CredentialRefusal::Bitcoind(BitcoindRefusal::WrongPassword)]
+    );
+    assert_eq!(report.endpoints.len(), targets.len());
+    for (endpoint, target) in report.endpoints.iter().zip(targets) {
+        assert_eq!(endpoint.target, target);
+        if target == BITCOIND {
+            assert!(
+                matches!(&endpoint.outcome, EndpointOutcome::Refused { product } if product == &id("bitcoin-core"))
+            );
+        } else {
+            assert!(matches!(
+                endpoint.outcome,
+                EndpointOutcome::Identified { .. }
+            ));
+        }
+    }
+    never_absent(&report, "bitcoin-core", "bitcoind");
+    assert!(report.incomplete);
+    // Refusals belong to one scan. A new walk may try again.
+    let (next, _) = lab.scan(&[BITCOIND], &lab.credentials());
+    assert!(matches!(
+        outcome(&next, BITCOIND),
+        EndpointOutcome::Identified { .. }
+    ));
 }

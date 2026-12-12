@@ -188,6 +188,49 @@ fn bytes(reply: Vec<u8>) -> Handler {
 }
 
 #[test]
+fn cln_needs_a_successful_pinned_http_call() {
+    let mut lab = FakeLab::recorded(Recording::Current).expect("loopback fakes required");
+    let catalog = catalog();
+    for status in [403, 401, 204, 500, 200, 201] {
+        // Even the successful statuses carry no readable version. Only those
+        // statuses provide HTTP evidence in addition to the TLS handshake.
+        let fake = LabFake::tls(bytes(status_reply(status)), &lab.cln_cert).unwrap();
+        lab.set(CLN, fake);
+        let (mut client, creds, targets) = lab.parts();
+        let report = scan(&targets, &creds, &catalog, &mut client, Backend::Fake, TIME);
+        let calls: Vec<_> = client.log().iter().filter(|r| r.target == CLN).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|r| r.pinned));
+        assert_eq!(calls[0].outcome, Ok(0));
+        assert_eq!(calls[1].outcome, Ok(status));
+        let id = CatalogId::parse("core-lightning").unwrap();
+        let confirmed = matches!(status, 200 | 201);
+        assert_eq!(report.incomplete, !confirmed);
+        assert_eq!(
+            setup_view(&report.facts).may_be_unidentified(&id),
+            !confirmed
+        );
+        let cln = report.endpoints.iter().find(|e| e.target == CLN).unwrap();
+        if confirmed {
+            assert!(matches!(&cln.outcome, EndpointOutcome::Identified {
+                product, version: Observed::Unknown(why)
+            } if product == &id && why.reason == Unparsable));
+        } else {
+            assert!(
+                matches!(&cln.outcome, EndpointOutcome::Unrecognized { candidates, .. }
+                if candidates == std::slice::from_ref(&id))
+            );
+            assert!(
+                !report
+                    .facts
+                    .iter()
+                    .any(|fact| matches!(&fact.subject, Subject::Service(s) if s.catalog == id))
+            );
+        }
+    }
+}
+
+#[test]
 fn conflicting_version_fields_are_unknown() {
     let mut f = Fixture::new();
     f.json(
@@ -285,13 +328,18 @@ fn document(target: LabTarget, value: Value) -> Value {
 
 fn hostile_version_replies(f: &mut Fixture, target: LabTarget, valid: &str) {
     // A failed exchange during Core's privilege check has no usable status.
-    // LND and CLN have proved identity before their version call. Nutshell
-    // and strfry need the version document to identify at all.
+    // LND has a pinned state response. CLN still needs a successful HTTP
+    // status. Nutshell and strfry need the version document to identify.
     let (exchange, timeout, malformed) = match target {
         BITCOIND => (Refused, Refused, Unrecognized(Unreadable)),
-        LND | CLN => (
+        LND => (
             Unknown(Unparsable),
             Unknown(UnknownReason::NoReply),
+            Unknown(Unparsable),
+        ),
+        CLN => (
+            Unrecognized(Unreadable),
+            Unrecognized(Unidentified::NoReply),
             Unknown(Unparsable),
         ),
         _ => (
@@ -305,8 +353,19 @@ fn hostile_version_replies(f: &mut Fixture, target: LabTarget, valid: &str) {
     let report = f.version(target, bytes(json_reply(&oversize)), exchange);
     assert_eq!(
         has_note(&report, BlindSpotKind::TooBig, "reply-too-big"),
-        matches!(target, LND | CLN)
+        target == LND
     );
+    if target == CLN {
+        assert!(
+            report
+                .facts
+                .iter()
+                .any(|fact| fact.subject == Subject::Setup
+                    && matches!(&fact.claim, Claim::BlindSpot {
+                area: Area::Services, what: BlindSpotKind::TooBig, hint
+            } if hint.as_str() == "reply-too-big"))
+        );
+    }
     let drip = json_reply(&body);
     f.limits = common::short_limits();
     f.version(
@@ -362,7 +421,11 @@ fn hostile_version_replies(f: &mut Fixture, target: LabTarget, valid: &str) {
             f.version(
                 target,
                 bytes(status_reply(status)),
-                Unknown(UnknownReason::NoPermission),
+                if target == CLN {
+                    Unrecognized(Unreadable)
+                } else {
+                    Unknown(UnknownReason::NoPermission)
+                },
             );
         }
     }

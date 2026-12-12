@@ -18,7 +18,7 @@ use common::lab::{
 use gd_core::privilege::bitcoind::BitcoindRefusal;
 use gd_core::privilege::macaroon::MacaroonRefusal;
 use gd_core::privilege::rune::RuneRefusal;
-use gd_core::{Claim, Observed, to_ascii_json};
+use gd_core::{Claim, Observed, UnknownReason, to_ascii_json};
 use gd_sensors::creds::{
     BitcoindLogin, ClnAccess, CredentialRefusal, LndAccess, SensorCredentials,
 };
@@ -176,9 +176,7 @@ fn credentials_are_proved_before_use() {
         (binary.clone(), hex(&binary)),
         (wrapped_hex(&narrow).into_bytes(), hex(&narrow)),
     ] {
-        let Some(lab) = FakeLab::recorded(Recording::Current) else {
-            return;
-        };
+        let lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
         let creds = SensorCredentials::none()
             .with_lnd(LndAccess::new(&given, lab.lnd_cert.pem.as_bytes()).unwrap());
         let (report, _) = lab.scan(&[LND], &creds);
@@ -217,7 +215,7 @@ fn credentials_never_print() {
         format!("{:?}", test.lnd(&lnd_cert)),
         format!("{:?}", test.cln(&cln_cert)),
     ] {
-        assert_eq!(text, "<redacted>");
+        assert!(text == "<redacted>", "a credential was not redacted");
     }
 
     // Refusals built from canary-carrying credentials say why, and hold none
@@ -315,30 +313,43 @@ fn echoed_credentials_never_reach_the_report() {
             _ => unreachable!(),
         }
     }
-    // Each credentialed reply echoes the credential it was sent in every field
-    // the scan reads; the credential-free services echo the others in theirs.
-    let lnd_reply = format!(
-        r#"{{"version":"{macaroon}","commit":"{}"}}"#,
-        macaroon.to_uppercase()
-    );
-    let cln_reply = format!(r#"{{"version":"{rune}","network":"{rune}"}}"#);
-    let lnd = LabFake::tls(
-        routes(vec![
-            (
-                "GET",
-                "/v1/state",
-                json_reply(r#"{"state":"SERVER_ACTIVE"}"#),
-            ),
-            ("GET", "/v2/versioner/version", json_reply(&lnd_reply)),
-        ]),
-        &lab.lnd_cert,
-    )
-    .expect("the LND fake needs a loopback socket");
-    let cln = LabFake::tls(
-        routes(vec![("POST", "/v1/getinfo", json_reply(&cln_reply))]),
-        &lab.cln_cert,
-    )
-    .expect("the CLN fake needs a loopback socket");
+    // One credentialed field at a time. An invalid version must not hide
+    // the commit check, and a bad network must leave a good version alone.
+    for (version, commit) in [
+        (macaroon.as_str(), "v0.21.6-beta"),
+        ("0.21.6-beta", macaroon.to_uppercase().as_str()),
+    ] {
+        set_lnd_reply(&mut lab, version, commit);
+        let (report, _) = lab.scan(&[LND], &lab.credentials());
+        assert_unknown_version(&report);
+        assert_no_echo(&report, &lab.creds);
+    }
+    for (version, network, bad_version) in [
+        (rune.as_str(), "regtest", true),
+        ("v26.06.9", rune.as_str(), false),
+    ] {
+        set_cln_reply(&mut lab, version, network);
+        let (report, _) = lab.scan(&[CLN], &lab.credentials());
+        if bad_version {
+            assert_unknown_version(&report);
+        } else {
+            assert!(matches!(
+                &report.endpoints[0].outcome,
+                EndpointOutcome::Identified {
+                    version: Observed::Seen(_),
+                    ..
+                }
+            ));
+        }
+        assert!(report.facts.iter().any(|fact| match &fact.claim {
+            Claim::Chain(Observed::Seen(_)) => bad_version,
+            Claim::Chain(Observed::Unknown(why)) =>
+                !bad_version && why.reason == UnknownReason::Unparsable,
+            _ => false,
+        }));
+        assert_no_echo(&report, &lab.creds);
+    }
+    // The credential-free services echo the other credentials in theirs.
     let nutshell = LabFake::plain(routes(vec![(
         "GET",
         "/v1/info",
@@ -353,29 +364,157 @@ fn echoed_credentials_never_reach_the_report() {
         )),
     )]))
     .expect("the strfry fake needs a loopback socket");
-    lab.set(LND, lnd);
-    lab.set(CLN, cln);
     lab.set(NUTSHELL, nutshell);
     lab.set(STRFRY, strfry);
     let (report, _) = lab.scan(&LAB, &lab.credentials());
+    assert_no_echo(&report, &lab.creds);
+}
 
-    // LND and Core Lightning keep their identities with versions unknown.
-    for target in [LND, CLN] {
-        let outcome = &report
-            .endpoints
-            .iter()
-            .find(|e| e.target == target)
-            .unwrap()
-            .outcome;
+fn set_lnd_reply(lab: &mut FakeLab, version: &str, commit: &str) {
+    let reply = serde_json::json!({ "version": version, "commit": commit });
+    let fake = LabFake::tls(
+        routes(vec![
+            (
+                "GET",
+                "/v1/state",
+                json_reply(r#"{"state":"SERVER_ACTIVE"}"#),
+            ),
+            (
+                "GET",
+                "/v2/versioner/version",
+                json_reply(&reply.to_string()),
+            ),
+        ]),
+        &lab.lnd_cert,
+    )
+    .expect("the LND fake needs a loopback socket");
+    lab.set(LND, fake);
+}
+
+fn set_cln_reply(lab: &mut FakeLab, version: &str, network: &str) {
+    let reply = serde_json::json!({ "version": version, "network": network });
+    let fake = LabFake::tls(
+        routes(vec![(
+            "POST",
+            "/v1/getinfo",
+            json_reply(&reply.to_string()),
+        )]),
+        &lab.cln_cert,
+    )
+    .expect("the CLN fake needs a loopback socket");
+    lab.set(CLN, fake);
+}
+
+fn assert_unknown_version(report: &ScanReport) {
+    assert!(matches!(
+        &report.endpoints[0].outcome,
+        EndpointOutcome::Identified { version: Observed::Unknown(why), .. }
+            if why.reason == UnknownReason::Unparsable
+    ));
+    assert!(report.facts.iter().any(|fact| matches!(
+        &fact.claim,
+        Claim::Service { version: Observed::Unknown(why), .. }
+            if why.reason == UnknownReason::Unparsable
+    )));
+}
+
+#[test]
+fn valid_version_tokens_cannot_echo_credentials() {
+    let mut lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
+    // This synthetic login has an eight-digit lowercase hex Basic encoding.
+    lab.creds.user = "kg";
+    lab.creds.password = "kgt";
+    let hash = lab.creds.basic_wire();
+    let reply = serde_json::json!({
+        "software": "git+https://github.com/hoytech/strfry.git",
+        "version": format!("1.1.2-148-g{hash}"),
+    });
+    let fake = LabFake::plain(routes(vec![("GET", "/", json_reply(&reply.to_string()))]))
+        .expect("the strfry fake needs a loopback socket");
+    lab.set(STRFRY, fake);
+    set_cln_reply(&mut lab, &format!("v26.06.9-1-g{hash}"), "regtest");
+    set_lnd_reply(&mut lab, "0.21.6-beta", &hash);
+    for target in [STRFRY, CLN, LND] {
+        // Prove that each field passes its normal grammar and cross-checks.
+        let clean = lab.credentials().with_bitcoind(TestCreds::new().login());
+        let (control, _) = lab.scan(&[target], &clean);
         assert!(matches!(
-            outcome,
+            &control.endpoints[0].outcome,
             EndpointOutcome::Identified {
-                version: Observed::Unknown(_),
+                version: Observed::Seen(_),
                 ..
             }
         ));
+        let (report, _) = lab.scan(&[target], &lab.credentials());
+        assert_no_echo(&report, &lab.creds);
+        assert_unknown_version(&report);
     }
+
+    // The recorded Core subversion agrees with its integer, but the token
+    // itself now equals the synthetic password.
+    lab.creds.password = "32.1";
+    lab.set(
+        BITCOIND,
+        lab.service(BITCOIND)
+            .expect("the Core fake needs a loopback socket"),
+    );
+    let (report, _) = lab.scan(&[BITCOIND], &lab.credentials());
     assert_no_echo(&report, &lab.creds);
+    assert_unknown_version(&report);
+
+    // The same protection applies to listed chain names. A bad chain
+    // leaves an independent, valid CLN version intact.
+    lab.creds.password = "regtest";
+    set_cln_reply(&mut lab, "v26.06.9", "regtest");
+    let (report, _) = lab.scan(&[CLN], &lab.credentials());
+    assert_no_echo(&report, &lab.creds);
+    assert!(matches!(
+        &report.endpoints[0].outcome,
+        EndpointOutcome::Identified {
+            version: Observed::Seen(_),
+            ..
+        }
+    ));
+    assert!(report.facts.iter().any(|fact| matches!(
+        &fact.claim,
+        Claim::Chain(Observed::Unknown(why)) if why.reason == UnknownReason::Unparsable
+    )));
+}
+
+#[test]
+fn equivalent_credentials_stay_out_of_public_gate_fields() {
+    let mut lab = FakeLab::recorded(Recording::Current).expect("the lab needs loopback sockets");
+    let wrapped = wrapped_hex(&lab.creds.macaroon);
+    let padded = rune_text("=0&method=getinfo&pnum=0", true);
+    assert!(padded.ends_with('='));
+    let creds = lab
+        .credentials()
+        .with_lnd(LndAccess::new(wrapped.as_bytes(), lab.lnd_cert.pem.as_bytes()).unwrap())
+        .with_cln(ClnAccess::new(padded.as_bytes(), lab.cln_cert.pem.as_bytes()).unwrap());
+    for echo in [
+        wrapped,
+        lab.creds.rune.clone(),
+        lab.creds.password.to_ascii_uppercase(),
+    ] {
+        let reply = serde_json::json!({ "software": echo, "version": echo });
+        let fake = LabFake::plain(routes(vec![("GET", "/", json_reply(&reply.to_string()))]))
+            .expect("the strfry fake needs a loopback socket");
+        lab.set(STRFRY, fake);
+        let (report, _) = lab.scan(&[STRFRY], &creds);
+        assert!(
+            report.facts.iter().any(|fact| {
+                matches!(
+                    &fact.claim,
+                    Claim::Unrecognized {
+                        version_label: None,
+                        ..
+                    }
+                ) && fact.evidence().is_empty()
+            }),
+            "a credential survived in public evidence or the version label"
+        );
+        assert_no_echo(&report, &lab.creds);
+    }
 }
 
 fn assert_no_echo(report: &ScanReport, creds: &TestCreds) {

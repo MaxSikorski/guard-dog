@@ -324,10 +324,11 @@ fn judge_d_sensor_fields() {
                 }));
             }
             // Core must finish the canaries and confirm its subversion.
-            // A huge strfry reply also loses the software gate in that body.
+            // A huge strfry reply loses the software gate in that body.
+            // CLN's handshake alone cannot replace a successful HTTP call.
             let identified = !gate
                 && path != "/result/subversion"
-                && !(oversized && matches!(target, BITCOIND | STRFRY));
+                && !(oversized && matches!(target, BITCOIND | CLN | STRFRY));
             check_claims(&report, target, &id, chain, identified);
             let json = to_ascii_json(&report.facts).unwrap();
             assert!(json.is_ascii());
