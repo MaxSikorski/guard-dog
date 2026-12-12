@@ -666,6 +666,63 @@ fn length(input: &mut &[u8], limit: usize, too_large: VerifyError) -> Result<usi
 /// All fields and all required signers are checked for presence before the
 /// first call. Calls follow policy order and stop at the first failure.
 /// Extra signers must be well formed but their signatures are never checked.
+///
+/// # Examples
+///
+/// This example uses a made-up checker that compares the signature with
+/// fixed bytes. It authenticates nothing. A real checker must verify the
+/// signed prefix with the signer's pinned public key.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use gd_core::signed::{
+///     Algorithm, Context, KeyId, Policy, SignatureCheck, Signer, Unsigned, verify,
+/// };
+///
+/// let signer = Signer::new(Algorithm::Secp256k1Bip340, KeyId::new([0x11; 32]));
+/// let policy = Policy::new(Context::new("gd-test/v1")?, &[signer])?;
+/// let unsigned = Unsigned::new(policy.context(), &[signer], b"hi")?;
+/// let message = unsigned.finish(&[(signer, &[0xaa; 64])])?;
+///
+/// let verified = verify(&policy, &message, |_, _, signature| {
+///     if signature == [0xaa; 64] {
+///         SignatureCheck::Valid
+///     } else {
+///         SignatureCheck::Invalid
+///     }
+/// })?;
+/// assert_eq!(verified.payload(), b"hi");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Omitting the policy fails to compile. A `compile_fail` example passes on
+/// any compiler error, so the real proof is the trybuild case
+/// `tests/ui/signed_verify_needs_a_policy.rs`, which checks the diagnostic
+/// for the missing policy.
+///
+/// ```compile_fail
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use gd_core::signed::{
+///     Algorithm, Context, KeyId, Policy, SignatureCheck, Signer, Unsigned, verify,
+/// };
+///
+/// let signer = Signer::new(Algorithm::Secp256k1Bip340, KeyId::new([0x11; 32]));
+/// let policy = Policy::new(Context::new("gd-test/v1")?, &[signer])?;
+/// let unsigned = Unsigned::new(policy.context(), &[signer], b"hi")?;
+/// let message = unsigned.finish(&[(signer, &[0xaa; 64])])?;
+///
+/// let verified = verify(&message, |_, _, signature| {
+///     if signature == [0xaa; 64] {
+///         SignatureCheck::Valid
+///     } else {
+///         SignatureCheck::Invalid
+///     }
+/// })?;
+/// assert_eq!(verified.payload(), b"hi");
+/// # Ok(())
+/// # }
+/// ```
 pub fn verify<'a, F>(
     policy: &Policy,
     envelope: &'a [u8],
