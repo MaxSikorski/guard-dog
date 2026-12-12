@@ -75,6 +75,7 @@ impl UndecidedFinding {
 pub struct FindingDetails {
     id: String,
     summary: Untrusted<String>,
+    steps: Untrusted<String>,
     playbook: Untrusted<String>,
     fixed: Option<String>,
     other_fixes: Vec<String>,
@@ -91,6 +92,13 @@ impl FindingDetails {
     /// Gives the advisory summary as outside text.
     pub fn summary(&self) -> &Untrusted<String> {
         &self.summary
+    }
+
+    /// Gives the record's own steps, joined into one line, as outside text;
+    /// empty when the record has none. Unlike [`playbook`](Self::playbook), it
+    /// holds no sentence of Guard Dog's.
+    pub fn steps(&self) -> &Untrusted<String> {
+        &self.steps
     }
 
     /// Gives the advisory's suggested action as outside text.
@@ -513,21 +521,21 @@ fn details(
                 }
                 warning
             });
-    let playbook = advisory
+    let steps = advisory
         .curation
         .playbook
         .iter()
         .map(|line| line.expose_untrusted().as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let playbook = match (location.is_some(), fixed.is_some(), playbook.is_empty()) {
+    let playbook = match (location.is_some(), fixed.is_some(), steps.is_empty()) {
         (false, false, true) | (false, true, true) => {
             "Read the advisory to check whether your LND version is affected.".to_owned()
         }
         (true, false, true) => NO_CLEAR_FIX.to_owned(),
-        (true, false, false) => format!("{NO_CLEAR_FIX} {playbook}"),
+        (true, false, false) => format!("{NO_CLEAR_FIX} {steps}"),
         (true, true, true) => "Update LND to a fixed release.".to_owned(),
-        (false, false, false) | (false, true, false) | (true, true, false) => playbook,
+        (false, false, false) | (false, true, false) | (true, true, false) => steps.clone(),
     };
     FindingDetails {
         id: advisory.id.as_str().to_owned(),
@@ -535,6 +543,7 @@ fn details(
             .summary
             .clone()
             .unwrap_or_else(|| Untrusted::new("No summary supplied.".to_owned())),
+        steps: Untrusted::new(steps),
         playbook: Untrusted::new(playbook),
         fixed: fixed.map(str::to_owned),
         other_fixes,

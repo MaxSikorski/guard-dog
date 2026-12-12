@@ -326,6 +326,15 @@ pub(crate) fn pins_differ(parsed: &Advisory, expected_id: &str, rows: &[Row]) ->
     false
 }
 
+/// The record's `WithheldByVendor` row (`WITHHELD_BY_VENDOR` is the view of
+/// the rows whose value is `true`): `None` when the rows have none, `Some(None)`
+/// when the key is absent, else its canonical JSON.
+pub(crate) fn withheld_row(rows: &[Row]) -> Option<Option<&str>> {
+    rows.iter()
+        .find(|r| r.place == PinPlace::Record && r.field == PinField::WithheldByVendor)
+        .map(|r| r.value.as_deref())
+}
+
 /// Whether the rows hold the reviewed seed-history condition (the only record a
 /// test may mark history-bound).
 pub(crate) fn has_seed_history_condition(rows: &[Row]) -> bool {
@@ -333,6 +342,91 @@ pub(crate) fn has_seed_history_condition(rows: &[Row]) -> bool {
         r.field == PinField::Fact
             && r.value.as_deref() == Some("\"seed_generated_on_firmware_in_range\"")
     })
+}
+
+// ------------------------------------------------------------ condition views
+
+/// One condition row's value: `None` when the index has no row for `field`,
+/// `Some(None)` when the key is absent, else its canonical JSON.
+fn condition_row(rows: &[Row], index: usize, field: PinField) -> Option<Option<&str>> {
+    rows.iter()
+        .find(|r| r.place == PinPlace::Condition(index) && r.field == field)
+        .map(|r| r.value.as_deref())
+}
+
+/// A JSON string row's text (`"\"lnd\""` is `lnd`); `None` for anything else.
+fn string_row(text: &str) -> Option<String> {
+    serde_json::from_str::<String>(text).ok()
+}
+
+/// How many conditions the rows describe: one more than the highest index.
+pub(crate) fn condition_count(rows: &[Row]) -> usize {
+    rows.iter()
+        .filter_map(|r| match r.place {
+            PinPlace::Condition(c) => Some(c + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether the kept JSON item at `index` differs from its rows in any of the
+/// nine condition fields (a key added, removed, changed or `null`), or has no
+/// rows at all. Read with `Value::get`, so a missing key and a `null` differ.
+pub(crate) fn condition_differs(rows: &[Row], index: usize, item: &Value) -> bool {
+    CONDITION_FIELDS
+        .iter()
+        .any(|(field, key)| match condition_row(rows, index, *field) {
+            None => true,
+            Some(row) => item.get(key).map(canonical_json).as_deref() != row,
+        })
+}
+
+/// The reviewed optional conditions (`OPTIONAL_CONDITIONS`): the index and
+/// `fact` of every condition whose `required` row is `false`.
+pub(crate) fn optional_conditions(rows: &[Row]) -> Vec<(usize, String)> {
+    (0..condition_count(rows))
+        .filter(|c| condition_row(rows, *c, PinField::Required) == Some(Some("false")))
+        .map(|c| {
+            let fact = condition_row(rows, c, PinField::Fact)
+                .flatten()
+                .and_then(string_row)
+                .unwrap_or_default();
+            (c, fact)
+        })
+        .collect()
+}
+
+/// The reviewed sibling relations (`SIBLING_CONDITIONS`): the index and
+/// `service` of every optional `service_running` condition. A service that is
+/// not a JSON string reads as empty (no product resolves it).
+pub(crate) fn sibling_conditions(rows: &[Row]) -> Vec<(usize, String)> {
+    optional_conditions(rows)
+        .into_iter()
+        .filter(|(_, fact)| fact == "service_running")
+        .map(|(c, _)| {
+            let service = condition_row(rows, c, PinField::Service)
+                .flatten()
+                .and_then(string_row)
+                .unwrap_or_default();
+            (c, service)
+        })
+        .collect()
+}
+
+/// The reviewed port rows (`PORT_PROTOCOLS`): the index, port and protocol of
+/// every condition whose `port` row names a port.
+pub(crate) fn port_protocols(rows: &[Row]) -> Vec<(usize, u16, Proto)> {
+    rows.iter()
+        .filter(|r| r.field == PinField::Port)
+        .filter_map(|r| {
+            let PinPlace::Condition(c) = r.place else {
+                return None;
+            };
+            let port = r.value.as_deref()?.parse::<u16>().ok()?;
+            Some((c, port, r.proto?))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -497,64 +591,109 @@ mod tests {
                 _ => {}
             }
         }
-        // The views the condition stage reads, from the rows alone.
-        let rows_of = |id: &str| reviewed_rows(id);
-        let mut optional = 0;
+        // The withheld view the verdict reads (`WITHHELD_BY_VENDOR`): x_cln alone.
+        let withheld: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| withheld_row(&reviewed_rows(id)) == Some(Some("true")))
+            .collect();
+        assert_eq!(
+            withheld,
+            vec!["x_cln-2026-v26.06.8-unspecified-vulnerabilities"]
+        );
+        // The four views the condition stage reads, from the rows alone.
+        let mut optional = Vec::new();
         let mut ports = Vec::new();
         let mut portless = Vec::new();
         let mut sibling = Vec::new();
         for id in &ids {
-            let rows = rows_of(id);
-            for r in &rows {
-                let PinPlace::Condition(c) = r.place else {
-                    continue;
-                };
-                let get = |f: PinField| {
-                    rows.iter()
-                        .find(|x| x.place == PinPlace::Condition(c) && x.field == f)
-                        .and_then(|x| x.value.clone())
-                };
-                if r.field != PinField::Fact {
-                    continue;
-                }
-                if get(PinField::Required).as_deref() == Some("false") {
-                    optional += 1;
-                    if r.value.as_deref() == Some("\"service_running\"") {
-                        sibling.push((id.to_string(), c, get(PinField::Service)));
-                    }
-                }
-                let exposure = matches!(
-                    r.value.as_deref(),
-                    Some("\"port_exposed_to_internet\"" | "\"web_ui_reachable_from_internet\"")
-                );
-                if exposure {
-                    let port_row = rows
-                        .iter()
-                        .find(|x| x.place == PinPlace::Condition(c) && x.field == PinField::Port)
-                        .unwrap();
-                    match &port_row.value {
-                        Some(p) => ports.push((c, p.to_string(), port_row.proto)),
-                        None => portless.push((id.to_string(), c)),
-                    }
-                }
+            let rows = reviewed_rows(id);
+            for (c, fact) in optional_conditions(&rows) {
+                optional.push((id.to_string(), c, fact));
+            }
+            for (c, service) in sibling_conditions(&rows) {
+                sibling.push((id.to_string(), c, service));
+            }
+            for (c, port, proto) in port_protocols(&rows) {
+                ports.push((id.to_string(), c, port, proto));
+            }
+            for c in portless_exposure(&rows) {
+                portless.push((id.to_string(), c));
             }
         }
-        assert_eq!(optional, 19, "optional conditions");
+        let optional_list: Vec<(&str, usize, &str)> = optional
+            .iter()
+            .map(|(id, c, f)| (id.as_str(), *c, f.as_str()))
+            .collect();
+        assert_eq!(
+            optional_list,
+            vec![
+                ("CVE-2024-35202", 1, "accepts_inbound_p2p"),
+                ("CVE-2024-38359", 1, "port_exposed_to_internet"),
+                ("CVE-2024-52922", 1, "accepts_inbound_p2p"),
+                ("CVE-2025-46598", 1, "accepts_inbound_p2p"),
+                ("CVE-2025-62859", 2, "option_enabled"),
+                ("CVE-2026-117346", 1, "platform"),
+                ("CVE-2026-117346", 2, "platform"),
+                ("CVE-2026-117349", 1, "accepts_inbound_p2p"),
+                ("CVE-2026-117349", 2, "option_enabled"),
+                ("CVE-2026-119757", 2, "web_ui_reachable_from_internet"),
+                ("GHSA-wj92-jhwh-85j5", 2, "port_exposed_to_internet"),
+                ("PYSEC-2025-89", 1, "feature_enabled"),
+                ("PYSEC-2025-89", 2, "port_exposed_to_internet"),
+                (
+                    "x_btcpay-2026-v2.4.7-85-security-findings",
+                    1,
+                    "multi_store_server"
+                ),
+                (
+                    "x_coinkite-2026-07-coldcard-weak-seed-entropy",
+                    2,
+                    "seed_built_with_50_or_more_dice_rolls"
+                ),
+                (
+                    "x_fedimint-2026-v0.11.2-security-fixes",
+                    1,
+                    "service_running"
+                ),
+                (
+                    "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+                    1,
+                    "port_exposed_to_internet"
+                ),
+                (
+                    "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+                    1,
+                    "port_exposed_to_internet"
+                ),
+                (
+                    "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
+                    2,
+                    "payment_state_trusted_for_fulfilment"
+                ),
+            ],
+            "the 19 optional conditions"
+        );
         assert_eq!(
             sibling,
             vec![(
                 "x_fedimint-2026-v0.11.2-security-fixes".to_string(),
                 1,
-                Some("\"gatewayd\"".into())
+                "gatewayd".to_string()
             )]
         );
-        let port_list: Vec<(usize, &str)> =
-            ports.iter().map(|(c, p, _)| (*c, p.as_str())).collect();
+        let port_list: Vec<(usize, u16)> = ports.iter().map(|(_, c, p, _)| (*c, *p)).collect();
+        assert_eq!(port_list, vec![(1, 9735), (1, 8080), (1, 9735), (1, 9735)]);
+        assert!(ports.iter().all(|(_, _, _, proto)| *proto == Proto::Tcp));
         assert_eq!(
-            port_list,
-            vec![(1, "9735"), (1, "8080"), (1, "9735"), (1, "9735")]
+            ports.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "CVE-2024-38359",
+                "x_alby-hub-2026-09-internet-exposed-takeover",
+                "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+                "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+            ]
         );
-        assert!(ports.iter().all(|(_, _, proto)| *proto == Some(Proto::Tcp)));
         assert_eq!(
             portless,
             vec![
@@ -563,6 +702,20 @@ mod tests {
                 ("PYSEC-2025-89".to_string(), 2),
             ]
         );
+    }
+
+    /// The portless exposure conditions (`PORTLESS_EXPOSURE`): the index of
+    /// every exposure condition whose `port` row is absent. The evaluator reads
+    /// only the call it is handed, so only this check reads the view.
+    fn portless_exposure(rows: &[Row]) -> Vec<usize> {
+        (0..condition_count(rows))
+            .filter(|c| {
+                matches!(
+                    condition_row(rows, *c, PinField::Fact).flatten(),
+                    Some("\"port_exposed_to_internet\"" | "\"web_ui_reachable_from_internet\"")
+                ) && condition_row(rows, *c, PinField::Port) == Some(None)
+            })
+            .collect()
     }
 
     #[test]

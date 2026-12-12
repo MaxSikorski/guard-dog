@@ -19,6 +19,7 @@ use gd_core::{
 use serde_json::{Value, json};
 
 use super::common::*;
+use super::verdict::verdict_on;
 use super::{Advice, Mutant, Pipe, Run};
 use crate::range::{Place, UnknownReason, VersionEvidence};
 use crate::scope::{
@@ -111,10 +112,6 @@ const ALL: [Mutant; 75] = [
 /// Stage switches that replace a ledger mutant found equivalent: the ledger's
 /// R33 (only the `GATE_FIELDS` clause removed) changes no answer at Revision 17.
 const RESTATED: [Mutant; 1] = [Mutant::R33];
-
-/// The allowlist rows whose cases arrive with the verdict (M8a): rows 15 to 19
-/// (chain twice, setting, seed history, exposure), counted from 0.
-const PENDING_IN_M8A: [usize; 5] = [14, 15, 16, 17, 18];
 
 /// What a case reads, on any pipeline, as a few words.
 type Read = fn(&Run) -> String;
@@ -1800,7 +1797,83 @@ fn row_cases() -> Vec<RowCase> {
             OUT,
             UNKNOWN,
         ),
+        // Rows 15 to 19 decide conditions and the history gate (M8a): their
+        // cases read the verdict.
+        row(
+            14,
+            "base lab-old-synthetic x DNS (the setup's regtest chain)",
+            |r| verdict_labels(r, OLD, DNS),
+            "not-affected/not-met",
+            "possibly-affected/unknown",
+        ),
+        row(
+            15,
+            "base lab-regtest x DNS (lnd's recorded chain; lnd out of range)",
+            |r| verdict_labels(r, REGTEST, DNS),
+            "not-affected/not-met",
+            "not-affected/unknown",
+        ),
+        row(
+            16,
+            "base lab-old-synthetic x CVE-2025-62859 (the peers row; Core 28.1 in range)",
+            |r| verdict_labels(r, OLD, C62859),
+            "not-affected/not-met",
+            "possibly-affected/unknown",
+        ),
+        row(
+            16,
+            "base lab-regtest x CVE-2025-62859 (the recorded setup's peers row)",
+            |r| verdict_labels(r, REGTEST, C62859),
+            "not-affected/not-met",
+            "not-affected/unknown",
+        ),
+        row(
+            17,
+            "base lab-old-synthetic x the Coldcard record (the seed row)",
+            |r| verdict_labels(r, OLD, COLDCARD),
+            "not-affected/not-met",
+            "possibly-affected/unknown",
+        ),
+        row(
+            17,
+            "base lab-regtest x the Coldcard record (the seed row)",
+            |r| verdict_labels(r, REGTEST, COLDCARD),
+            "not-affected/not-met",
+            "possibly-affected/unknown",
+        ),
+        row(
+            18,
+            "cond_port_exposed_to_internet: Alby Hub's 8080/TCP Localhost (Fixture, Fake)",
+            |r| {
+                let localhost = ff(
+                    svc("alby-hub"),
+                    Claim::Exposure {
+                        port: 8080,
+                        proto: gd_core::Proto::Tcp,
+                        reach: Observed::Seen(gd_core::Reach::Localhost),
+                    },
+                );
+                let s =
+                    with_all_absent_but(&["alby-hub"], vec![up("alby-hub", "1.7.0"), localhost]);
+                let v = verdict_on(r, &s, &judge_b_products(), &record(ALBY));
+                let alby = v
+                    .subjects
+                    .iter()
+                    .find(|s| s.subject == i_("alby-hub"))
+                    .unwrap();
+                let call = alby.conditions.calls.iter().find(|c| c.index == 1).unwrap();
+                call.value.label().to_string()
+            },
+            "not-met",
+            "unknown",
+        ),
     ]
+}
+
+/// A base pair's result and condition label on one pipeline (rows 15 to 19).
+fn verdict_labels(run: &Run, id: &str, advisory: &str) -> String {
+    let v = verdict_on(run, &base_setup(id), &judge_b_products(), &record(advisory));
+    format!("{}/{}", v.result.label(), v.condition.label())
 }
 
 // ------------------------------------------------------------ the tests
@@ -1895,7 +1968,7 @@ fn version_mutants_each_fail_their_check() {
 fn allowlist_rows_each_matter() {
     let unswitched = Pipe::unswitched();
     let mut failures = Vec::new();
-    let mut killed = 0;
+    let mut killed: BTreeSet<usize> = BTreeSet::new();
     for c in row_cases() {
         let without = Pipe::without_row(c.row);
         let real = (c.read)(&Run::Real);
@@ -1917,33 +1990,35 @@ fn allowlist_rows_each_matter() {
                 c.mutated
             ));
         } else {
-            killed += 1;
+            killed.insert(c.row);
         }
     }
     println!(
-        "Allowlist-row mutants killed: {killed} of {} (rows 15 to 19 arrive with M8a)",
+        "Allowlist-row mutants killed: {} of {}",
+        killed.len(),
         CLEARING_ALLOWLIST.len()
     );
     assert!(failures.is_empty(), "{failures:#?}");
-    assert_eq!(killed, 14);
+    assert_eq!(killed.len(), CLEARING_ALLOWLIST.len());
+    assert_eq!(killed.len(), 19);
 }
 
 #[test]
 fn every_allowlist_row_has_a_case() {
     let cases = row_cases();
-    let rows: Vec<usize> = cases.iter().map(|c| c.row).collect();
-    assert_eq!(rows, (0..14).collect::<Vec<_>>());
+    let rows: BTreeSet<usize> = cases.iter().map(|c| c.row).collect();
     assert_eq!(
-        cases.len() + PENDING_IN_M8A.len(),
-        CLEARING_ALLOWLIST.len(),
+        rows,
+        (0..CLEARING_ALLOWLIST.len()).collect::<BTreeSet<_>>(),
         "a new allowlist row needs a case here"
     );
-    let pending: Vec<ClearingClaim> = PENDING_IN_M8A
-        .iter()
-        .map(|&k| CLEARING_ALLOWLIST[k].claim)
-        .collect();
+    // Cases are listed in row order.
+    assert!(cases.windows(2).all(|w| w[0].row <= w[1].row));
+    // Rows 15 to 19 are the verdict's: the chain twice, a setting, the seed
+    // history and exposure; their cases read the verdict (M8a).
+    let verdict_rows: Vec<ClearingClaim> = (14..19).map(|k| CLEARING_ALLOWLIST[k].claim).collect();
     assert_eq!(
-        pending,
+        verdict_rows,
         [
             ClearingClaim::Chain,
             ClearingClaim::Chain,
@@ -1952,6 +2027,4 @@ fn every_allowlist_row_has_a_case() {
             ClearingClaim::Exposure,
         ]
     );
-    // Every case's row clears the claim its name is about: none is a pending row.
-    assert!(rows.iter().all(|k| !PENDING_IN_M8A.contains(k)));
 }

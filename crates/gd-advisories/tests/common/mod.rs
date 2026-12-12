@@ -1,8 +1,10 @@
-//! The Judge B fixture as facts (design R7, section 4.5), and the helpers the
-//! scope judges share: blurs, drops, corpus copies and the variant setups.
+//! The Judge B fixture as facts (design R7, section 4.5; M8a, section 5.4),
+//! and the helpers the scope and verdict judges share: blurs, drops, corpus
+//! copies, the variant setups and the condition variants.
 //!
-//! Facts come only from the `[[setup]]` tables of `fixtures/expected-matches.toml`;
-//! the `[[expect]]` rows are read only by assertions.
+//! Facts come only from the `[[setup]]` tables of `fixtures/expected-matches.toml`
+//! (their `[[setup.fact]]` rows included); the `[[expect]]` rows are read only
+//! by assertions.
 
 // Test-only module: each test binary uses a subset, and a panic here is a failed check.
 #![allow(
@@ -13,19 +15,20 @@
     clippy::panic
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gd_advisories::{
-    Intake, PackageKey, PairVersion, Product, ProductKind, Products, Record, SchemeChoice, Setup,
-    canonical_package, corpus, pair_version,
+    Intake, NewRecord, PackageKey, PairVerdict, PairVersion, Product, ProductKind, Products,
+    Record, SchemeChoice, Setup, canonical_package, condition_setting, corpus, pair_version,
+    setting_key, verdicts,
 };
 use gd_core::{
     Arch, Backend, CallId, CatalogId, Chain, Claim, Coverage, Evidence, Fact, FsKind, InstanceName,
-    InstanceRef, Method, Observed, OutsideText, PlainVersion, Presence, Reach, RunsAs, Scan,
-    SensorId, ServiceState, SetupId, Source as FactSource, Subject, Timestamp as FactTime, Unknown,
-    UnknownReason as FactUnknown,
+    InstanceRef, Method, Observed, OutsideText, PlainVersion, Presence, Proto, Reach, RunsAs, Scan,
+    SensorId, ServiceState, SettingValue, SetupId, Source as FactSource, Subject,
+    Timestamp as FactTime, Unknown, UnknownReason as FactUnknown, setup_view,
 };
 use serde_json::Value;
 
@@ -368,10 +371,9 @@ fn check_manifest(t: &toml::Table) {
     let text = std::fs::read_to_string(repo().join("fixtures/lab-recorded/manifest.toml")).unwrap();
     let m: toml::Table = toml::from_str(&text).unwrap();
     for k in ["platform", "chain", "arch", "block_storage", "exposure"] {
-        assert_eq!(
-            s(&m, k),
-            s(t, k),
-            "the answer key's lab setup differs from the recorded manifest"
+        assert!(
+            s(&m, k) == s(t, k),
+            "the answer key's lab setup differs from the recorded manifest in `{k}`"
         );
     }
     let pairs = |rows: Vec<&toml::Table>| {
@@ -382,10 +384,9 @@ fn check_manifest(t: &toml::Table) {
         v.sort();
         v
     };
-    assert_eq!(
-        pairs(tables(&m, "service")),
-        pairs(tables(t, "service")),
-        "the answer key's lab setup differs from the recorded manifest"
+    assert!(
+        pairs(tables(&m, "service")) == pairs(tables(t, "service")),
+        "the answer key's lab setup differs from the recorded manifest in its services"
     );
 }
 
@@ -395,17 +396,16 @@ fn check_manifest(t: &toml::Table) {
 /// read, and the oracle author's hand rows are `(Fixture, Recorded)`.
 pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Vec<Fact> {
     let id = s(t, "id");
+    // The id is a checked slug before any message names it.
+    assert!(
+        SetupId::parse(id).is_ok(),
+        "a [[setup]] id is not a setup id"
+    );
     let lab = s(t, "source") == "lab" && reading == Reading::AsWritten;
     if lab {
         check_manifest(t);
-        assert_eq!(
-            s(t, "exposure"),
-            "none",
-            "row 2's premises do not hold for {id}"
-        );
-        assert_eq!(
-            s(t, "block_storage"),
-            "tmpfs",
+        assert!(
+            s(t, "exposure") == "none" && s(t, "block_storage") == "tmpfs",
             "row 2's premises do not hold for {id}"
         );
     }
@@ -447,11 +447,13 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
             ));
         }
     }
+    // A value the harness does not read is refused by its field's name, never
+    // printed: fixture text stays out of failure logs (Astra M3 r1).
     let chain = match s(t, "chain") {
         "regtest" => Chain::Regtest,
         "signet" => Chain::Signet,
         "main" => Chain::Main,
-        other => panic!("chain {other}"),
+        _ => panic!("{id}: `chain` is not regtest, signet or main"),
     };
     if lab {
         for node in ["bitcoin-core", "lnd", "core-lightning"] {
@@ -486,7 +488,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
     let arch = match s(t, "arch") {
         "64-bit" => Arch::X86_64,
         "32-bit" => Arch::X86,
-        other => panic!("arch {other}"),
+        _ => panic!("{id}: `arch` is not 64-bit or 32-bit"),
     };
     facts.push(fact(
         Subject::Host,
@@ -497,7 +499,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
         "tmpfs" => FsKind::Tmpfs,
         "fat32" => FsKind::Fat32,
         "ext4" => FsKind::Ext4,
-        other => panic!("block_storage {other}"),
+        _ => panic!("{id}: `block_storage` is not tmpfs, fat32 or ext4"),
     };
     if lab {
         for sid in &listed {
@@ -514,7 +516,7 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
             writer.clone(),
         ));
     }
-    assert_eq!(s(t, "exposure"), "none", "exposure {}", s(t, "exposure"));
+    assert!(s(t, "exposure") == "none", "{id}: `exposure` is not none");
     for sid in &listed {
         let p = products.get(&cid(sid)).expect("a listed product");
         for (port, proto) in &p.ports {
@@ -541,8 +543,58 @@ pub fn setup_facts(t: &toml::Table, products: &Products, reading: Reading) -> Ve
             hand.clone(),
         ));
     }
-    // `[[setup.fact]]` rows are not read here: conditions arrive with the verdict.
+    // The `[[setup.fact]]` rows (design M8a, section 5.4): the oracle author's
+    // statements, from the setup's own statement source (allowlist rows 17 and
+    // 18 accept `(Fixture, Recorded)` for settings and seed history only).
+    for r in tables(t, "fact") {
+        facts.push(setup_row_fact(r, products, hand.clone()));
+    }
     facts
+}
+
+/// One `[[setup.fact]]` row as a `Claim::Setting` fact: on the named service's
+/// instance `""` when the row has a `service`, else on `Setup`; `true` is
+/// `Enabled`, `false` `Disabled`, `unknown` not checked.
+pub fn setup_row_fact(r: &toml::Table, products: &Products, source: FactSource) -> Fact {
+    // An absent `service` or `subject` is the row's own statement; one of the
+    // wrong type is refused, never read as absent (Astra L4 r1: a malformed
+    // `service` would otherwise become a setup-wide statement).
+    let text = |k: &str| {
+        r.get(k).map(|v| {
+            v.as_str()
+                .expect("a [[setup.fact]] row's `service` and `subject` are text")
+        })
+    };
+    let subject = match text("service") {
+        Some(name) => Subject::Service(InstanceRef {
+            catalog: products
+                .resolve(name)
+                .expect("a row's service resolves")
+                .id
+                .clone(),
+            instance: InstanceName::parse("").unwrap(),
+        }),
+        None => Subject::Setup,
+    };
+    let key = setting_key(s(r, "name"), text("subject")).expect("every fixture row maps");
+    fact(
+        subject,
+        Claim::Setting {
+            key,
+            value: row_value(s(r, "value")),
+        },
+        source,
+    )
+}
+
+/// A row's `value` as an observed setting.
+pub fn row_value(value: &str) -> Observed<SettingValue> {
+    match value {
+        "true" => Observed::Seen(SettingValue::Enabled),
+        "false" => Observed::Seen(SettingValue::Disabled),
+        "unknown" => unknown(FactUnknown::NotChecked),
+        _ => panic!("a [[setup.fact]] row's `value` is not true, false or unknown"),
+    }
 }
 
 /// One `[[expect]]` row.
@@ -1042,6 +1094,184 @@ pub fn apply_drop(facts: &[Fact], group: &[usize]) -> Vec<Fact> {
     out
 }
 
+// ------------------------------------------------------------ losing sight
+
+/// One setting key's seen values: on `Setup`, and by instance.
+type SettingValues = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
+
+/// Whether any decision's consulted facts disagree: two seen values that differ
+/// or a recorded disagreement on one subject's version, state, package, chain,
+/// storage or setting; a seen platform or word size that differs; an absence
+/// beside a fact that says the instance answered; or a disagreement note. A
+/// setting call consults more than one subject (design M8a, section 5.2): an
+/// instance's call reads its own facts and the setup's, and an any-client row
+/// or the seed history reads every fact with its key, so their values are
+/// compared across those subjects too (CV15c).
+pub fn has_disagreement(s: &Setup) -> bool {
+    fn seen<T: serde::Serialize>(o: &Observed<T>) -> Option<String> {
+        match o {
+            Observed::Seen(v) => Some(serde_json::to_string(v).unwrap()),
+            Observed::Unknown(_) => None,
+        }
+    }
+    fn conflict<T>(o: &Observed<T>) -> bool {
+        matches!(o, Observed::Unknown(u) if u.reason.records_disagreement())
+    }
+    let facts = s.facts();
+    let mut values: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut put = |kind: &str, at: String, value: Option<String>| {
+        if let Some(v) = value {
+            values.entry((kind.to_string(), at)).or_default().insert(v);
+        }
+    };
+    let mut recorded = false;
+    // Setting values by key: (on `Setup`, by instance).
+    let mut settings: BTreeMap<&str, SettingValues> = BTreeMap::new();
+    for f in facts {
+        let at = serde_json::to_string(&f.subject).unwrap();
+        if let Claim::Setting { key, value } = &f.claim {
+            let entry = settings.entry(key.as_str()).or_default();
+            if let Some(v) = seen(value) {
+                if f.subject == Subject::Setup {
+                    entry.0.insert(v);
+                } else {
+                    entry.1.entry(at.clone()).or_default().insert(v);
+                }
+            }
+        }
+        match &f.claim {
+            Claim::Service { state, version, .. } => {
+                recorded |= conflict(state) || conflict(version);
+                put("version", at.clone(), seen(version));
+                let state = match state {
+                    Observed::Seen(ServiceState::NotFound(_)) => Some("not-found".to_string()),
+                    other => seen(other),
+                };
+                put("state", at, state);
+            }
+            Claim::Package {
+                product,
+                presence,
+                version,
+            } => {
+                recorded |= conflict(presence) || conflict(version);
+                let at = format!("{at}/{}", product.as_str());
+                let presence = match presence {
+                    Observed::Seen(gd_core::Presence::Absent(_)) => Some("absent".to_string()),
+                    other => seen(other),
+                };
+                put("presence", at.clone(), presence);
+                put("package-version", at, seen(version));
+            }
+            Claim::Chain(c) => {
+                recorded |= conflict(c);
+                put("chain", at, seen(c));
+            }
+            Claim::BlockStorage(b) => {
+                recorded |= conflict(b);
+                put("storage", at, seen(b));
+            }
+            Claim::Setting { key, value } => {
+                recorded |= conflict(value);
+                put("setting", format!("{at}/{}", key.as_str()), seen(value));
+            }
+            Claim::Platform { id, version } => {
+                recorded |= conflict(version);
+                put("platform", String::new(), Some(id.as_str().to_string()));
+                put("platform-version", id.as_str().to_string(), seen(version));
+            }
+            Claim::Host { arch, .. } => {
+                recorded |= conflict(arch);
+                let size = match arch {
+                    Observed::Seen(a) => Some(format!("{:?}", a.word_size())),
+                    Observed::Unknown(_) => None,
+                };
+                put("word", String::new(), size);
+            }
+            Claim::BlindSpot { what, .. } => recorded |= what.records_disagreement(),
+            _ => {}
+        }
+    }
+    let everywhere: BTreeSet<String> = gd_advisories::SUBJECTS
+        .iter()
+        .filter(|r| r.absence_clears == Some(false))
+        .filter_map(|r| setting_key(r.name, Some(r.text)))
+        .map(|k| k.as_str().to_string())
+        .chain([SEED_KEY.to_string()])
+        .collect();
+    let settings_differ = settings.iter().any(|(key, (on_setup, by_instance))| {
+        let all: BTreeSet<&String> = on_setup
+            .iter()
+            .chain(by_instance.values().flatten())
+            .collect();
+        (everywhere.contains(*key) && all.len() > 1)
+            || by_instance
+                .values()
+                .any(|own| own.union(on_setup).count() > 1)
+    });
+    let differ = values.values().any(|v| v.len() > 1) || settings_differ;
+    // An absence beside a fact on the same instance that says it answered.
+    let absence_blocked = facts.iter().any(|f| {
+        matches!(
+            &f.claim,
+            Claim::Service {
+                state: Observed::Seen(ServiceState::NotFound(_)),
+                ..
+            }
+        ) && facts
+            .iter()
+            .any(|g| g.subject == f.subject && !g.claim.compatible_with_absence())
+    });
+    let view_note = setup_view(facts)
+        .blind_spots
+        .iter()
+        .any(|b| b.what.records_disagreement());
+    recorded || differ || absence_blocked || view_note
+}
+
+/// Every single loss of sight of one fact, and every group drop.
+pub fn losses(facts: &[Fact]) -> Vec<(String, Vec<Fact>)> {
+    let mut out = Vec::new();
+    for i in 0..facts.len() {
+        for (k, blur) in blurs(facts, i).iter().enumerate() {
+            out.push((format!("fact {i} blur {k}"), apply(facts, i, blur)));
+        }
+    }
+    for (g, group) in drop_groups(facts).iter().enumerate() {
+        out.push((format!("group {g}"), apply_drop(facts, group)));
+    }
+    out
+}
+
+/// The random judges' fixed configuration (seeded, so every run is the same).
+pub fn random_config() -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        cases: 1024,
+        failure_persistence: None,
+        rng_algorithm: proptest::test_runner::RngAlgorithm::ChaCha,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x0000_0000_2026_1117),
+        ..proptest::test_runner::Config::default()
+    }
+}
+
+/// Applies a random subset of losses, one fact at a time, to a judged setup.
+pub fn random_loss(facts: &[Fact], picks: &[(usize, usize)]) -> Vec<Fact> {
+    let mut out = facts.to_vec();
+    for (i, k) in picks {
+        if out.is_empty() {
+            break;
+        }
+        let i = i % out.len();
+        let options = blurs(&out, i);
+        if options.is_empty() {
+            continue;
+        }
+        let blur = &options[k % options.len()];
+        out = apply(&out, i, blur);
+    }
+    out
+}
+
 // ------------------------------------------------------------ deltas
 
 /// The base back end's absence source for a setup's id and reading.
@@ -1261,6 +1491,220 @@ pub fn is_storage(f: &Fact) -> bool {
     matches!(f.claim, Claim::BlockStorage(_))
 }
 
+// ------------------------------------------------------------ setup rows follow the inventory
+
+/// The interceptor row's key (an any-client statement on `Setup`).
+pub const INTERCEPTOR_KEY: &str = "option_enabled__htlc_interceptor";
+/// The seed-history row's key (a statement on `Setup`).
+pub const SEED_KEY: &str = "seed_generated_on_firmware_in_range";
+
+/// How a variant that adds an instance gives one `Setup` row of its base
+/// again (binding rule 0 (c'): an owner's statement speaks for its setup as it
+/// stood when it was given).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowDecl {
+    /// The same value, the variant's author giving the statement again for
+    /// the new inventory.
+    Restate,
+    /// A new value: `"true"`, `"false"`, `"unknown"`, or `"removed"` (the
+    /// variant's own delta took the row out).
+    Set(&'static str),
+}
+
+use RowDecl::{Restate, Set};
+
+/// `SETUP_ROWS_FOLLOW_THE_INVENTORY` (design M8a, section 5.4, Revision 7):
+/// every variant whose delta adds an instance, and how it gives each `Setup`
+/// row of its base (the interceptor row, then the seed-history row). On a
+/// recorded base both are `Set("unknown")`: nobody examined the added instance.
+/// On a synthetic base `Restate` is allowed, except that adding lnd, tapd or
+/// Lightning Terminal sets the interceptor row. CV9e (Revision 13) postdates the
+/// design's list and adds alby-hub as CV9 does, so it is declared as CV9.
+pub const SETUP_ROWS_FOLLOW_THE_INVENTORY: &[(&str, RowDecl, RowDecl)] = &[
+    // Recorded bases.
+    ("CV7c", Set("unknown"), Set("unknown")),
+    ("CV7d", Set("unknown"), Set("unknown")),
+    ("CV11", Set("unknown"), Set("unknown")),
+    ("CV11b", Set("unknown"), Set("unknown")),
+    ("G3", Set("unknown"), Set("unknown")),
+    ("H", Set("unknown"), Set("unknown")),
+    ("I", Set("unknown"), Set("unknown")),
+    ("LB", Set("unknown"), Set("unknown")),
+    // Synthetic bases, no lnd, tapd or Lightning Terminal added.
+    ("CV8", Restate, Restate),
+    ("CV9", Restate, Restate),
+    ("CV9b", Restate, Restate),
+    ("CV9c", Restate, Restate),
+    ("CV9d", Restate, Restate),
+    ("CV9e", Restate, Restate),
+    ("CV19", Restate, Restate),
+    ("CV20b", Restate, Set("removed")),
+    ("D4", Restate, Restate),
+    // Synthetic bases, Lightning Terminal or tapd added.
+    ("G", Set("unknown"), Restate),
+    ("G2", Set("unknown"), Restate),
+    ("G2b", Set("unknown"), Restate),
+    ("CV15", Set("unknown"), Restate),
+    ("CV15b", Set("false"), Restate),
+    ("CV15c", Set("false"), Restate),
+];
+
+/// The declarations of one variant, by its short name (`None`: not listed).
+pub fn declared_rows(name: &str) -> Option<Vec<(&'static str, RowDecl)>> {
+    let short = name.split(' ').next().unwrap_or(name);
+    SETUP_ROWS_FOLLOW_THE_INVENTORY
+        .iter()
+        .find(|(v, ..)| *v == short)
+        .map(|(_, interceptor, seed)| vec![(INTERCEPTOR_KEY, *interceptor), (SEED_KEY, *seed)])
+}
+
+fn is_setup_row(f: &Fact) -> bool {
+    f.subject == Subject::Setup && matches!(f.claim, Claim::Setting { .. })
+}
+
+fn setting_key_of(f: &Fact) -> Option<&str> {
+    match &f.claim {
+        Claim::Setting { key, .. } => Some(key.as_str()),
+        _ => None,
+    }
+}
+
+fn named_instances(facts: &[Fact]) -> BTreeSet<InstanceRef> {
+    facts.iter().filter_map(instance_of).cloned().collect()
+}
+
+/// The instances a delta adds: one no base fact names, or one the base lists
+/// `NotFound` that the variant shows answering (a seen `Running` or `Stopped`
+/// state, or a seen version beside any state, as CV11b's `0.10.0`). A state
+/// turned unknown with nothing seen is a loss of sight, not an addition.
+pub fn added_instances(base: &[Fact], variant: &[Fact]) -> BTreeSet<InstanceRef> {
+    let before = named_instances(base);
+    let absent: BTreeSet<&InstanceRef> = base
+        .iter()
+        .filter(|f| {
+            matches!(
+                &f.claim,
+                Claim::Service {
+                    state: Observed::Seen(ServiceState::NotFound(_)),
+                    ..
+                }
+            )
+        })
+        .filter_map(instance_of)
+        .collect();
+    named_instances(variant)
+        .into_iter()
+        .filter(|i| {
+            !before.contains(i)
+                || (absent.contains(i)
+                    && variant.iter().any(|f| {
+                        instance_of(f) == Some(i)
+                            && matches!(
+                                &f.claim,
+                                Claim::Service {
+                                    state: Observed::Seen(
+                                        ServiceState::Running | ServiceState::Stopped
+                                    ),
+                                    ..
+                                } | Claim::Service {
+                                    version: Observed::Seen(_),
+                                    ..
+                                }
+                            )
+                    }))
+        })
+        .collect()
+}
+
+/// Enforces `SETUP_ROWS_FOLLOW_THE_INVENTORY` on one variant and applies its
+/// declarations: a variant that adds an instance must give every `Setup` row
+/// of its base (panicking, naming the row and the variant, when one is
+/// missing or not allowed), and a variant that adds none declares nothing.
+pub fn follow_inventory(
+    name: &str,
+    base: &str,
+    base_facts: &[Fact],
+    facts: &mut Vec<Fact>,
+    decls: Option<&[(&str, RowDecl)]>,
+) {
+    let added = added_instances(base_facts, facts);
+    let Some(decls) = decls else {
+        assert!(
+            added.is_empty(),
+            "variant {name} adds {added:?} but does not give its base's setup rows again"
+        );
+        return;
+    };
+    assert!(
+        !added.is_empty(),
+        "variant {name} declares setup rows but adds no instance"
+    );
+    let recorded = base == REGTEST;
+    let client = added
+        .iter()
+        .any(|i| ["lnd", "tapd", "lightning-terminal"].contains(&i.catalog.as_str()));
+    let rows: BTreeSet<String> = base_facts
+        .iter()
+        .filter(|f| is_setup_row(f))
+        .filter_map(|f| setting_key_of(f).map(str::to_string))
+        .collect();
+    for row in &rows {
+        let Some((_, decl)) = decls.iter().find(|(k, _)| k == row) else {
+            panic!("variant {name} adds an instance but does not give the setup row {row}")
+        };
+        if recorded && *decl != Set("unknown") {
+            panic!(
+                "variant {name}: on a recorded base the setup row {row} must be set unknown (nobody examined the added instance)"
+            );
+        }
+        if !recorded && row == INTERCEPTOR_KEY && client && *decl == Restate {
+            panic!(
+                "variant {name} adds lnd, tapd or Lightning Terminal, so the setup row {row} must be set, not restated"
+            );
+        }
+        if let Set(value) = decl {
+            facts.retain(|f| !(is_setup_row(f) && setting_key_of(f) == Some(row.as_str())));
+            if *value != "removed" {
+                let source = base_facts
+                    .iter()
+                    .find(|f| is_setup_row(f) && setting_key_of(f) == Some(row.as_str()))
+                    .map(|f| f.source.clone())
+                    .unwrap();
+                facts.push(fact(
+                    Subject::Setup,
+                    Claim::Setting {
+                        key: gd_core::SettingId::parse(row).unwrap(),
+                        value: row_value(value),
+                    },
+                    source,
+                ));
+            }
+        }
+    }
+}
+
+/// Removes the `Setup` or instance setting row with `key`.
+pub fn remove_setting(facts: &mut Vec<Fact>, key: &str) {
+    facts.retain(|f| setting_key_of(f) != Some(key));
+}
+
+/// Sets the value of the one setting fact with `key` (its subject and source kept).
+pub fn set_setting(facts: &mut [Fact], key: &str, value: &str) {
+    edit_one(
+        facts,
+        |f| setting_key_of(f) == Some(key),
+        |f| {
+            with_claim(
+                f,
+                Claim::Setting {
+                    key: gd_core::SettingId::parse(key).unwrap(),
+                    value: row_value(value),
+                },
+            )
+        },
+    );
+}
+
 // ------------------------------------------------------------ variants
 
 /// One variant setup: a base's facts with an exact delta, and its pins.
@@ -1294,8 +1738,16 @@ fn variant(
     pins: Vec<(&'static str, &'static str)>,
     edit: impl FnOnce(&mut Vec<Fact>),
 ) -> Variant {
-    let mut facts = base_setup_facts(base);
+    let before = base_setup_facts(base);
+    let mut facts = before.clone();
     edit(&mut facts);
+    follow_inventory(
+        name,
+        base,
+        &before,
+        &mut facts,
+        declared_rows(name).as_deref(),
+    );
     Variant {
         name,
         base,
@@ -1905,6 +2357,884 @@ fn build_variants() -> Vec<Variant> {
     lb.counted = false;
     out.push(lb);
     out
+}
+
+// ------------------------------------------------------------ verdicts
+
+pub const AFFECTED: &str = "affected";
+pub const POSSIBLY: &str = "possibly-affected";
+pub const NOT_AFFECTED: &str = "not-affected";
+pub const MET: &str = "met";
+pub const NOT_MET: &str = "not-met";
+
+/// One pair's three Judge B labels: result, version and condition.
+pub type Labels = (String, String, String);
+
+pub fn labels_of(v: &PairVerdict) -> Labels {
+    (
+        v.result().label().to_string(),
+        v.version().label().to_string(),
+        v.condition().label().to_string(),
+    )
+}
+
+/// The answer key's three labels for every advisory of one Judge B setup.
+pub fn expected_verdicts(setup: &str) -> BTreeMap<String, Labels> {
+    judge_b_expects(&judge_b_doc())
+        .into_iter()
+        .filter(|e| e.setup == setup)
+        .map(|e| (e.advisory, (e.result, e.version, e.condition)))
+        .collect()
+}
+
+/// A verdict pin: the pair is compared on its result, and on its version or
+/// condition label only where the pin names one.
+#[derive(Clone, Copy, Debug)]
+pub struct VerdictPin {
+    pub advisory: &'static str,
+    pub result: &'static str,
+    pub version: Option<&'static str>,
+    pub condition: Option<&'static str>,
+}
+
+pub fn pin(advisory: &'static str, result: &'static str) -> VerdictPin {
+    VerdictPin {
+        advisory,
+        result,
+        version: None,
+        condition: None,
+    }
+}
+
+pub fn pin_cond(
+    advisory: &'static str,
+    result: &'static str,
+    condition: &'static str,
+) -> VerdictPin {
+    VerdictPin {
+        condition: Some(condition),
+        ..pin(advisory, result)
+    }
+}
+
+pub fn pins(ids: &[&'static str], result: &'static str) -> Vec<VerdictPin> {
+    ids.iter().map(|id| pin(id, result)).collect()
+}
+
+/// One condition variant of design M8a section 5.4, or one form of it (CV15's
+/// interceptor on and off; CV18's H, G2 and G3).
+#[derive(Clone)]
+pub struct CondVariant {
+    pub name: &'static str,
+    pub form: &'static str,
+    /// The base: the setup id and the pairs every unpinned pair must equal.
+    pub base: &'static str,
+    pub facts: Vec<Fact>,
+    pub products: Products,
+    /// Records read from copies; `None` reads the corpus.
+    pub records: Option<Vec<Record>>,
+    /// A record standing in for a corpus id: (its id, the id it is compared with).
+    pub renamed: Vec<(&'static str, &'static str)>,
+    pub pins: Vec<VerdictPin>,
+}
+
+impl CondVariant {
+    pub fn setup(&self) -> Setup {
+        setup(self.base, self.facts.clone())
+    }
+    pub fn records(&self) -> Vec<Record> {
+        self.records.clone().unwrap_or_else(corpus)
+    }
+    pub fn verdicts(&self) -> Vec<PairVerdict> {
+        verdicts(&self.setup(), &self.products, &self.records())
+    }
+    pub fn short(&self) -> &'static str {
+        self.name.split(' ').next().unwrap()
+    }
+    /// The name with its form, for messages.
+    pub fn title(&self) -> String {
+        if self.form.is_empty() {
+            self.name.to_string()
+        } else {
+            format!("{} ({})", self.name, self.form)
+        }
+    }
+    /// The base id an advisory of this variant is compared with.
+    pub fn base_advisory<'a>(&self, id: &'a str) -> &'a str {
+        self.renamed
+            .iter()
+            .find(|(new, _)| *new == id)
+            .map_or(id, |(_, old)| old)
+    }
+}
+
+/// Checks one variant form's verdicts against its pins and its base: a pinned
+/// pair on its result and named labels, every other pair on all three labels.
+pub fn check_pins(v: &CondVariant) -> Vec<String> {
+    check_pins_on(v, &v.verdicts())
+}
+
+/// [`check_pins`] over verdicts already produced for the variant. There is one
+/// pair per record of the variant, each id once (Astra L3 r1: a dropped
+/// unpinned pair escaped the loop below).
+pub fn check_pins_on(v: &CondVariant, produced: &[PairVerdict]) -> Vec<String> {
+    let base = expected_verdicts(v.base);
+    let mut out = Vec::new();
+    let ids: BTreeSet<&str> = produced.iter().map(|p| p.advisory().as_str()).collect();
+    let records = v.records().len();
+    if produced.len() != records || ids.len() != records {
+        out.push(format!(
+            "{}: {} pairs with {} ids for {records} records",
+            v.title(),
+            produced.len(),
+            ids.len()
+        ));
+    }
+    for p in &v.pins {
+        if !ids.contains(p.advisory) {
+            out.push(format!("{}: no pair {}", v.title(), p.advisory));
+        }
+    }
+    for pair in produced {
+        let id = pair.advisory().as_str();
+        let (result, version, condition) = labels_of(pair);
+        let at = format!("{} x {id}", v.title());
+        match v.pins.iter().find(|p| p.advisory == id) {
+            Some(p) => {
+                let want = (
+                    p.result,
+                    p.version.unwrap_or(&version),
+                    p.condition.unwrap_or(&condition),
+                );
+                if (result.as_str(), version.as_str(), condition.as_str()) != want {
+                    out.push(format!(
+                        "{at}: got {result}/{version}/{condition}, pinned {want:?}"
+                    ));
+                }
+            }
+            None => {
+                let want = &base[v.base_advisory(id)];
+                if (&result, &version, &condition) != (&want.0, &want.1, &want.2) {
+                    out.push(format!(
+                        "{at}: got {result}/{version}/{condition}, the base has {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cond_variant(
+    name: &'static str,
+    form: &'static str,
+    base: &'static str,
+    pins: Vec<VerdictPin>,
+    edit: impl FnOnce(&mut Vec<Fact>),
+) -> CondVariant {
+    let before = base_facts(base);
+    let mut facts = before.clone();
+    edit(&mut facts);
+    follow_inventory(
+        name,
+        base,
+        &before,
+        &mut facts,
+        declared_rows(name).as_deref(),
+    );
+    CondVariant {
+        name,
+        form,
+        base,
+        facts,
+        products: judge_b_products(),
+        records: None,
+        renamed: Vec::new(),
+        pins,
+    }
+}
+
+/// A form built from one of R7's variants (its facts, products and records).
+fn from_variant(
+    name: &'static str,
+    form: &'static str,
+    of: &str,
+    pins: Vec<VerdictPin>,
+) -> CondVariant {
+    let v = by_name(&variants(), of).clone();
+    CondVariant {
+        name,
+        form,
+        base: base_id(v.base),
+        facts: v.facts,
+        products: v.products,
+        records: v.records,
+        renamed: Vec::new(),
+        pins,
+    }
+}
+
+/// Every corpus record, with the one named `id` replaced.
+pub fn corpus_with(id: &str, replacement: Record) -> Vec<Record> {
+    corpus()
+        .into_iter()
+        .map(|r| {
+            if r.reviewed_id() == Some(id) {
+                replacement.clone()
+            } else {
+                r
+            }
+        })
+        .collect()
+}
+
+/// CV13's record: x_cln's bytes under a test-local id, with the unreadable
+/// mark `"yes"`; its rows are its own, so its withheld row is that mark.
+pub fn cln_withheld_yes() -> Record {
+    let mut j = corpus_json(CLN);
+    j["id"] = Value::from("x_test-cln-withheld-yes");
+    j["database_specific"]["details_withheld_by_vendor"] = Value::from("yes");
+    Record::__test_only_parse_as_new_corpus_record(j.to_string().as_bytes(), NewRecord::default())
+        .expect("CV13's record parses")
+}
+
+pub fn is_setup_chain(f: &Fact) -> bool {
+    f.subject == Subject::Setup && matches!(f.claim, Claim::Chain(_))
+}
+
+/// A setting fact.
+pub fn setting(subject: Subject, key: &str, value: &str, source: FactSource) -> Fact {
+    fact(
+        subject,
+        Claim::Setting {
+            key: gd_core::SettingId::parse(key).unwrap(),
+            value: row_value(value),
+        },
+        source,
+    )
+}
+
+/// "My Coldcard is another model": `hardware_model` False on `Setup`.
+pub fn other_model(source: FactSource) -> Fact {
+    let (key, value) = condition_setting("hardware_model", Some("Mk2,Mk3,Mk4,Mk5,Q"), false)
+        .expect("the model row maps");
+    fact(
+        Subject::Setup,
+        Claim::Setting {
+            key,
+            value: Observed::Seen(value),
+        },
+        source,
+    )
+}
+
+pub fn exposure(
+    catalog: &str,
+    name: &str,
+    port: u16,
+    proto: Proto,
+    reach: Reach,
+    source: FactSource,
+) -> Fact {
+    fact(
+        Subject::Service(inst(catalog, name)),
+        Claim::Exposure {
+            port,
+            proto,
+            reach: Observed::Seen(reach),
+        },
+        source,
+    )
+}
+
+/// The condition variants of design M8a section 5.4 (Revision 17): 38 of the
+/// design's 40. CV16 and CV16b sit on the live-shaped setups, which the split
+/// rule moves to M8a2 with them. Built once per test binary.
+pub fn condition_variants() -> Vec<CondVariant> {
+    static VARIANTS: OnceLock<Vec<CondVariant>> = OnceLock::new();
+    VARIANTS.get_or_init(build_condition_variants).clone()
+}
+
+/// The variant names (without forms) counted here.
+pub const CONDITION_VARIANTS: usize = 38;
+
+#[allow(clippy::too_many_lines)]
+fn build_condition_variants() -> Vec<CondVariant> {
+    let old = || fixture_src(OLD);
+    let mut out = Vec::new();
+    out.push(cond_variant(
+        "CV1 templates-unknown",
+        "",
+        OLD,
+        vec![pin(C62861, POSSIBLY)],
+        |f| set_setting(f, "node_builds_block_templates", "unknown"),
+    ));
+    out.push(cond_variant("CV2 inbound-false", "", OLD, vec![], |f| {
+        f.push(setting(
+            svc("bitcoin-core"),
+            "accepts_inbound_p2p",
+            "false",
+            old(),
+        ));
+    }));
+    let signet = |f: &mut Vec<Fact>| {
+        edit_one(f, is_setup_chain, |x| {
+            with_claim(x, Claim::Chain(Observed::Seen(Chain::Signet)))
+        });
+    };
+    out.push(cond_variant(
+        "CV3 signet-dns",
+        "",
+        OLD,
+        vec![pin(DNS, AFFECTED)],
+        signet,
+    ));
+    out.push(cond_variant(
+        "CV4 lnd-stopped",
+        "",
+        OLD,
+        vec![
+            pin(BRONTIDE, POSSIBLY),
+            pin_cond(GOSSIP, NOT_AFFECTED, UNKNOWN),
+            pin_cond(C38359, NOT_AFFECTED, UNKNOWN),
+        ],
+        |f| {
+            edit_state(f, "lnd", |x| {
+                with_state(x, Observed::Seen(ServiceState::Stopped))
+            })
+        },
+    ));
+    let mut cv5 = cond_variant(
+        "CV5 made-up-condition",
+        "",
+        OLD,
+        vec![pin(C52911, POSSIBLY)],
+        |_| {},
+    );
+    let made_up = corpus_copy(C52911, |j| {
+        j["database_specific"]["guard_dog"]["conditions"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"fact": "chain_has_dns_seeds"}));
+    });
+    cv5.records = Some(corpus_with(C52911, made_up.parsed().unwrap().clone()));
+    out.push(cv5);
+    out.push(from_variant(
+        "CV6 lnd-unidentified",
+        "",
+        "A",
+        pins(&LND_ALL, POSSIBLY),
+    ));
+    out.push(cond_variant(
+        "CV6b lnd-state-unknown",
+        "",
+        OLD,
+        pins(&LND_ALL, POSSIBLY),
+        |f| {
+            edit_state(f, "lnd", |x| {
+                with_version(
+                    &with_state(x, unknown(FactUnknown::NoReply)),
+                    unknown(FactUnknown::NoReply),
+                )
+            });
+        },
+    ));
+    out.push(cond_variant(
+        "CV7 chain-from-bitcoind",
+        "",
+        OLD,
+        vec![pin(DNS, POSSIBLY)],
+        |f| {
+            f.retain(|x| !is_setup_chain(x));
+            f.push(fact(
+                svc("bitcoin-core"),
+                Claim::Chain(Observed::Seen(Chain::Regtest)),
+                src(SensorId::BitcoindRpc, old().backend),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV7b chain-reply-on-lnd",
+        "",
+        OLD,
+        vec![pin(DNS, POSSIBLY)],
+        |f| {
+            f.retain(|x| !is_setup_chain(x));
+            f.push(fact(
+                svc("lnd"),
+                Claim::Chain(Observed::Seen(Chain::Regtest)),
+                src(SensorId::LndRest, old().backend),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV8 two-cores-settings",
+        "",
+        OLD,
+        vec![pin_cond(C62859, POSSIBLY, UNKNOWN), pin(C62861, AFFECTED)],
+        |f| {
+            add_running(
+                f,
+                OLD,
+                "bitcoin-core",
+                "b",
+                "28.1",
+                old(),
+                Method::UserEntered,
+            );
+        },
+    ));
+    // Alby Hub running at the record's lowest affected version (its first
+    // `introduced` above 0): 1.7.0. It has no catalog ports, so no exposure fact.
+    let alby = |f: &mut Vec<Fact>| {
+        replace_state(
+            f,
+            "alby-hub",
+            "",
+            fact(
+                svc("alby-hub"),
+                running("alby-hub", "1.7.0", Method::UserEntered),
+                fixture_src(OLD),
+            ),
+        );
+    };
+    out.push(cond_variant(
+        "CV9 alby-port-unchecked",
+        "",
+        OLD,
+        vec![pin(ALBY, POSSIBLY)],
+        alby,
+    ));
+    out.push(cond_variant(
+        "CV9b alby-exposed",
+        "",
+        OLD,
+        vec![pin(ALBY, AFFECTED)],
+        |f| {
+            alby(f);
+            f.push(exposure(
+                "alby-hub",
+                "",
+                8080,
+                Proto::Tcp,
+                Reach::Internet,
+                old(),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV9c alby-udp-only",
+        "",
+        OLD,
+        vec![pin_cond(ALBY, POSSIBLY, UNKNOWN)],
+        |f| {
+            alby(f);
+            f.push(exposure(
+                "alby-hub",
+                "",
+                8080,
+                Proto::Udp,
+                Reach::NotListening,
+                old(),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV9d alby-recorded-not-published",
+        "",
+        OLD,
+        vec![pin_cond(ALBY, POSSIBLY, UNKNOWN)],
+        |f| {
+            alby(f);
+            f.push(exposure(
+                "alby-hub",
+                "",
+                8080,
+                Proto::Tcp,
+                Reach::Localhost,
+                lab_src(OLD),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV9e alby-other-port-cleared",
+        "",
+        OLD,
+        vec![pin_cond(ALBY, POSSIBLY, UNKNOWN)],
+        |f| {
+            alby(f);
+            f.push(exposure(
+                "alby-hub",
+                "",
+                3000,
+                Proto::Tcp,
+                Reach::NotListening,
+                old(),
+            ));
+            f.push(exposure(
+                "alby-hub",
+                "",
+                3000,
+                Proto::Udp,
+                Reach::NotListening,
+                old(),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV10 interceptor-without-tapd",
+        "",
+        OLD,
+        vec![pin(TAPD, AFFECTED)],
+        |f| set_setting(f, INTERCEPTOR_KEY, "true"),
+    ));
+    let gatewayd = |f: &mut Vec<Fact>| {
+        remove_state(f, "gatewayd", "");
+        add_running(
+            f,
+            REGTEST,
+            "gatewayd",
+            "",
+            "0.10.0",
+            hand_src(REGTEST),
+            Method::UserEntered,
+        );
+    };
+    let cv11_pins = || {
+        vec![
+            pin_cond(FEDIMINT, POSSIBLY, UNKNOWN),
+            pin(COLDCARD, POSSIBLY),
+            pin_cond(TAPD, NOT_AFFECTED, UNKNOWN),
+        ]
+    };
+    out.push(cond_variant(
+        "CV11 gatewayd-only",
+        "",
+        REGTEST,
+        cv11_pins(),
+        gatewayd,
+    ));
+    out.push(cond_variant(
+        "CV11b gatewayd-unreadable",
+        "",
+        REGTEST,
+        cv11_pins(),
+        |f| {
+            gatewayd(f);
+            edit_state(f, "gatewayd", |x| {
+                with_state(x, unknown(FactUnknown::NoReply))
+            });
+        },
+    ));
+    let mut cv12 = cond_variant(
+        "CV12 curation-unreadable",
+        "",
+        OLD,
+        vec![pin(C62859, POSSIBLY)],
+        |_| {},
+    );
+    let unreadable = corpus_copy(C62859, |j| {
+        j["database_specific"]["guard_dog"] = Value::from("x");
+    });
+    cv12.records = Some(corpus_with(C62859, unreadable.parsed().unwrap().clone()));
+    out.push(cv12);
+    let mut cv13 = cond_variant(
+        "CV13 withheld-unreadable",
+        "",
+        OLD,
+        vec![pin("x_test-cln-withheld-yes", POSSIBLY)],
+        |_| {},
+    );
+    cv13.records = Some(corpus_with(CLN, cln_withheld_yes()));
+    cv13.renamed = vec![("x_test-cln-withheld-yes", CLN)];
+    out.push(cv13);
+    out.push(cond_variant(
+        "CV14 signet-nobootstrap-set",
+        "",
+        OLD,
+        vec![pin(DNS, NOT_AFFECTED)],
+        |f| {
+            signet(f);
+            set_setting(f, "option_disabled__nobootstrap", "false");
+        },
+    ));
+    let tapd_at = |version: &'static str| {
+        move |f: &mut Vec<Fact>| {
+            replace_state(
+                f,
+                "tapd",
+                "",
+                fact(
+                    svc("tapd"),
+                    running("tapd", version, Method::UserEntered),
+                    fixture_src(OLD),
+                ),
+            );
+        }
+    };
+    out.push(cond_variant(
+        "CV15 tapd-interceptor",
+        "true",
+        OLD,
+        vec![pin(TAPD, AFFECTED)],
+        |f| {
+            tapd_at("0.5.0")(f);
+            f.push(setting(svc("tapd"), INTERCEPTOR_KEY, "true", old()));
+        },
+    ));
+    out.push(cond_variant(
+        "CV15 tapd-interceptor",
+        "false",
+        OLD,
+        vec![pin_cond(TAPD, POSSIBLY, UNKNOWN)],
+        |f| {
+            tapd_at("0.5.0")(f);
+            f.push(setting(svc("tapd"), INTERCEPTOR_KEY, "false", old()));
+        },
+    ));
+    out.push(cond_variant(
+        "CV15b tapd-interceptor-setup-false",
+        "",
+        OLD,
+        vec![pin(TAPD, NOT_AFFECTED)],
+        tapd_at("0.5.0"),
+    ));
+    out.push(cond_variant(
+        "CV15c fixed-tapd-interceptor-mixed",
+        "",
+        OLD,
+        vec![pin_cond(TAPD, AFFECTED, MET)],
+        |f| {
+            tapd_at("0.5.1")(f);
+            f.push(setting(svc("tapd"), INTERCEPTOR_KEY, "true", old()));
+        },
+    ));
+    out.push(cond_variant(
+        "CV17 no-chain-fact",
+        "",
+        OLD,
+        vec![pin(DNS, POSSIBLY)],
+        |f| {
+            signet(f);
+            f.retain(|x| !is_setup_chain(x));
+        },
+    ));
+    let mut h = pins(&CORE, POSSIBLY);
+    h.push(pin(COLDCARD, POSSIBLY));
+    h.push(pin_cond(TAPD, NOT_AFFECTED, UNKNOWN));
+    out.push(from_variant("CV18 components-at-the-verdict", "H", "H", h));
+    let lit = |dns: &'static str, coldcard: bool| {
+        let mut p = pins(&[BRONTIDE, GOSSIP, C38359, TAPD], POSSIBLY);
+        p.push(pin(DNS, dns));
+        if coldcard {
+            p.push(pin(COLDCARD, POSSIBLY));
+        }
+        p
+    };
+    out.push(from_variant(
+        "CV18 components-at-the-verdict",
+        "G2",
+        "G2",
+        lit(NOT_AFFECTED, false),
+    ));
+    out.push(from_variant(
+        "CV18 components-at-the-verdict",
+        "G3",
+        "G3",
+        lit(POSSIBLY, true),
+    ));
+    let lnd_b = |f: &mut Vec<Fact>| {
+        add_running(
+            f,
+            REGTEST,
+            "lnd",
+            "b",
+            "0.18.4-beta",
+            hand_src(REGTEST),
+            Method::UserEntered,
+        );
+    };
+    let cv7c_pins = || {
+        vec![
+            pin(DNS, POSSIBLY),
+            pin(BRONTIDE, AFFECTED),
+            pin(GOSSIP, POSSIBLY),
+            pin(C38359, POSSIBLY),
+            pin(TAPD, POSSIBLY),
+            pin(COLDCARD, POSSIBLY),
+        ]
+    };
+    out.push(cond_variant(
+        "CV7c second-lnd-recorded-chain",
+        "",
+        REGTEST,
+        cv7c_pins(),
+        lnd_b,
+    ));
+    out.push(cond_variant(
+        "CV7d recorded-chain-on-setup",
+        "",
+        REGTEST,
+        cv7c_pins(),
+        |f| {
+            lnd_b(f);
+            f.retain(|x| !matches!(x.claim, Claim::Chain(_)));
+            f.push(fact(
+                Subject::Setup,
+                Claim::Chain(Observed::Seen(Chain::Regtest)),
+                lab_src(REGTEST),
+            ));
+        },
+    ));
+    out.push(cond_variant(
+        "CV19 two-alby-hubs",
+        "",
+        OLD,
+        vec![pin(ALBY, POSSIBLY)],
+        |f| {
+            alby(f);
+            f.push(exposure(
+                "alby-hub",
+                "",
+                8080,
+                Proto::Tcp,
+                Reach::Localhost,
+                old(),
+            ));
+            add_running(f, OLD, "alby-hub", "b", "1.7.0", old(), Method::UserEntered);
+        },
+    ));
+    let no_seed = |f: &mut Vec<Fact>| remove_setting(f, SEED_KEY);
+    out.push(cond_variant(
+        "CV20 no-seed-history",
+        "",
+        OLD,
+        vec![pin(COLDCARD, POSSIBLY)],
+        no_seed,
+    ));
+    out.push(cond_variant(
+        "CV20b other-model-no-history",
+        "",
+        OLD,
+        vec![pin(COLDCARD, POSSIBLY)],
+        |f| {
+            no_seed(f);
+            replace_state(
+                f,
+                "coldcard",
+                "",
+                fact(
+                    svc("coldcard"),
+                    running("coldcard", "5.5.0", Method::UserEntered),
+                    fixture_src(OLD),
+                ),
+            );
+            f.push(other_model(old()));
+        },
+    ));
+    out.push(cond_variant(
+        "CV20d other-device-absent-no-history",
+        "",
+        OLD,
+        vec![pin(COLDCARD, POSSIBLY)],
+        |f| {
+            no_seed(f);
+            f.push(other_model(old()));
+        },
+    ));
+    let device_unknown = |f: &mut Vec<Fact>| {
+        edit_state(f, "coldcard", |x| {
+            with_state(x, unknown(FactUnknown::NoReply))
+        });
+    };
+    out.push(cond_variant(
+        "CV20e device-unknown-history-cleared",
+        "",
+        OLD,
+        vec![VerdictPin {
+            version: Some(UNKNOWN),
+            ..pin(COLDCARD, NOT_AFFECTED)
+        }],
+        device_unknown,
+    ));
+    out.push(cond_variant(
+        "CV20f device-unknown-model-false",
+        "",
+        OLD,
+        vec![pin(COLDCARD, POSSIBLY)],
+        |f| {
+            device_unknown(f);
+            no_seed(f);
+            f.push(other_model(old()));
+        },
+    ));
+    out.push(cond_variant(
+        "CV20c history-from-reply",
+        "",
+        OLD,
+        vec![pin(COLDCARD, POSSIBLY)],
+        |f| {
+            edit_one(
+                f,
+                |x| setting_key_of(x) == Some(SEED_KEY),
+                |x| with_sensor(x, SensorId::Nut06),
+            );
+        },
+    ));
+    out.push(cond_variant(
+        "CV21 setting-valueless-witness",
+        "",
+        OLD,
+        vec![pin(C62859, POSSIBLY)],
+        |f| {
+            set_setting(f, "p2p_inbound_or_outbound_peers", "unknown");
+            f.push(setting(
+                svc("bitcoin-core"),
+                "p2p_inbound_or_outbound_peers",
+                "false",
+                src(SensorId::BitcoindRpc, old().backend),
+            ));
+        },
+    ));
+    out.push(from_variant(
+        "CVM record-uncertain-verdicts",
+        "",
+        "M",
+        pins(&ALL_IDS, POSSIBLY),
+    ));
+    let old_results = expected_verdicts(OLD);
+    let m2: Vec<VerdictPin> = ALL_IDS
+        .iter()
+        .map(|id| {
+            let result = if old_results[*id].0 == AFFECTED {
+                AFFECTED
+            } else {
+                POSSIBLY
+            };
+            pin(id, result)
+        })
+        .collect();
+    out.push(from_variant(
+        "CVM2 schema-unreadable-verdicts",
+        "",
+        "M2",
+        m2,
+    ));
+    out
+}
+
+/// `cln-image-only` (design M8a, section 5.4): lab-regtest with Core
+/// Lightning's fact from `DockerProxy`, back end `Live`, method `ImageName`:
+/// accepted by `Setup::new`, and no row lets it clear.
+pub fn cln_image_only() -> Vec<Fact> {
+    let mut facts = base_facts(REGTEST);
+    edit_state(&mut facts, "core-lightning", |x| {
+        with_method(
+            &with_source(x, live(SensorId::DockerProxy)),
+            Method::ImageName,
+        )
+    });
+    facts
 }
 
 /// Every advisory id, in corpus order.
