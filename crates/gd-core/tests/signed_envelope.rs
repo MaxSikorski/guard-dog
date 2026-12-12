@@ -11,12 +11,14 @@
 
 use std::fmt;
 
+use gd_core::signed::SignatureCheck::{Invalid, Unsupported, Valid};
 use gd_core::signed::{
     Algorithm, BuildError, Context, FORMAT_VERSION, KEY_ID_BYTES, KeyId, MAGIC, MAX_CONTEXT_BYTES,
-    MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES, MAX_SIGNERS, Policy, Signer,
-    Unsigned,
+    MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES, MAX_SIGNERS, Policy,
+    SignatureCheck, Signer, Unsigned, Verified, VerifyError, verify,
 };
 use proptest::prelude::*;
+use proptest::sample::Index;
 use sha2::{Digest, Sha256};
 
 const LABEL: &str = "gd-test/v1";
@@ -324,6 +326,7 @@ fn config() -> ProptestConfig {
     }
 }
 
+#[derive(Clone)]
 struct Case {
     policy: Policy,
     entries: Vec<Entry>,
@@ -395,5 +398,775 @@ proptest! {
         prop_assert!(writer.signers() == signers, "signer order");
         prop_assert!(writer.signed_bytes() == prefix, "signed prefix");
         prop_assert!(writer.finish(&pairs).unwrap() == expected, "complete envelope");
+    }
+}
+
+const ENTRY_A: Entry = (0x0101, [0x11; 32]);
+const ENTRY_B: Entry = (0x1002, [0x22; 32]);
+
+fn raw_v1() -> Vec<u8> {
+    raw_envelope(LABEL.as_bytes(), &[ENTRY_A], b"hi", &[(64, SIG_A)])
+}
+
+fn raw_v2() -> Vec<u8> {
+    raw_envelope(
+        LABEL.as_bytes(),
+        &[ENTRY_A, ENTRY_B],
+        &[0, 1, 2],
+        &[(64, SIG_A), (3309, SIG_B)],
+    )
+}
+
+fn policy(required: &[Signer]) -> Policy {
+    Policy::new(Context::new(LABEL).unwrap(), required).unwrap()
+}
+
+fn vector_checker(expected: &[u8]) -> impl Fn(Signer, &[u8], &[u8]) -> SignatureCheck {
+    move |signer, signed, signature| {
+        if signed == expected
+            && ((signer == A && signature == SIG_A) || (signer == B && signature == SIG_B))
+        {
+            Valid
+        } else {
+            Invalid
+        }
+    }
+}
+
+fn honest(signer: Signer, signed: &[u8], signature: &[u8]) -> SignatureCheck {
+    if signature == stand_in(signer, signed) {
+        Valid
+    } else {
+        Invalid
+    }
+}
+
+fn stand_ins(label: &[u8], entries: &[Entry], payload: &[u8]) -> Vec<Vec<u8>> {
+    let prefix = raw_envelope(label, entries, payload, &[]);
+    entries
+        .iter()
+        .map(|entry| stand_in(signer(entry), &prefix))
+        .collect()
+}
+
+fn raw_pairs(signatures: &[Vec<u8>]) -> Vec<(u32, &[u8])> {
+    signatures
+        .iter()
+        .map(|s| (u32::try_from(s.len()).unwrap(), s.as_slice()))
+        .collect()
+}
+
+fn assert_message(error: &dyn std::error::Error) {
+    let line = error.to_string();
+    assert!((1..=120).contains(&line.len()));
+    assert!(line.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+}
+
+// Check Display on every actual refusal, including all numeric values reached
+// by exhaustive sweeps and generated inputs.
+fn checked_verify<'a>(
+    policy: &Policy,
+    bytes: &'a [u8],
+    check: impl FnMut(Signer, &[u8], &[u8]) -> SignatureCheck,
+) -> Result<Verified<'a>, VerifyError> {
+    verify(policy, bytes, check).inspect_err(|error| assert_message(error))
+}
+
+#[track_caller]
+fn refusal_before_check(policy: &Policy, bytes: &[u8]) -> VerifyError {
+    let mut calls = 0;
+    let result = checked_verify(policy, bytes, |_, _, _| {
+        calls += 1;
+        Valid
+    });
+    assert_eq!(calls, 0);
+    result.unwrap_err()
+}
+
+#[test]
+fn hand_written_vectors_verify() {
+    let one = v1();
+    let verified = checked_verify(&policy(&[A]), &one, vector_checker(&one[..61])).unwrap();
+    assert!(std::ptr::eq(verified.signed_bytes(), &one[..61]));
+    assert!(verified.payload() == b"hi");
+    assert!(std::ptr::eq(verified.payload(), &one[59..61]));
+    assert_eq!(verified.unchecked_signers(), 0);
+
+    let two = v2();
+    for required in [&[A, B][..], &[A], &[B]] {
+        let verified = checked_verify(&policy(required), &two, vector_checker(&two[..96])).unwrap();
+        assert!(std::ptr::eq(verified.signed_bytes(), &two[..96]));
+        assert!(verified.payload() == [0, 1, 2]);
+        assert!(std::ptr::eq(verified.payload(), &two[93..96]));
+        assert_eq!(verified.unchecked_signers(), 2 - required.len());
+    }
+}
+
+#[test]
+fn every_required_signature_must_verify() {
+    let all = [
+        ENTRY_A,
+        (0x0201, [0x22; 32]),
+        (0x1001, [0x33; 32]),
+        (0x1002, [0x44; 32]),
+    ];
+    let encode = |entries: &[Entry]| {
+        let signatures = stand_ins(LABEL.as_bytes(), entries, b"hi");
+        raw_envelope(LABEL.as_bytes(), entries, b"hi", &raw_pairs(&signatures))
+    };
+    for n in 1..=4 {
+        let entries = &all[..n];
+        let required: Vec<_> = entries.iter().map(signer).collect();
+        let pinned = policy(&required);
+        let envelope = encode(entries);
+        for mask in 0..(1 << n) {
+            let first_missing = (0..n).find(|i| mask & (1 << i) == 0);
+            for failure in [Invalid, Unsupported] {
+                let mut calls = 0;
+                let result = checked_verify(&pinned, &envelope, |s, signed, sig| {
+                    assert_eq!(s, required[calls]);
+                    let in_subset = mask & (1 << calls) != 0;
+                    calls += 1;
+                    if in_subset {
+                        honest(s, signed, sig)
+                    } else {
+                        failure
+                    }
+                });
+                let expected = first_missing.map(|required| {
+                    if failure == Invalid {
+                        VerifyError::BadSignature { required }
+                    } else {
+                        VerifyError::CannotCheck { required }
+                    }
+                });
+                assert_eq!(result.err(), expected, "n={n}, mask={mask}");
+                assert_eq!(calls, first_missing.map_or(n, |j| j + 1));
+            }
+        }
+
+        for required in 0..n {
+            let mut remaining = entries.to_vec();
+            remaining.remove(required);
+            // Keep one extra with the same algorithm and a different key.
+            // An empty list fails earlier with NoSigners.
+            if remaining.is_empty() {
+                remaining.push((0x0101, [0x55; 32]));
+            }
+            assert_eq!(
+                refusal_before_check(&pinned, &encode(&remaining)),
+                VerifyError::MissingRequired { required }
+            );
+        }
+    }
+}
+
+#[test]
+fn the_checker_runs_last_and_only_for_required_signers() {
+    let two = v2();
+    let prefix = &two[..96];
+    let expected = [(A, prefix, SIG_A), (B, prefix, SIG_B)];
+    for required in [&[B, A][..], &[B]] {
+        let mut calls = Vec::new();
+        checked_verify(&policy(required), &two, |s, signed, sig| {
+            assert!(std::ptr::eq(signed, prefix));
+            calls.push((s, signed.to_vec(), sig.to_vec()));
+            Valid
+        })
+        .unwrap();
+        let recorded: Vec<_> = calls
+            .iter()
+            .map(|(s, signed, sig)| (*s, signed.as_slice(), sig.as_slice()))
+            .collect();
+        assert!(recorded == expected[2 - required.len()..]);
+    }
+
+    let pinned = policy(&[A, B]);
+    for required in 0..2 {
+        let mut calls = 0;
+        let result = checked_verify(&pinned, &two, |s, _, _| {
+            assert_eq!(s, pinned.required()[calls]);
+            calls += 1;
+            if calls == required + 1 {
+                Invalid
+            } else {
+                Valid
+            }
+        });
+        assert_eq!(result.unwrap_err(), VerifyError::BadSignature { required });
+        assert_eq!(calls, required + 1);
+    }
+
+    // The same zero-call assertion covers every structural refusal below.
+    assert_eq!(
+        refusal_before_check(&pinned, &raw_v1()),
+        VerifyError::MissingRequired { required: 1 }
+    );
+    let mut trailing = raw_v1();
+    trailing.push(0);
+    assert_eq!(
+        refusal_before_check(&pinned, &trailing),
+        VerifyError::TrailingBytes
+    );
+
+    // Pin the equal-length swap even on seeds where both extras are rare.
+    let second = (0x0101, [0x33; 32]);
+    let entries = [ENTRY_A, second, ENTRY_B];
+    let mut signatures = stand_ins(LABEL.as_bytes(), &entries, b"hi");
+    signatures.swap(0, 1);
+    let swapped = raw_envelope(LABEL.as_bytes(), &entries, b"hi", &raw_pairs(&signatures));
+    let verified = checked_verify(&policy(&[B]), &swapped, honest).unwrap();
+    assert_eq!(verified.unchecked_signers(), 2);
+    let require_second = policy(&[signer(&second), B]);
+    assert_eq!(
+        checked_verify(&require_second, &swapped, honest).unwrap_err(),
+        VerifyError::BadSignature { required: 0 }
+    );
+}
+
+#[test]
+fn every_strict_prefix_is_refused() {
+    for (bytes, pinned) in [(raw_v1(), policy(&[A])), (raw_v2(), policy(&[A, B]))] {
+        for end in 0..bytes.len() {
+            assert_eq!(
+                refusal_before_check(&pinned, &bytes[..end]),
+                VerifyError::Truncated,
+                "prefix {end}"
+            );
+        }
+    }
+    let mut trailing = raw_v1();
+    trailing.push(0);
+    assert_eq!(
+        refusal_before_check(&policy(&[A]), &trailing),
+        VerifyError::TrailingBytes
+    );
+}
+
+#[test]
+fn structural_refusals_have_fixed_errors() {
+    use VerifyError::*;
+    let pinned = policy(&[A]);
+    let refuse = |bytes: &[u8]| refusal_before_check(&pinned, bytes);
+    let zeros = vec![0; MAX_ENVELOPE_BYTES + 1];
+    assert_eq!(refuse(&zeros), TooLarge);
+    assert_eq!(refuse(&zeros[..MAX_ENVELOPE_BYTES]), BadMagic);
+    let mut bad_magic = raw_v1();
+    bad_magic[0] ^= 1;
+    assert_eq!(refuse(&bad_magic), BadMagic);
+
+    for version in 0..=u8::MAX {
+        if version != 1 {
+            let mut bytes = raw_v1();
+            bytes[8] = version;
+            assert_eq!(refuse(&bytes), UnsupportedVersion(version));
+        }
+    }
+    let mut bad_context = raw_v1();
+    bad_context[10] = b'A';
+    assert_eq!(refuse(&bad_context), BadContext);
+    let other = Policy::new(Context::new("gd-test/v2").unwrap(), &[A]).unwrap();
+    assert_eq!(refusal_before_check(&other, &raw_v1()), WrongContext);
+
+    let label = LABEL.as_bytes();
+    assert_eq!(refuse(&raw_envelope(label, &[], b"hi", &[])), NoSigners);
+    let duplicate = raw_envelope(
+        label,
+        &[ENTRY_A, ENTRY_A],
+        &[0, 1, 2],
+        &[(64, SIG_A), (3309, SIG_B)],
+    );
+    assert_eq!(refuse(&duplicate), DuplicateSigner { index: 1 });
+    let reversed = raw_envelope(
+        label,
+        &[ENTRY_B, ENTRY_A],
+        &[0, 1, 2],
+        &[(3309, SIG_B), (64, SIG_A)],
+    );
+    assert_eq!(refuse(&reversed), SignersNotSorted { index: 1 });
+    assert_eq!(
+        refuse(&raw_envelope(label, &[ENTRY_A], b"", &[(64, SIG_A)])),
+        EmptyPayload
+    );
+    for got in [63, 65] {
+        let signature = vec![0xaa; got];
+        let bytes = raw_envelope(
+            label,
+            &[ENTRY_A],
+            b"hi",
+            &[(u32::try_from(got).unwrap(), &signature)],
+        );
+        assert_eq!(
+            refuse(&bytes),
+            SignatureLength {
+                index: 0,
+                expected: 64,
+                got
+            }
+        );
+    }
+    let mut trailing = raw_v1();
+    trailing.push(0);
+    assert_eq!(refuse(&trailing), TrailingBytes);
+
+    // An unchecked extra must still have a known id and the right size.
+    let mut extra = raw_v2();
+    extra[55..57].copy_from_slice(&0xffffu16.to_be_bytes());
+    assert_eq!(refuse(&extra[..88]), Truncated);
+    assert_eq!(refuse(&extra[..89]), UnknownAlgorithm(0xffff));
+    let mut short = raw_v2();
+    short[164..168].copy_from_slice(&3308u32.to_be_bytes());
+    assert_eq!(
+        refuse(&short[..168]),
+        SignatureLength {
+            index: 1,
+            expected: 3309,
+            got: 3308
+        }
+    );
+}
+
+#[test]
+fn unknown_algorithms_are_refused() {
+    let pinned = policy(&[A]);
+    let mut bytes = raw_v1();
+    let mut count = 0;
+    for id in 0..=u16::MAX {
+        if !Algorithm::ALL.iter().any(|a| a.id() == id) {
+            bytes[21..23].copy_from_slice(&id.to_be_bytes());
+            assert_eq!(
+                refusal_before_check(&pinned, &bytes),
+                VerifyError::UnknownAlgorithm(id)
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 65_518);
+}
+
+#[test]
+fn oversized_claims_are_refused_before_any_read() {
+    use VerifyError::*;
+    let pinned = policy(&[A]);
+    let refuse_field = |offset: usize, field: &[u8]| {
+        let mut bytes = raw_v1();
+        bytes.truncate(offset);
+        bytes.extend(field);
+        refusal_before_check(&pinned, &bytes)
+    };
+    assert_eq!(refuse_field(9, &[0]), BadContext);
+    assert_eq!(refuse_field(9, &[0x41]), BadContext);
+    assert_eq!(refuse_field(20, &[0]), NoSigners);
+    assert_eq!(refuse_field(20, &[9]), TooManySigners(9));
+    assert_eq!(refuse_field(20, &[255]), TooManySigners(255));
+    assert_eq!(refuse_field(55, &0u32.to_be_bytes()), EmptyPayload);
+    for length in [0x0010_0001, u32::MAX] {
+        assert_eq!(refuse_field(55, &length.to_be_bytes()), PayloadTooLarge);
+    }
+    for length in [0x0001_0001, u32::MAX] {
+        assert_eq!(
+            refuse_field(61, &length.to_be_bytes()),
+            SignatureTooLarge { index: 0 }
+        );
+    }
+    for got in [0u32, 65, 65_536] {
+        assert_eq!(
+            refuse_field(61, &got.to_be_bytes()),
+            SignatureLength {
+                index: 0,
+                expected: 64,
+                got: usize::try_from(got).unwrap(),
+            }
+        );
+    }
+}
+
+impl Case {
+    fn label(&self) -> &[u8] {
+        self.policy.context().as_str().as_bytes()
+    }
+
+    fn signatures(&self) -> Vec<Vec<u8>> {
+        stand_ins(self.label(), &self.entries, &self.payload)
+    }
+
+    fn raw(&self, signatures: &[Vec<u8>]) -> Vec<u8> {
+        raw_envelope(
+            self.label(),
+            &self.entries,
+            &self.payload,
+            &raw_pairs(signatures),
+        )
+    }
+
+    fn required_index(&self, i: usize) -> Option<usize> {
+        self.policy
+            .required()
+            .iter()
+            .position(|s| *s == signer(&self.entries[i]))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    Strip(usize),
+    Swap(usize, usize),
+    Duplicate(usize),
+    Reorder(usize),
+}
+
+// Pick from the legal edits directly. Even a one-signer case has an edit.
+fn edits() -> impl Strategy<Value = (Case, Edit)> {
+    cases().prop_flat_map(|case| {
+        let n = case.entries.len();
+        let mut choices = Vec::new();
+        for i in 0..n {
+            choices.push(Edit::Duplicate(i));
+            if n >= 2 {
+                choices.push(Edit::Strip(i));
+            }
+            if i + 1 < n {
+                choices.push(Edit::Reorder(i));
+            }
+            for j in i + 1..n {
+                choices.push(Edit::Swap(i, j));
+            }
+        }
+        (Just(case), prop::sample::select(choices))
+    })
+}
+
+fn edited_envelope(case: &Case, edit: Edit) -> (Vec<u8>, Option<VerifyError>) {
+    use VerifyError::*;
+    let mut entries = case.entries.clone();
+    let mut signatures = case.signatures();
+    let expected = match edit {
+        Edit::Strip(i) => {
+            entries.remove(i);
+            signatures.remove(i);
+            Some(match case.required_index(i) {
+                Some(required) => MissingRequired { required },
+                None => BadSignature { required: 0 },
+            })
+        }
+        Edit::Swap(i, j) => {
+            // i < j, so a length mismatch must be noticed first at i.
+            let expected = signatures[i].len();
+            signatures.swap(i, j);
+            let got = signatures[i].len();
+            if expected != got {
+                Some(SignatureLength {
+                    index: i,
+                    expected,
+                    got,
+                })
+            } else {
+                case.required_index(i)
+                    .or_else(|| case.required_index(j))
+                    .map(|required| BadSignature { required })
+            }
+        }
+        Edit::Duplicate(i) => {
+            entries.insert(i + 1, entries[i]);
+            signatures.insert(i + 1, signatures[i].clone());
+            Some(DuplicateSigner { index: i + 1 })
+        }
+        Edit::Reorder(i) => {
+            entries.swap(i, i + 1);
+            signatures.swap(i, i + 1);
+            Some(SignersNotSorted { index: i + 1 })
+        }
+    };
+    let bytes = raw_envelope(
+        case.label(),
+        &entries,
+        &case.payload,
+        &raw_pairs(&signatures),
+    );
+    (bytes, expected)
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn prop_round_trip(case in cases()) {
+        let signers: Vec<_> = case.entries.iter().map(signer).collect();
+        let writer = Unsigned::new(case.policy.context(), &signers, &case.payload).unwrap();
+        let prefix = writer.signed_bytes().to_vec();
+        let signatures = case.signatures();
+        let pairs: Vec<_> = signers.iter().copied().zip(signatures.iter().map(Vec::as_slice)).collect();
+        let bytes = writer.finish(&pairs).unwrap();
+        let verified = checked_verify(&case.policy, &bytes, honest).unwrap();
+        prop_assert!(verified.payload() == case.payload, "payload");
+        prop_assert!(verified.signed_bytes() == prefix, "signed bytes");
+        prop_assert_eq!(verified.unchecked_signers(), signers.len() - case.policy.required().len());
+    }
+
+    #[test]
+    fn prop_any_change_to_the_signed_bytes_is_refused(
+        case in cases(), offset in any::<Index>(), xor in 1..=u8::MAX,
+    ) {
+        let mut bytes = case.raw(&case.signatures());
+        let prefix_len = case.raw(&[]).len();
+        bytes[offset.index(prefix_len)] ^= xor;
+        prop_assert!(checked_verify(&case.policy, &bytes, honest).is_err());
+    }
+
+    #[test]
+    fn prop_signature_bytes_are_checked_only_for_required_signers(
+        case in cases(), which in any::<Index>(), offset in any::<Index>(), xor in 1..=u8::MAX,
+    ) {
+        let mut signatures = case.signatures();
+        let i = which.index(signatures.len());
+        let byte = offset.index(signatures[i].len());
+        signatures[i][byte] ^= xor;
+        let bytes = case.raw(&signatures);
+        let result = checked_verify(&case.policy, &bytes, honest);
+        if let Some(required) = case.required_index(i) {
+            prop_assert_eq!(result.unwrap_err(), VerifyError::BadSignature { required });
+        } else {
+            prop_assert!(result.unwrap().payload() == case.payload, "unchecked signature");
+        }
+    }
+
+    #[test]
+    fn prop_stripped_swapped_duplicated_reordered_are_refused((case, edit) in edits()) {
+        let (bytes, expected) = edited_envelope(&case, edit);
+        let mut calls = 0;
+        let result = checked_verify(&case.policy, &bytes, |s, signed, sig| {
+            calls += 1;
+            honest(s, signed, sig)
+        });
+        let expected_calls = match expected {
+            Some(VerifyError::BadSignature { required }) => required + 1,
+            None => case.policy.required().len(),
+            _ => 0,
+        };
+        prop_assert_eq!(calls, expected_calls);
+        prop_assert_eq!(result.err(), expected);
+    }
+
+    #[test]
+    fn prop_downgrades_are_refused(
+        case in cases(), which in any::<Index>(), version in prop_oneof![Just(0u8), 2..=u8::MAX],
+    ) {
+        let required = which.index(case.policy.required().len());
+        let old = case.policy.required()[required];
+        let key = *old.key().as_bytes();
+        let mut entries = case.entries.clone();
+        let replacement = [0x0101, 0x0201, 0x0301, 0x1001, 0x1002, 0x1003]
+            .into_iter().find(|&id| !entries.contains(&(id, key))).unwrap();
+        let index = entries.binary_search(&(old.algorithm().id(), key)).unwrap();
+        entries[index] = (replacement, key);
+        entries.sort_unstable();
+        let signatures = stand_ins(case.label(), &entries, &case.payload);
+        let changed = raw_envelope(case.label(), &entries, &case.payload, &raw_pairs(&signatures));
+        let mut wrong_version = case.raw(&case.signatures());
+        wrong_version[8] = version;
+        for (bytes, expected) in [
+            (changed, VerifyError::MissingRequired { required }),
+            (wrong_version, VerifyError::UnsupportedVersion(version)),
+        ] {
+            let mut calls = 0;
+            let result = checked_verify(&case.policy, &bytes, |s, signed, sig| {
+                calls += 1;
+                honest(s, signed, sig)
+            });
+            prop_assert_eq!(result.unwrap_err(), expected);
+            prop_assert_eq!(calls, 0);
+        }
+    }
+
+    #[test]
+    fn prop_arbitrary_bytes_never_verify(
+        bytes in prop::collection::vec(any::<u8>(), 0..=300),
+        tail in prop::collection::vec(any::<u8>(), 0..=300),
+    ) {
+        // No generated input can fit B's signature, even with a permissive checker.
+        let pinned = policy(&[B]);
+        let mut headed = MAGIC.to_vec();
+        headed.push(1);
+        headed.extend(tail);
+        for input in [bytes, headed] {
+            refusal_before_check(&pinned, &input);
+        }
+    }
+}
+
+#[test]
+fn every_byte_of_v2s_signed_part_is_covered() {
+    let pinned = policy(&[A, B]);
+    let expected = v2();
+    let check = vector_checker(&expected[..96]);
+    let mut bytes = raw_v2();
+    assert!(bytes == expected);
+    for offset in 0..96 {
+        for xor in 1..=u8::MAX {
+            bytes[offset] ^= xor;
+            assert!(
+                checked_verify(&pinned, &bytes, &check).is_err(),
+                "offset {offset}, xor {xor}"
+            );
+            bytes[offset] ^= xor;
+        }
+    }
+}
+
+#[test]
+fn largest_envelope_round_trips() {
+    use Algorithm::*;
+    let algorithms = [
+        SlhDsa256fSha2,
+        SlhDsa256fShake,
+        SlhDsa192fSha2,
+        SlhDsa192fShake,
+        SlhDsa256sSha2,
+        SlhDsa256sShake,
+        SlhDsa128fSha2,
+        SlhDsa128fShake,
+    ];
+    let signers: Vec<_> = algorithms
+        .into_iter()
+        .zip(1..=8)
+        .map(|(a, byte)| Signer::new(a, KeyId::new([byte; 32])))
+        .collect();
+    let context = Context::new(&"a".repeat(64)).unwrap();
+    let pinned = Policy::new(context, &signers).unwrap();
+    let payload = vec![0x5a; MAX_PAYLOAD_BYTES];
+    let writer = Unsigned::new(pinned.context(), &signers, &payload).unwrap();
+    assert_eq!(writer.signed_bytes().len(), 1_048_927);
+    let signatures: Vec<_> = pinned
+        .required()
+        .iter()
+        .map(|s| vec![s.key().as_bytes()[0]; s.algorithm().signature_len()])
+        .collect();
+    let pairs: Vec<_> = pinned
+        .required()
+        .iter()
+        .copied()
+        .zip(signatures.iter().map(Vec::as_slice))
+        .collect();
+    let bytes = writer.finish(&pairs).unwrap();
+    assert_eq!(bytes.len(), 1_313_759);
+    let mut calls = 0;
+    let verified = checked_verify(&pinned, &bytes, |s, signed, sig| {
+        calls += 1;
+        if signed.len() == 1_048_927
+            && sig.len() == s.algorithm().signature_len()
+            && sig.iter().all(|&byte| byte == s.key().as_bytes()[0])
+        {
+            Valid
+        } else {
+            Invalid
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 8);
+    assert!(verified.payload() == payload);
+    assert_eq!(verified.signed_bytes().len(), 1_048_927);
+    assert_eq!(verified.unchecked_signers(), 0);
+
+    let entries: Vec<_> = pinned
+        .required()
+        .iter()
+        .map(|s| (s.algorithm().id(), *s.key().as_bytes()))
+        .collect();
+    let mut trailing = raw_envelope(
+        pinned.context().as_str().as_bytes(),
+        &entries,
+        &payload,
+        &raw_pairs(&signatures),
+    );
+    assert!(trailing == bytes);
+    trailing.push(0);
+    assert_eq!(
+        refusal_before_check(&pinned, &trailing),
+        VerifyError::TrailingBytes
+    );
+}
+
+#[test]
+fn errors_carry_numbers_only() {
+    use BuildError::*;
+    for error in [
+        ContextEmpty,
+        ContextTooLong,
+        ContextCharacter,
+        NoSigners,
+        TooManySigners(9),
+        DuplicateSigner,
+        EmptyPayload,
+        PayloadTooLarge,
+        UnexpectedSignature { index: 0 },
+        UnexpectedSignature { index: 1 },
+        MissingSignature { index: 0 },
+        MissingSignature { index: 1 },
+        SignatureLength {
+            index: 0,
+            expected: 64,
+            got: 0,
+        },
+        SignatureLength {
+            index: 0,
+            expected: 64,
+            got: 63,
+        },
+        SignatureLength {
+            index: 0,
+            expected: 64,
+            got: 65,
+        },
+    ] {
+        assert_message(&error);
+    }
+    // checked_verify also checks every value actually encountered in the tests.
+    for error in [
+        VerifyError::TooLarge,
+        VerifyError::Truncated,
+        VerifyError::BadMagic,
+        VerifyError::UnsupportedVersion(255),
+        VerifyError::BadContext,
+        VerifyError::WrongContext,
+        VerifyError::NoSigners,
+        VerifyError::TooManySigners(255),
+        VerifyError::UnknownAlgorithm(u16::MAX),
+        VerifyError::DuplicateSigner { index: 7 },
+        VerifyError::SignersNotSorted { index: 7 },
+        VerifyError::EmptyPayload,
+        VerifyError::PayloadTooLarge,
+        VerifyError::SignatureTooLarge { index: 7 },
+        VerifyError::SignatureLength {
+            index: 7,
+            expected: 49_856,
+            got: 65_536,
+        },
+        VerifyError::TrailingBytes,
+        VerifyError::MissingRequired { required: 7 },
+        VerifyError::BadSignature { required: 7 },
+        VerifyError::CannotCheck { required: 7 },
+    ] {
+        assert_message(&error);
+    }
+
+    let pinned = policy(&[A]);
+    let other = Context::new("zz-canary/v9").unwrap();
+    let writer = Unsigned::new(&other, &[A], b"hi").unwrap();
+    let signature = stand_in(A, writer.signed_bytes());
+    let bytes = writer.finish(&[(A, &signature)]).unwrap();
+    let error = refusal_before_check(&pinned, &bytes);
+    assert_eq!(error, VerifyError::WrongContext);
+    assert!(!error.to_string().contains("canary"));
+    assert!(!format!("{error:?}").contains("canary"));
+
+    let writer = Unsigned::new(pinned.context(), &[A], b"zz-canary").unwrap();
+    let unsigned_debug = format!("{writer:?}");
+    let signature = stand_in(A, writer.signed_bytes());
+    let bytes = writer.finish(&[(A, &signature)]).unwrap();
+    let verified = checked_verify(&pinned, &bytes, honest).unwrap();
+    for debug in [unsigned_debug, format!("{verified:?}")] {
+        for needle in ["canary", "63616e617279", "99, 97, 110, 97, 114, 121"] {
+            assert!(!debug.contains(needle));
+        }
     }
 }

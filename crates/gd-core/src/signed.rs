@@ -36,13 +36,14 @@
 //!
 //! The signature bytes themselves are outside the signed prefix. Extra
 //! signers must be well formed but their signatures are unchecked. Use
-//! [`signed_bytes()`](Unsigned::signed_bytes) to identify the envelope.
+//! [`Verified::signed_bytes`] to identify the envelope.
 //! Never use a hash of the whole file for this, since changing an unchecked
 //! signature would change the hash.
 //!
-//! This writer handles no secrets and performs no cryptography. The
-//! post-quantum entries are identifiers only. Nothing in Guard Dog can make
-//! or check those signatures yet. Nothing here has been audited.
+//! This module handles no secrets. The caller supplies the cryptographic
+//! check to [`verify`]. The post-quantum entries are identifiers only.
+//! Nothing in Guard Dog can make or check those signatures yet.
+//! Nothing here has been audited.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -230,13 +231,13 @@ impl Context {
     /// Accept 1 to 64 lowercase ASCII letters or digits, also allowing
     /// dots, slashes and hyphens after the first byte.
     pub fn new(label: &str) -> Result<Self, BuildError> {
-        let mut bytes = label.bytes();
-        let first = bytes.next().ok_or(BuildError::ContextEmpty)?;
+        if label.is_empty() {
+            return Err(BuildError::ContextEmpty);
+        }
         if label.len() > MAX_CONTEXT_BYTES {
             return Err(BuildError::ContextTooLong);
         }
-        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        if !plain(first) || !bytes.all(|b| plain(b) || matches!(b, b'.' | b'/' | b'-')) {
+        if !valid_label(label.as_bytes()) {
             return Err(BuildError::ContextCharacter);
         }
         Ok(Self(label.to_owned()))
@@ -246,6 +247,14 @@ impl Context {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+// Both callers check the length first. Check the wire bytes directly so
+// verification never allocates a string from an untrusted length.
+fn valid_label(label: &[u8]) -> bool {
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let mut bytes = label.iter().copied();
+    bytes.next().is_some_and(plain) && bytes.all(|b| plain(b) || matches!(b, b'.' | b'/' | b'-'))
 }
 
 // Check the size before copying or sorting a caller's list.
@@ -463,4 +472,309 @@ impl Unsigned {
         }
         Ok(self.signed)
     }
+}
+
+/// The caller's result for one required signature.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureCheck {
+    /// The signature verified with the pinned public key.
+    Valid,
+    /// The signature failed verification.
+    Invalid,
+    /// This build cannot check the required algorithm.
+    Unsupported,
+}
+
+/// The first reason an envelope failed verification. Signer indices count
+/// from zero in the envelope. Required indices count from zero in the policy.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The envelope exceeds the total size limit.
+    TooLarge,
+    /// A field ended before all its bytes were present.
+    Truncated,
+    /// The first eight bytes are wrong.
+    BadMagic,
+    /// The format version is unknown.
+    UnsupportedVersion(u8),
+    /// The context length or characters are invalid.
+    BadContext,
+    /// A well-formed context differs from the pinned one.
+    WrongContext,
+    /// The envelope lists no signers.
+    NoSigners,
+    /// The envelope claims more signers than the limit.
+    TooManySigners(usize),
+    /// The algorithm id is unknown, even for an extra signer.
+    UnknownAlgorithm(u16),
+    /// A signer repeats the preceding entry.
+    DuplicateSigner {
+        /// Position of the repeated entry.
+        index: usize,
+    },
+    /// A signer sorts before its predecessor.
+    SignersNotSorted {
+        /// Position of the out-of-order entry.
+        index: usize,
+    },
+    /// The payload has no bytes.
+    EmptyPayload,
+    /// The payload exceeds the size limit.
+    PayloadTooLarge,
+    /// The signature exceeds the size limit for any algorithm.
+    SignatureTooLarge {
+        /// Position in the envelope.
+        index: usize,
+    },
+    /// The claimed signature length differs from the algorithm's exact size.
+    SignatureLength {
+        /// Position in the envelope.
+        index: usize,
+        /// Required length in bytes.
+        expected: usize,
+        /// Claimed length in bytes.
+        got: usize,
+    },
+    /// Bytes remain after the last signature.
+    TrailingBytes,
+    /// A pinned algorithm and key id pair is absent.
+    MissingRequired {
+        /// Position in the policy.
+        required: usize,
+    },
+    /// A required signature failed verification.
+    BadSignature {
+        /// Position in the policy.
+        required: usize,
+    },
+    /// The checker does not support a required algorithm.
+    CannotCheck {
+        /// Position in the policy.
+        required: usize,
+    },
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "The envelope exceeds {MAX_ENVELOPE_BYTES} bytes."),
+            Self::Truncated => f.write_str("The envelope ends before a field is complete."),
+            Self::BadMagic => f.write_str("The envelope has the wrong header."),
+            Self::UnsupportedVersion(v) => write!(f, "Envelope version {v} is unsupported."),
+            Self::BadContext => f.write_str("The envelope has an invalid context label."),
+            Self::WrongContext => {
+                f.write_str("The context differs from the one required by the policy.")
+            }
+            Self::NoSigners => f.write_str("The envelope lists no signers."),
+            Self::TooManySigners(n) => write!(
+                f,
+                "The envelope lists {n} signers and the limit is {MAX_SIGNERS}."
+            ),
+            Self::UnknownAlgorithm(id) => write!(f, "Algorithm id {id} is unknown."),
+            Self::DuplicateSigner { index } => {
+                write!(f, "Signer {index} repeats the preceding signer.")
+            }
+            Self::SignersNotSorted { index } => write!(f, "Signer {index} is out of order."),
+            Self::EmptyPayload => f.write_str("The payload is empty."),
+            Self::PayloadTooLarge => write!(f, "The payload exceeds {MAX_PAYLOAD_BYTES} bytes."),
+            Self::SignatureTooLarge { index } => {
+                write!(f, "Signature {index} exceeds {MAX_SIGNATURE_BYTES} bytes.")
+            }
+            Self::SignatureLength {
+                index,
+                expected,
+                got,
+            } => write!(
+                f,
+                "Signature {index} requires {expected} bytes but claims {got}."
+            ),
+            Self::TrailingBytes => {
+                f.write_str("The envelope contains bytes after the last signature.")
+            }
+            Self::MissingRequired { required } => {
+                write!(f, "Required signer {required} is missing.")
+            }
+            Self::BadSignature { required } => write!(
+                f,
+                "The signature for required signer {required} is invalid."
+            ),
+            Self::CannotCheck { required } => write!(
+                f,
+                "This build cannot check the signature for required signer {required}."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// An envelope accepted by every check the policy requires.
+#[derive(Clone, Copy)]
+pub struct Verified<'a> {
+    signed: &'a [u8],
+    payload: &'a [u8],
+    unchecked: usize,
+}
+
+impl fmt::Debug for Verified<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verified")
+            .field("signed_bytes", &self.signed.len())
+            .field("payload_bytes", &self.payload.len())
+            .field("unchecked_signers", &self.unchecked)
+            .finish()
+    }
+}
+
+impl<'a> Verified<'a> {
+    /// The opaque payload. Its format must check freshness if needed.
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    /// The exact prefix that every required signature covered.
+    pub fn signed_bytes(&self) -> &'a [u8] {
+        self.signed
+    }
+
+    /// Number of extra signers whose signatures were never checked.
+    pub fn unchecked_signers(&self) -> usize {
+        self.unchecked
+    }
+}
+
+fn field<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], VerifyError> {
+    let (bytes, rest) = input.split_first_chunk().ok_or(VerifyError::Truncated)?;
+    *input = rest;
+    Ok(*bytes)
+}
+
+fn length(input: &mut &[u8], limit: usize, too_large: VerifyError) -> Result<usize, VerifyError> {
+    let claimed = u32::from_be_bytes(field(input)?);
+    usize::try_from(claimed)
+        .ok()
+        .filter(|&n| n <= limit)
+        .ok_or(too_large)
+}
+
+/// Verify a received envelope against an independently pinned policy.
+///
+/// The checker receives a signer from the policy, the original signed prefix
+/// and that signer's signature. Use the public key pinned for that signer.
+/// All fields and all required signers are checked for presence before the
+/// first call. Calls follow policy order and stop at the first failure.
+/// Extra signers must be well formed but their signatures are never checked.
+pub fn verify<'a, F>(
+    policy: &Policy,
+    envelope: &'a [u8],
+    mut check: F,
+) -> Result<Verified<'a>, VerifyError>
+where
+    F: FnMut(Signer, &[u8], &[u8]) -> SignatureCheck,
+{
+    use VerifyError::*;
+
+    if envelope.len() > MAX_ENVELOPE_BYTES {
+        return Err(TooLarge);
+    }
+    let mut input = envelope;
+    if field::<8>(&mut input)? != MAGIC {
+        return Err(BadMagic);
+    }
+    let [version] = field(&mut input)?;
+    if version != FORMAT_VERSION {
+        return Err(UnsupportedVersion(version));
+    }
+    let [context_len] = field(&mut input)?;
+    let context_len = usize::from(context_len);
+    if !(1..=MAX_CONTEXT_BYTES).contains(&context_len) {
+        return Err(BadContext);
+    }
+    let label = input.split_off(..context_len).ok_or(Truncated)?;
+    if !valid_label(label) {
+        return Err(BadContext);
+    }
+    if label != policy.context().as_str().as_bytes() {
+        return Err(WrongContext);
+    }
+
+    let [count] = field(&mut input)?;
+    let count = usize::from(count);
+    if count == 0 {
+        return Err(NoSigners);
+    }
+    let mut entries = [None; MAX_SIGNERS];
+    let entries = entries.get_mut(..count).ok_or(TooManySigners(count))?;
+    let mut previous = None;
+    for (index, entry) in entries.iter_mut().enumerate() {
+        // Read the whole pair before interpreting even the algorithm id.
+        let id = u16::from_be_bytes(field(&mut input)?);
+        let key = KeyId::new(field(&mut input)?);
+        let algorithm = Algorithm::from_id(id).ok_or(UnknownAlgorithm(id))?;
+        let signer = Signer::new(algorithm, key);
+        if let Some(prev) = previous {
+            match signer.cmp(&prev) {
+                Ordering::Equal => return Err(DuplicateSigner { index }),
+                Ordering::Less => return Err(SignersNotSorted { index }),
+                Ordering::Greater => {}
+            }
+        }
+        previous = Some(signer);
+        *entry = Some((signer, &[][..]));
+    }
+
+    let payload_len = length(&mut input, MAX_PAYLOAD_BYTES, PayloadTooLarge)?;
+    if payload_len == 0 {
+        return Err(EmptyPayload);
+    }
+    let payload = input.split_off(..payload_len).ok_or(Truncated)?;
+    // input is always a suffix of the received envelope.
+    let signed = envelope
+        .get(..envelope.len() - input.len())
+        .ok_or(Truncated)?;
+
+    for (index, (signer, signature)) in entries.iter_mut().flatten().enumerate() {
+        let got = length(&mut input, MAX_SIGNATURE_BYTES, SignatureTooLarge { index })?;
+        let expected = signer.algorithm().signature_len();
+        if got != expected {
+            return Err(SignatureLength {
+                index,
+                expected,
+                got,
+            });
+        }
+        *signature = input.split_off(..got).ok_or(Truncated)?;
+    }
+    if !input.is_empty() {
+        return Err(TrailingBytes);
+    }
+
+    // Both lists are strictly increasing. Walk the envelope list once,
+    // resolving every pin before any cryptographic work begins.
+    let mut listed = entries.iter().flatten();
+    let mut checks = [None; MAX_SIGNERS];
+    for (required, &pinned) in policy.required().iter().enumerate() {
+        let (_, signature) = listed
+            .find(|(signer, _)| *signer == pinned)
+            .ok_or(MissingRequired { required })?;
+        let slot = checks
+            .get_mut(required)
+            .ok_or(MissingRequired { required })?;
+        *slot = Some((pinned, *signature));
+    }
+    for (required, (pinned, signature)) in checks.into_iter().flatten().enumerate() {
+        match check(pinned, signed, signature) {
+            SignatureCheck::Valid => {}
+            SignatureCheck::Invalid => return Err(BadSignature { required }),
+            SignatureCheck::Unsupported => return Err(CannotCheck { required }),
+        }
+    }
+
+    Ok(Verified {
+        signed,
+        payload,
+        unchecked: count - policy.required().len(),
+    })
 }
