@@ -22,13 +22,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use common::*;
 use gd_advisories::{
     AnswerSubject, Combined, ConditionName, ConditionScope, DecidingFact, EntryOutcome,
-    HISTORY_BOUND, HistoryGate, Intake, NewRecord, PairVerdict, PairVersion, Products, Record,
-    Setup, SubjectVerdict, Tri, Verdict, WITHHELD_BY_VENDOR, condition_setting,
-    evaluate_conditions, history_gate, match_pair, pair_version, setting_key, verdicts, withheld,
+    HISTORY_BOUND, HistoryGate, Intake, NewRecord, PairVerdict, PairVersion, PresenceGap,
+    ProductKind, Products, Record, Setup, SubjectVerdict, Tri, Verdict, WITHHELD_BY_VENDOR,
+    condition_setting, evaluate_conditions, history_gate, match_pair, pair_version, setting_key,
+    verdicts, withheld,
 };
 use gd_core::{
-    Claim, Fact, Method, Observed, SensorId, ServiceState, SettingId, SettingValue,
-    Source as FactSource, Subject, UnknownReason as FactUnknown,
+    Backend, Chain, Claim, Fact, Method, Observed, RunsAs, SensorId, ServiceState, SettingId,
+    SettingValue, Source as FactSource, Subject, UnknownReason as FactUnknown,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -1279,7 +1280,7 @@ fn judged() -> Vec<Judged> {
         }
         out.push(Judged {
             name: v.title(),
-            id: v.base,
+            id: v.id,
             facts: v.setup().facts().to_vec(),
             records: v.records(),
             products: v.products,
@@ -1507,6 +1508,8 @@ const CONSISTENCY_EXCEPTIONS: [(&str, &str); 4] = [
 fn condition_variants_pin_their_verdicts() {
     let all = condition_variants();
     let names: BTreeSet<&str> = all.iter().map(CondVariant::short).collect();
+    assert_eq!(names.len(), 40);
+    assert_eq!(all.len(), 43);
     assert_eq!(names.len(), CONDITION_VARIANTS);
     let mut failures = Vec::new();
     for v in &all {
@@ -1534,6 +1537,37 @@ fn condition_variants_pin_their_verdicts() {
         [&produced[..], &produced[unpinned..=unpinned]].concat(),
     ] {
         assert!(!check_pins_on(cv3, &broken).is_empty());
+    }
+}
+
+/// Silence on an identified service keeps its instance. An unidentified
+/// shared endpoint leaves only a product answer for LND.
+#[test]
+fn live_condition_variants() {
+    let all = condition_variants();
+    for (name, id) in [
+        ("CV16 ls-old-lnd-silent", LS_OLD),
+        ("CV16b ls-old-shared-port", LS_SHARED),
+    ] {
+        let v = all
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(v.base, LS_OLD);
+        check_live_observations(id, &v.setup(), &v.products, id == LS_OLD);
+        let mut pinned = LND_ALL.to_vec();
+        if id == LS_SHARED {
+            pinned.push(ALBY);
+        }
+        assert_eq!(v.pins.len(), pinned.len());
+        for advisory in pinned {
+            assert!(
+                v.pins
+                    .iter()
+                    .any(|p| p.advisory == advisory && p.result == POSSIBLY),
+                "{name} x {advisory}: missing pin"
+            );
+        }
     }
 }
 
@@ -2299,7 +2333,7 @@ fn curation_copies() -> Vec<CurationCopy> {
 }
 
 /// The setups `missing_curation_never_clears` runs on: both bases, every
-/// condition variant form and `cln-image-only` (the live-shaped setups are M8a2's).
+/// condition variant form and `cln-image-only`.
 fn curation_setups() -> Vec<(String, Setup, Products)> {
     let products = judge_b_products();
     let mut out: Vec<(String, Setup, Products)> = [OLD, REGTEST]
@@ -2665,6 +2699,7 @@ fn lab_regtest_form(name: &'static str, facts: Vec<Fact>, pins: Vec<VerdictPin>)
     CondVariant {
         name,
         form: "",
+        id: REGTEST,
         base: REGTEST,
         facts,
         products: judge_b_products(),
@@ -3306,7 +3341,6 @@ type LiveRow = (
 /// two recorded lab manifests and the 23 corpus records. Only the service
 /// replies, Core's chain and complete searches for other services count.
 /// The tables share a row only where the observations give the same reason.
-#[expect(dead_code, reason = "The live-shaped judge lands after its answer key")]
 const LIVE_EXPECTATIONS: [(&str, [LiveRow; ALL_IDS.len()]); 3] = {
     const CORE_REPLY: &str = "Guard Dog read Bitcoin Core's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
     const MINT_REPLY: &str = "Guard Dog read Cashu Nutshell's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
@@ -3568,6 +3602,152 @@ const LIVE_EXPECTATIONS: [(&str, [LiveRow; ALL_IDS.len()]); 3] = {
         ("ls-old-shared-port", SHARED_ROWS),
     ]
 };
+
+/// A change of sensor or a stray owner statement can leave the verdicts
+/// unchanged. Check the observations separately, including the scan boundary.
+fn check_live_observations(
+    id: &str,
+    setup: &Setup,
+    products: &Products,
+    silent_lnd: bool,
+) -> Backend {
+    assert_eq!(setup.id(), &setup_id(id));
+    let reviewed = reviewed_products();
+    assert!(products.iter().eq(reviewed.iter()), "{id}: catalog");
+    let facts = setup.facts();
+    let chain = facts
+        .iter()
+        .find(|f| {
+            f.subject == svc("bitcoin-core")
+                && matches!(f.claim, Claim::Chain(Observed::Seen(Chain::Regtest)))
+        })
+        .expect("Core's own regtest chain");
+    assert_eq!(chain.source.sensor, SensorId::BitcoindRpc);
+    assert!(matches!(chain.source.backend, Backend::Live { .. }));
+
+    // Exactly one fact per catalog service (the probe replaces LND),
+    // plus the chain. No host metadata, settings or other observations.
+    let services: Vec<_> = reviewed
+        .iter()
+        .filter(|p| p.kind == ProductKind::Service)
+        .collect();
+    assert_eq!(facts.len(), services.len() + 1, "{id}");
+    for p in services {
+        let name = p.id.as_str();
+        if id == LS_SHARED && name == "lnd" {
+            assert!(!facts.iter().any(|f| on_instance(f, "lnd", "")));
+            let probe = facts
+                .iter()
+                .find(|f| f.subject == Subject::Host)
+                .expect("shared port probe");
+            assert_eq!(probe.source.sensor, SensorId::EndpointProbe);
+            assert_eq!(probe.source.backend, chain.source.backend);
+            let Claim::Unrecognized {
+                runs_as: RunsAs::Endpoint { port: 8080, .. },
+                candidates,
+                version_label: None,
+                source_label: None,
+            } = &probe.claim
+            else {
+                panic!("{id}: expected an unidentified reply on port 8080");
+            };
+            assert_eq!(candidates, &[cid("alby-hub"), cid("lnd")]);
+            continue;
+        }
+        let f = facts
+            .iter()
+            .find(|f| on_instance(f, name, "") && matches!(f.claim, Claim::Service { .. }))
+            .unwrap_or_else(|| panic!("{id}: missing service fact for {name}"));
+        let (sensor, current, old) = match name {
+            "bitcoin-core" => (SensorId::BitcoindRpc, "32.1", "28.1"),
+            "lnd" => (SensorId::LndRest, "0.21.6-beta", "0.18.4-beta"),
+            "core-lightning" => (SensorId::ClnRest, "26.06.9", "25.12.1"),
+            "nutshell" => (SensorId::Nut06, "0.21.0", "0.17.0"),
+            "strfry" => (SensorId::Nip11, "1.1.2-148-g4cd3cf6", "1.1.2-148-g4cd3cf6"),
+            _ => {
+                assert_eq!(f.source, lab_src(id));
+                assert!(is_absence(f, name), "{id}: {name} absence");
+                continue;
+            }
+        };
+        assert_eq!(f.source.sensor, sensor, "{id}: {name}");
+        assert_eq!(f.source.backend, chain.source.backend, "{id}: {name}");
+        let Claim::Service {
+            state,
+            version,
+            runs_as: RunsAs::Endpoint { .. },
+            method: Method::ServiceReply,
+        } = &f.claim
+        else {
+            panic!("{id}: expected an endpoint reading for {name}");
+        };
+        if silent_lnd && name == "lnd" {
+            assert!(matches!(state, Observed::Unknown(u) if u.reason == FactUnknown::NoReply));
+            assert!(matches!(version, Observed::Unknown(u) if u.reason == FactUnknown::NoReply));
+        } else {
+            let want = if id == LS_REGTEST { current } else { old };
+            assert!(
+                matches!(state, Observed::Seen(ServiceState::Running)),
+                "{id}: {name} state"
+            );
+            assert!(
+                matches!(version, Observed::Seen(v) if v.as_str() == want),
+                "{id}: {name} version"
+            );
+        }
+    }
+    chain.source.backend.clone()
+}
+
+#[test]
+fn live_shaped_observations() {
+    let mut scans = BTreeSet::new();
+    for (id, setup, products) in live_shaped() {
+        let scan = check_live_observations(id, &setup, &products, false);
+        assert!(scans.insert(scan), "{id}: reused another scan");
+    }
+}
+
+#[test]
+fn live_shaped_matches_expectations() {
+    let records = corpus();
+    for ((id, setup, products), (expected_id, rows)) in
+        live_shaped().into_iter().zip(LIVE_EXPECTATIONS)
+    {
+        assert_eq!(id, expected_id);
+        let pairs = verdicts(&setup, &products, &records);
+        assert_eq!(pairs.len(), rows.len(), "{id}");
+        for ((advisory, subjects, result, questions), pair) in rows.into_iter().zip(&pairs) {
+            let at = format!("{id} x {advisory}");
+            assert!(pair.advisory().as_str() == advisory, "{at}: advisory order");
+            assert_eq!(pair.result().label(), result, "{at}");
+            // Name the failing row without printing any unexpected text.
+            assert!(pair.questions() == questions, "{at}: pair questions");
+            assert_eq!(pair.subjects().len(), subjects.len(), "{at}");
+            for (&(subject, want), got) in subjects.iter().zip(pair.subjects()) {
+                assert!(
+                    subject_label(got.subject()) == subject,
+                    "{at}: expected {subject}"
+                );
+                assert_eq!(got.combined().result().label(), want, "{at}: {subject}");
+                let asked = if want == POSSIBLY { questions } else { &[] };
+                assert!(got.questions() == asked, "{at}: {subject} questions");
+                if id == LS_SHARED
+                    && want == POSSIBLY
+                    && (LND_ALL.contains(&advisory) || advisory == ALBY)
+                {
+                    assert!(
+                        answers_for(pair, got.subject())
+                            == [EntryOutcome::PresenceUnknown(PresenceGap::Unidentified)],
+                        "{at}: {subject} must be unidentified"
+                    );
+                }
+            }
+            contract(pair);
+        }
+        println!("{id}: {} exact live-shaped pairs", pairs.len());
+    }
+}
 
 // ------------------------------------------------------------ the reference
 
