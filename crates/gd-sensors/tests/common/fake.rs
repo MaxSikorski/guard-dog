@@ -7,10 +7,8 @@ use rustls::{
     sign::CertifiedKey,
 };
 use std::{
-    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,42 +17,38 @@ use std::{
     time::Duration,
 };
 
-pub const RECORDINGS: &[(&str, &str, &str)] = &[
-    (
-        "bitcoind",
-        "getnetworkinfo",
-        include_str!("../../../../fixtures/lab-recorded/replies/bitcoind/getnetworkinfo.json"),
-    ),
-    (
-        "bitcoind",
-        "getblockchaininfo",
-        include_str!("../../../../fixtures/lab-recorded/replies/bitcoind/getblockchaininfo.json"),
-    ),
-    (
-        "cln",
-        "getinfo",
-        include_str!("../../../../fixtures/lab-recorded/replies/cln/getinfo.json"),
-    ),
-    (
-        "lnd",
-        "state",
-        include_str!("../../../../fixtures/lab-recorded/replies/lnd/state.json"),
-    ),
-    (
-        "lnd",
-        "versioner-version",
-        include_str!("../../../../fixtures/lab-recorded/replies/lnd/versioner-version.json"),
-    ),
-    (
-        "nutshell",
-        "info",
-        include_str!("../../../../fixtures/lab-recorded/replies/nutshell/info.json"),
-    ),
-    (
-        "strfry",
-        "nip11",
-        include_str!("../../../../fixtures/lab-recorded/replies/strfry/nip11.json"),
-    ),
+// Body and head are found from the same service and call names, so a row cannot pair a body with another call's head.
+macro_rules! recording {
+    ($service:literal, $call:literal) => {
+        (
+            $service,
+            $call,
+            include_str!(concat!(
+                "../../../../fixtures/lab-recorded/replies/",
+                $service,
+                "/",
+                $call,
+                ".json"
+            )),
+            include_str!(concat!(
+                "../../../../fixtures/lab-recorded/replies/",
+                $service,
+                "/",
+                $call,
+                ".head.toml"
+            )),
+        )
+    };
+}
+
+pub const RECORDINGS: &[(&str, &str, &str, &str)] = &[
+    recording!("bitcoind", "getnetworkinfo"),
+    recording!("bitcoind", "getblockchaininfo"),
+    recording!("cln", "getinfo"),
+    recording!("lnd", "state"),
+    recording!("lnd", "versioner-version"),
+    recording!("nutshell", "info"),
+    recording!("strfry", "nip11"),
 ];
 
 pub fn response(body: &str, media: &str) -> Vec<u8> {
@@ -65,30 +59,17 @@ pub fn response(body: &str, media: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn recorded_response(service: &str, call: &str) -> Vec<u8> {
-    let &(service, call, body) = RECORDINGS
+pub fn recorded_response(service: &str, call: &str) -> Vec<u8> {
+    let &(_, _, body, head) = RECORDINGS
         .iter()
-        .find(|(s, c, _)| *s == service && *c == call)
-        .unwrap();
-    let fixture_root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/lab-recorded/replies");
-    let sidecar = fixture_root.join(service).join(format!("{call}.head.toml"));
-    match fs::read_to_string(sidecar) {
-        Ok(head) => {
-            let (status, media) =
-                parse_recorded_head(&head).expect("invalid recording head fixture");
-            format!("HTTP/1.1 {status} Recorded\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let media = if service == "strfry" {
-                "application/nostr+json"
-            } else {
-                "application/json"
-            };
-            response(body, media)
-        }
-        Err(error) => panic!("could not read recording head fixture: {error}"),
-    }
+        .find(|(s, c, _, _)| *s == service && *c == call)
+        .expect("no such recording");
+    let (status, media) = parse_recorded_head(head).expect("invalid recording head fixture");
+    format!(
+        "HTTP/1.1 {status} Recorded\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 // The fixture format uses two plain TOML scalars: a status integer and a
@@ -318,6 +299,8 @@ impl FakeServer {
                     match listener.accept() {
                         Ok((mut tcp, _)) => {
                             connections.fetch_add(1, Ordering::Relaxed);
+                            // An accepted socket inherits the listener's non-blocking mode on macOS and the BSDs.
+                            tcp.set_nonblocking(false).unwrap();
                             if let Some(greeting) = greeting {
                                 tcp.set_write_timeout(Some(Duration::from_millis(500)))
                                     .unwrap();

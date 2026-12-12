@@ -18,6 +18,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `sensors_never_read_the_environment` | same | Sensor source has no environment lookups for proxies or other settings. |
 | `request_bytes_are_exact` | `crates/gd-sensors/tests/client.rs` | The fake receives the exact GET, Basic RPC and Rune POST wire bytes. |
 | `recording_head_reads_status_and_content_type` | same | A recording sidecar supplies the status and media type, and incomplete or ambiguous values are refused. |
+| `every_recording_carries_its_recorded_head` | same | Needs no socket. Each of the seven recordings is compiled in with its recorded head (a missing head file fails the build; nothing is defaulted), each head reads as 200 `application/json` (201 for clnrest `getinfo`), and the fake builds its reply from that head alone. |
 | `reads_recorded_replies` | same | All seven recorded replies come back from the loopback fake byte for byte, with the status and Content-Type the live lab sent (their recorded heads): clnrest's 201 Created, 200 for the rest, and `application/json` for all seven, strfry's NIP-11 included. |
 | `slow_server_times_out` | same | A peer dripping bytes cannot reset the absolute deadline. |
 | `silent_server_times_out` | same | A silent peer cannot outlast the call deadline. |
