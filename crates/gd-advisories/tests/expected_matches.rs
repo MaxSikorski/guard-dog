@@ -22,13 +22,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use common::*;
 use gd_advisories::{
     AnswerSubject, Combined, ConditionName, ConditionScope, DecidingFact, EntryOutcome,
-    HISTORY_BOUND, HistoryGate, Intake, NewRecord, PairVerdict, PairVersion, Products, Record,
-    Setup, SubjectVerdict, Tri, Verdict, WITHHELD_BY_VENDOR, condition_setting,
-    evaluate_conditions, history_gate, match_pair, pair_version, setting_key, verdicts, withheld,
+    HISTORY_BOUND, HistoryGate, Intake, NewRecord, PairVerdict, PairVersion, PresenceGap,
+    ProductKind, Products, Record, Setup, SubjectVerdict, Tri, Verdict, WITHHELD_BY_VENDOR,
+    condition_setting, evaluate_conditions, history_gate, match_pair, pair_version, setting_key,
+    verdicts, withheld,
 };
 use gd_core::{
-    Claim, Fact, Method, Observed, SensorId, ServiceState, SettingId, SettingValue,
-    Source as FactSource, Subject, UnknownReason as FactUnknown,
+    Backend, Chain, Claim, Fact, Method, Observed, RunsAs, SensorId, ServiceState, SettingId,
+    SettingValue, Source as FactSource, Subject, UnknownReason as FactUnknown,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -186,7 +187,10 @@ fn contract(v: &PairVerdict) {
         .filter(|s| s.combined().result() == Verdict::PossiblyAffected)
         .flat_map(|s| s.questions())
         .collect();
-    assert_eq!(v.questions().iter().collect::<BTreeSet<_>>(), asked, "{id}");
+    assert!(
+        v.questions().iter().collect::<BTreeSet<_>>() == asked,
+        "{id}: pair and subject questions differ"
+    );
     assert!(sorted_once(v.questions()), "{id}");
 }
 
@@ -671,7 +675,7 @@ fn clearances_name_what_they_rest_on() {
         (v.result(), v.condition()),
         (Verdict::PossiblyAffected, Tri::Unknown)
     );
-    assert_eq!(v.questions(), [PEERS.to_string()]);
+    assert!(v.questions() == [PEERS], "{C62859}: peers question");
     // ... and with the record unreadable (C22's case), step 4 raises the
     // condition clearance.
     let damaged = corpus_copy(C62859, |j| j["schema_version"] = json!("1.8.0"));
@@ -716,7 +720,10 @@ fn clearances_name_what_they_rest_on() {
     );
     assert_eq!(v.result(), Verdict::PossiblyAffected);
     assert!(v.cleared_by().is_empty());
-    assert_eq!(v.questions(), [INTERCEPTOR.to_string()]);
+    assert!(
+        v.questions() == [INTERCEPTOR],
+        "{TAPD}: interceptor question"
+    );
     for product in ["lightning-terminal", "tapd"] {
         let s = subject_of(&v, &AnswerSubject::Product(cid(product)));
         assert_eq!(s.combined().result(), Verdict::NotAffected);
@@ -1219,9 +1226,8 @@ impl Inputs {
 
 // ------------------------------------------------------------ the judged setups
 
-/// A setup the verdict judges run on: a base, one of R7's variants or a
-/// condition variant form, its facts in canonical order (indices are
-/// `FactRef` indices).
+/// A setup the verdict judges run on, with its own catalog and its facts in
+/// canonical order (indices are `FactRef` indices).
 struct Judged {
     name: String,
     id: &'static str,
@@ -1251,16 +1257,14 @@ fn short(name: &str) -> &str {
     name.split(' ').next().unwrap()
 }
 
-/// Both bases, R7's variants (G2b and LB included) and the condition variants.
+/// All four bases, R7's variants (G2b and LB included) and the condition variants.
 fn judged() -> Vec<Judged> {
-    let products = judge_b_products();
-    let mut out: Vec<Judged> = [OLD, REGTEST]
-        .into_iter()
-        .map(|id| Judged {
+    let mut out: Vec<Judged> = bases()
+        .map(|(id, s, products)| Judged {
             name: id.to_string(),
             id,
-            facts: setup(id, base_facts(id)).facts().to_vec(),
-            products: products.clone(),
+            facts: s.facts().to_vec(),
+            products,
             records: corpus(),
         })
         .collect();
@@ -1279,7 +1283,7 @@ fn judged() -> Vec<Judged> {
         }
         out.push(Judged {
             name: v.title(),
-            id: v.base,
+            id: v.id,
             facts: v.setup().facts().to_vec(),
             records: v.records(),
             products: v.products,
@@ -1507,6 +1511,7 @@ const CONSISTENCY_EXCEPTIONS: [(&str, &str); 4] = [
 fn condition_variants_pin_their_verdicts() {
     let all = condition_variants();
     let names: BTreeSet<&str> = all.iter().map(CondVariant::short).collect();
+    assert_eq!(all.len(), 43);
     assert_eq!(names.len(), CONDITION_VARIANTS);
     let mut failures = Vec::new();
     for v in &all {
@@ -1534,6 +1539,37 @@ fn condition_variants_pin_their_verdicts() {
         [&produced[..], &produced[unpinned..=unpinned]].concat(),
     ] {
         assert!(!check_pins_on(cv3, &broken).is_empty());
+    }
+}
+
+/// Silence on an identified service keeps its instance. An unidentified
+/// shared endpoint leaves only a product answer for LND.
+#[test]
+fn live_condition_variants() {
+    let all = condition_variants();
+    for (name, id) in [
+        ("CV16 ls-old-lnd-silent", LS_OLD),
+        ("CV16b ls-old-shared-port", LS_SHARED),
+    ] {
+        let v = all
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(v.base, LS_OLD);
+        check_live_observations(id, &v.setup(), &v.products, id == LS_OLD);
+        let mut pinned = LND_ALL.to_vec();
+        if id == LS_SHARED {
+            pinned.push(ALBY);
+        }
+        assert_eq!(v.pins.len(), pinned.len());
+        for advisory in pinned {
+            assert!(
+                v.pins
+                    .iter()
+                    .any(|p| p.advisory == advisory && p.result == POSSIBLY),
+                "{name} x {advisory}: missing pin"
+            );
+        }
     }
 }
 
@@ -1816,6 +1852,72 @@ fn coverage_witnesses_are_listed() {
         &dns,
     );
     assert_eq!(after.result(), Verdict::NotAffected);
+
+    // Check the actual observations, independently of the matcher's presence
+    // calculation. Even an open tapd pair has two cleared product subjects.
+    for (id, s, products) in live_shaped() {
+        for pair in verdicts(&s, &products, &corpus()) {
+            let mut witnesses = BTreeSet::new();
+            for subject in pair.subjects() {
+                if subject.combined().result() != Verdict::NotAffected {
+                    continue;
+                }
+                let at = format!(
+                    "{id} x {} {}",
+                    pair.advisory().as_str(),
+                    subject_label(subject.subject())
+                );
+                let facts = named(&s, subject.cleared_by());
+                let absent = |name| facts.iter().any(|f| is_absence(f, name));
+                let product = match subject.subject() {
+                    AnswerSubject::Instance(i) => {
+                        let name = i.catalog.as_str();
+                        assert!(
+                            facts.iter().any(|f| is_running(f, name)),
+                            "{at}: missing version witness"
+                        );
+                        name
+                    }
+                    AnswerSubject::Product(p) => {
+                        assert!(absent(p.as_str()), "{at}: missing absence");
+                        p.as_str()
+                    }
+                    _ => panic!("{at}: unexpected live clearance"),
+                };
+                // Lightning Terminal bundles both. Either search needs its absence.
+                let bundled = matches!(product, "lnd" | "tapd");
+                if bundled {
+                    assert!(
+                        absent("lightning-terminal"),
+                        "{at}: missing bundler absence"
+                    );
+                }
+                assert_eq!(facts.len(), 1 + usize::from(bundled), "{at}: extra witness");
+                witnesses.extend(subject.cleared_by().iter().map(DecidingFact::fact));
+            }
+            if pair.result() == Verdict::NotAffected {
+                assert!(
+                    pair.cleared_by()
+                        .iter()
+                        .map(DecidingFact::fact)
+                        .eq(witnesses),
+                    "{id} x {}: pair should list the union of subject witnesses once",
+                    pair.advisory().as_str()
+                );
+            }
+            // A Product has no bound instance (section 2.2). Each absence
+            // clears its own product by version. The pair needs both.
+            if pair.advisory().as_str() == FEDIMINT {
+                let facts = named(&s, pair.cleared_by());
+                for name in ["fedimintd", "gatewayd"] {
+                    assert!(
+                        facts.iter().any(|f| is_absence(f, name)),
+                        "{id} x {FEDIMINT}: missing {name} absence"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1921,7 +2023,7 @@ fn verdict_random_run(seed: Option<u64>) {
     let result = runner.run(&strategy, |(which, picks)| {
         let j = &judged[which];
         let after = j.with(random_loss(&j.facts, &picks));
-        cases.borrow_mut().insert(format!("{which}:{picks:?}"));
+        cases.borrow_mut().insert((j.name.as_str(), picks));
         let before = j.setup();
         let mut moved = false;
         for r in &open[which] {
@@ -1943,6 +2045,17 @@ fn verdict_random_run(seed: Option<u64>) {
     });
     if let Err(e) = result {
         panic!("seed {:?}: {e}", seed.unwrap_or(0x0000_0000_2026_1117));
+    }
+    if seed.is_none() {
+        for name in [LS_REGTEST, LS_OLD, "CV16", "CV16b"] {
+            assert!(
+                cases
+                    .borrow()
+                    .iter()
+                    .any(|(sampled, _)| short(sampled) == name),
+                "{name}: the fixed seed missed this live-shaped setup"
+            );
+        }
     }
     assert!(
         cases.borrow().len() > 900,
@@ -2298,25 +2411,6 @@ fn curation_copies() -> Vec<CurationCopy> {
     out
 }
 
-/// The setups `missing_curation_never_clears` runs on: both bases, every
-/// condition variant form and `cln-image-only` (the live-shaped setups are M8a2's).
-fn curation_setups() -> Vec<(String, Setup, Products)> {
-    let products = judge_b_products();
-    let mut out: Vec<(String, Setup, Products)> = [OLD, REGTEST]
-        .into_iter()
-        .map(|id| (id.to_string(), setup(id, base_facts(id)), products.clone()))
-        .collect();
-    for v in condition_variants() {
-        out.push((v.title(), v.setup(), v.products.clone()));
-    }
-    out.push((
-        "cln-image-only".to_string(),
-        setup(REGTEST, cln_image_only()),
-        products,
-    ));
-    out
-}
-
 fn every_answer_clears(v: &PairVerdict) -> bool {
     v.answers().iter().all(|a| {
         matches!(
@@ -2567,6 +2661,7 @@ fn missing_curation_never_clears() {
     let copies = curation_copies();
     let forms: BTreeSet<&str> = copies.iter().map(|c| c.form).collect();
     assert_eq!(forms.len(), 28, "{forms:#?}");
+    assert_eq!(copies.len(), 464);
     // Every copy is damage, so M8b's deliveries read it as such.
     for c in &copies {
         assert!(
@@ -2584,13 +2679,17 @@ fn missing_curation_never_clears() {
             .map(|part| {
                 scope.spawn(move || {
                     let mut out = Vec::new();
+                    let originals = corpus();
                     for (name, s, products) in part {
+                        // All edits of one record compare against the same
+                        // corpus verdict, never a variant's replacement.
+                        let before: BTreeMap<_, _> = originals
+                            .iter()
+                            .map(|r| (r.reviewed_id().unwrap(), match_pair(s, products, r)))
+                            .collect();
                         for c in copies_ref {
-                            // The corpus record the copy was made from (a
-                            // variant's own copies are not originals).
-                            let was = match_pair(s, products, &record(c.id));
                             let now = match_pair(s, products, &c.record);
-                            if let Err(e) = copy_holds(c, &was, &now) {
+                            if let Err(e) = copy_holds(c, &before[c.id], &now) {
                                 out.push(format!("{name} x {} {}: {e}", c.id, c.form));
                             }
                         }
@@ -2665,6 +2764,7 @@ fn lab_regtest_form(name: &'static str, facts: Vec<Fact>, pins: Vec<VerdictPin>)
     CondVariant {
         name,
         form: "",
+        id: REGTEST,
         base: REGTEST,
         facts,
         products: judge_b_products(),
@@ -2856,9 +2956,10 @@ fn partial_readings_and_disagreement_notes_block() {
         .find(|a| a.subject() == &lit_xz)
         .and_then(|a| a.question())
         .unwrap();
-    assert_eq!(
-        asked,
-        "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?"
+    assert!(
+        asked
+            == "Guard Dog got conflicting readings of xz-utils or liblzma inside Lightning Terminal. Which version, if any, is installed in that container?",
+        "{XZ}: package disagreement question"
     );
 }
 
@@ -3132,9 +3233,7 @@ fn reviewed_ports() -> BTreeSet<u16> {
         .collect()
 }
 
-#[test]
-fn question_templates_only() {
-    let p = judge_b_products();
+fn template_names(p: &Products) -> Vec<String> {
     let mut names: Vec<String> = p.iter().map(|x| x.name.clone()).collect();
     for x in p.iter() {
         if !x.aliases.is_empty() {
@@ -3146,51 +3245,65 @@ fn question_templates_only() {
             );
         }
     }
-    // Variant H's test-local fork of Bitcoin Core is a product of its setup.
-    names.push(knots_product().name);
     names.extend(["the software it names", "this product", "this package"].map(str::to_string));
+    names
+}
+
+#[test]
+fn question_templates_only() {
     let labels: Vec<&str> = gd_advisories::SUBJECTS.iter().map(|r| r.label).collect();
     let ports = reviewed_ports();
-    // Every question produced on every judged setup, the curation copies on
-    // both bases included, each checked with what that setup may show.
+    // Every question on every judged setup, with the curation copies on
+    // both Judge B bases and the live scans, using each setup's own facts.
     let mut asked: BTreeSet<String> = BTreeSet::new();
     let mut rejected: BTreeSet<String> = BTreeSet::new();
-    let mut shown: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut used = BTreeSet::new();
     let mut check = |s: &Setup, products: &Products, records: &[Record]| {
+        let names = template_names(products);
         let f = FillIns::new(&names, &labels, &ports, s, products);
         let mut here: BTreeSet<String> = BTreeSet::new();
         for r in records {
             here.extend(questions_of(&match_pair(s, products, r)));
         }
         let fits = |q: &str| TEMPLATES.iter().any(|t| fills(t, q, &f));
-        rejected.extend(here.iter().filter(|q| !fits(q)).cloned());
-        asked.extend(here);
-        for (name, versions) in f.versions {
-            shown.entry(name).or_default().extend(versions);
+        if matches!(s.id().as_str(), LS_REGTEST | LS_OLD | LS_SHARED) {
+            for name in [
+                "Bitcoin Knots (test)",
+                "Coldcard",
+                "xz-utils",
+                "xz-utils or liblzma",
+            ] {
+                assert!(
+                    !fits(&format!(
+                        "Is {name} running here? Guard Dog did not check for it."
+                    )),
+                    "fixture-only product accepted in a live question"
+                );
+            }
         }
+        rejected.extend(here.iter().filter(|q| !fits(q)).cloned());
+        used.extend(
+            TEMPLATES
+                .iter()
+                .copied()
+                .filter(|t| here.iter().any(|q| fills(t, q, &f))),
+        );
+        asked.extend(here);
     };
-    for j in judged() {
-        check(&j.setup(), &j.products, &j.records);
-    }
     let copies: Vec<Record> = curation_copies().into_iter().map(|c| c.record).collect();
-    for id in [OLD, REGTEST] {
-        check(&setup(id, base_facts(id)), &p, &copies);
+    for j in judged() {
+        let s = j.setup();
+        check(&s, &j.products, &j.records);
+        if matches!(j.name.as_str(), OLD | REGTEST)
+            || matches!(j.id, LS_REGTEST | LS_OLD | LS_SHARED)
+        {
+            check(&s, &j.products, &copies);
+        }
     }
-    // Which templates the produced questions use, read with every setup's
-    // shown versions at once (a count only).
-    let any = FillIns {
-        names: &names,
-        labels: &labels,
-        versions: shown,
-        ports: &ports,
-    };
-    let used = TEMPLATES
-        .iter()
-        .filter(|t| asked.iter().any(|q| fills(t, q, &any)))
-        .count();
     println!(
-        "question_templates_only: {} distinct questions, {used} of {} templates used; {} reviewed ports",
+        "question_templates_only: {} distinct questions, {} of {} templates used; {} reviewed ports",
         asked.len(),
+        used.len(),
         TEMPLATES.len(),
         ports.len()
     );
@@ -3198,6 +3311,7 @@ fn question_templates_only() {
         panic!("{report}");
     }
     // The matcher's own check of a fill-in: outside text never fits.
+    let names = template_names(&judge_b_products());
     let lit = FillIns {
         names: &names,
         labels: &labels,
@@ -3254,6 +3368,13 @@ fn judge_failures_name_places_not_text() {
     let rejected = BTreeSet::from([format!("Is {MARKER} running here?")]);
     let report = unmatched_report(&rejected, 2).expect("it is rejected");
     let mut reports = vec![report];
+    let malformed = format!("version = '{MARKER}'\nbroken = [");
+    reports.push(
+        panics_with(|| {
+            fixture_table(&malformed);
+        })
+        .expect("malformed fixture must be refused"),
+    );
     reports.push(
         panics_with(|| {
             row_value(MARKER);
@@ -3275,19 +3396,500 @@ fn judge_failures_name_places_not_text() {
 
 /// The judge's report of the produced questions no template fits: counted,
 /// never printed, since such a question may hold text the matcher should not
-/// have produced. `GD_SHOW_UNMATCHED_QUESTIONS=1` with `--nocapture` lists
-/// them on a developer's own machine; CI never sets it.
+/// have produced.
 fn unmatched_report(rejected: &BTreeSet<String>, asked: usize) -> Option<String> {
     if rejected.is_empty() {
         return None;
-    }
-    if std::env::var_os("GD_SHOW_UNMATCHED_QUESTIONS").is_some() {
-        println!("{rejected:#?}");
     }
     Some(format!(
         "{} of {asked} produced questions fit no template",
         rejected.len()
     ))
+}
+
+// ------------------------------------------------------------ live expectations
+
+/// Advisory, ordered (subject_label, result) pairs, pair result, exact questions
+/// in sorted order. In these three tables each possibly-affected subject asks
+/// the full list for its pair, and every other subject asks nothing.
+type LiveRow = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Written by hand before building the setups, from sections 5.4 and 7, the
+/// two recorded lab manifests and the 23 corpus records. Only the service
+/// replies, Core's chain and complete searches for other services count.
+/// The tables share a row only where the observations give the same reason.
+const LIVE_EXPECTATIONS: [(&str, [LiveRow; ALL_IDS.len()]); 3] = {
+    const CORE_REPLY: &str = "Guard Dog read Bitcoin Core's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
+    const MINT_REPLY: &str = "Guard Dog read Cashu Nutshell's version only from what the service says about itself, so it can't rule this advisory out. An image digest or a file hash would settle it.";
+    const BUILDS_TEMPLATES: &str =
+        "Does this node build block templates (mining, or getblocktemplate for a pool)?";
+    const BUILD: &str = "This advisory applies only to some builds. Is this Bitcoin Core program a 32-bit build, or are its blocks stored on FAT32?";
+    const RC: &str = "What full version does bitcoind report, including any rcN?";
+    const UNMAPPED: &str =
+        "This advisory names software Guard Dog has no catalog entry for. Is it installed here?";
+    const XZ_VERSION: &str = "Which xz-utils or liblzma version, if any, is installed where these services run, or on the host?";
+    const MODEL: &str = "Which hardware wallet model and firmware track do you use, and which device created your seed?";
+    const PLATFORM: &str = "Guard Dog did not check which system the host itself runs. Is this host running umbrelOS, and which version?";
+    const LINKS: &str =
+        "Might you open a link someone else sent you while logged in to this node's dashboard?";
+    const NOBOOTSTRAP: &str = "Is the option nobootstrap set on LND?";
+    const CHAIN: &str = "Which chain is this node on: main, testnet3, testnet4, signet or regtest?";
+    const LND_PORT: &str = "Something answered on a port LND uses but did not identify itself. Is it LND, and which version?";
+    const ALBY_PORT: &str = "Something answered on a port Alby Hub uses but did not identify itself. Is it Alby Hub, and which version?";
+    const EXPOSED: &str = "Can port 8080 be reached from the internet?";
+
+    const LND_CLEAR: &[(&str, &str)] = &[("Instance(lnd)", NOT_AFFECTED)];
+    const LND_UNKNOWN: &[(&str, &str)] = &[("Product(lnd)", POSSIBLY)];
+    const BTCPAY_ABSENT: &[(&str, &str)] = &[("Product(btcpay-server)", NOT_AFFECTED)];
+
+    // All three scans, with the reviewed catalog alone.
+    // xz has no catalog mapping and the scan does not check installed packages.
+    const XZ_ROW: LiveRow = (
+        XZ,
+        &[("Entry", POSSIBLY)],
+        POSSIBLY,
+        &[UNMAPPED, XZ_VERSION],
+    );
+    // Both Core releases are past 25.0, but BitcoindRpc alone cannot clear them.
+    const PAST_25_0: LiveRow = (C35202, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]);
+    // Neither the host platform nor the owner's use of untrusted links was checked.
+    const UMBREL_ROW: LiveRow = (
+        UMBREL,
+        &[("Platform(umbrelos)", POSSIBLY)],
+        POSSIBLY,
+        &[PLATFORM, LINKS],
+    );
+    // Both Core releases are past 25.1 on the service's word alone.
+    const PAST_25_1: LiveRow = (C52922, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]);
+    // Missing word size and block storage leave both scopes open before the rcN check.
+    const CORE_SCOPE: LiveRow = (C117346, CORE_ONLY_PA, POSSIBLY, &[BUILD]);
+    // The complete search found no BTCPay Server that could use the LND backend.
+    const BTCPAY_BACKEND: LiveRow = (BTCPAY_CVE, BTCPAY_ABSENT, NOT_AFFECTED, &[]);
+    // The complete search found no Ride The Lightning server that could use Eclair.
+    const RTL_ROW: LiveRow = (RTL, &[("Product(rtl)", NOT_AFFECTED)], NOT_AFFECTED, &[]);
+    // No BTCPay Server was found, regardless of the number of stores.
+    const BTCPAY_ROW: LiveRow = (BTCPAY, BTCPAY_ABSENT, NOT_AFFECTED, &[]);
+    // All five firmware entries are unmapped and both model and seed history are unknown.
+    const COLDCARD_ROW: LiveRow = (
+        COLDCARD,
+        &[("Entry", POSSIBLY)],
+        POSSIBLY,
+        &[UNMAPPED, HISTORY, MODEL],
+    );
+    // Both products of the Fedimint package were searched for and neither was found.
+    const FEDIMINT_ROW: LiveRow = (
+        FEDIMINT,
+        &[
+            ("Product(fedimintd)", NOT_AFFECTED),
+            ("Product(gatewayd)", NOT_AFFECTED),
+        ],
+        NOT_AFFECTED,
+        &[],
+    );
+    // With LND identified at 8080, nothing contradicts the complete search for Alby Hub.
+    const ALBY_ABSENT: LiveRow = (
+        ALBY,
+        &[("Product(alby-hub)", NOT_AFFECTED)],
+        NOT_AFFECTED,
+        &[],
+    );
+
+    const REGTEST_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // Pinned LndRest puts 0.21.6-beta past the 0.17.0-beta fix.
+        (C38359, LND_CLEAR, NOT_AFFECTED, &[]),
+        UMBREL_ROW,
+        // Core reports 32.1 past the 29.0 fix without corroboration.
+        (C52911, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]),
+        PAST_25_1,
+        // Only Core's reply puts it past 30.0 and inbound peers are optional.
+        (C46598, CORE_ONLY_PA, POSSIBLY, &[CORE_REPLY]),
+        // Only Core's reply puts it past 29.2 and the scan cannot tell whether it has peers.
+        (C62859, CORE_ONLY_PA, POSSIBLY, &[PEERS, CORE_REPLY]),
+        // The reply is beyond both affected lines, but version and template building are unverified.
+        (
+            C62861,
+            CORE_ONLY_PA,
+            POSSIBLY,
+            &[BUILDS_TEMPLATES, CORE_REPLY],
+        ),
+        CORE_SCOPE,
+        // The reported 32.1 could be a release candidate before the 32.1 fix.
+        (C117349, CORE_ONLY_PA, POSSIBLY, &[RC]),
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        // Nut06 alone cannot confirm that the mint's 0.21.0 is past 0.18.0.
+        (
+            PYSEC,
+            &[("Instance(nutshell)", POSSIBLY)],
+            POSSIBLY,
+            &[MINT_REPLY],
+        ),
+        ALBY_ABSENT,
+        BTCPAY_ROW,
+        // Pinned ClnRest places 26.06.9 past 26.06.8 even with the details withheld.
+        (
+            CLN,
+            &[("Instance(core-lightning)", NOT_AFFECTED)],
+            NOT_AFFECTED,
+            &[],
+        ),
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // Pinned LND 0.21.6-beta is past the 0.20.0-beta fix.
+        (BRONTIDE, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND 0.21.6-beta is past both fixes even without a bound chain or setting.
+        (DNS, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND 0.21.6-beta is past the 0.20.1-beta fix.
+        (GOSSIP, LND_CLEAR, NOT_AFFECTED, &[]),
+        // Pinned LND is past 0.19.0-beta and both other affected products are absent.
+        (
+            TAPD,
+            &[
+                ("Instance(lnd)", NOT_AFFECTED),
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            NOT_AFFECTED,
+            &[],
+        ),
+    ];
+
+    // Both old scans have the same observations outside port 8080.
+    // Running Core 28.1 falls between 0.14.0 and the 29.0 fix.
+    const OLD_52911: LiveRow = (C52911, CORE_ONLY_A, AFFECTED, &[]);
+    // Running Core 28.1 precedes 30.0 and inbound peers are optional.
+    const OLD_46598: LiveRow = (C46598, CORE_ONLY_A, AFFECTED, &[]);
+    // Core 28.1 precedes 29.2, but no fact says whether it has peers.
+    const OLD_62859: LiveRow = (C62859, CORE_ONLY_PA, POSSIBLY, &[PEERS]);
+    // Core 28.1 is in [28.0, 28.3) and the scan cannot tell whether it builds templates.
+    const OLD_62861: LiveRow = (C62861, CORE_ONLY_PA, POSSIBLY, &[BUILDS_TEMPLATES]);
+    // Running Core 28.1 precedes 29.5 and neither inbound peers nor -blocksonly is required.
+    const OLD_117349: LiveRow = (C117349, CORE_ONLY_A, AFFECTED, &[]);
+    // The running mint reports 0.17.0 before 0.18.0 and neither NUT-14 nor exposure is required.
+    const OLD_MINT: LiveRow = (PYSEC, &[("Instance(nutshell)", AFFECTED)], AFFECTED, &[]);
+    // Core Lightning 25.12.1 precedes 26.06.8, but the vendor withheld the details.
+    const OLD_CLN: LiveRow = (
+        CLN,
+        &[("Instance(core-lightning)", POSSIBLY)],
+        POSSIBLY,
+        &[WITHHELD],
+    );
+
+    const OLD_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // Pinned LND 0.18.4-beta is past 0.17.0-beta.
+        (C38359, LND_CLEAR, NOT_AFFECTED, &[]),
+        UMBREL_ROW,
+        OLD_52911,
+        PAST_25_1,
+        OLD_46598,
+        OLD_62859,
+        OLD_62861,
+        CORE_SCOPE,
+        OLD_117349,
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        OLD_MINT,
+        ALBY_ABSENT,
+        BTCPAY_ROW,
+        OLD_CLN,
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // Running LND 0.18.4-beta precedes 0.20.0-beta and port exposure is optional.
+        (BRONTIDE, &[("Instance(lnd)", AFFECTED)], AFFECTED, &[]),
+        // LND is in range, Core's chain cannot speak for it and nobootstrap is unchecked.
+        (
+            DNS,
+            &[("Instance(lnd)", POSSIBLY)],
+            POSSIBLY,
+            &[NOBOOTSTRAP, CHAIN],
+        ),
+        // Pinned LND 0.18.4-beta predates the 0.19.0-beta introduction.
+        (GOSSIP, LND_CLEAR, NOT_AFFECTED, &[]),
+        // LND is at the 0.18.4-beta introduction and absent siblings cannot exclude other clients.
+        (
+            TAPD,
+            &[
+                ("Instance(lnd)", POSSIBLY),
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            POSSIBLY,
+            &[INTERCEPTOR],
+        ),
+    ];
+
+    // The unidentified reply is on Host. LND has no instance. Alby Hub's
+    // recorded instance remains, but the candidate defeats its absence.
+    const SHARED_ROWS: [LiveRow; ALL_IDS.len()] = [
+        XZ_ROW,
+        PAST_25_0,
+        // An unidentified LND candidate cannot establish the 0.17.0-beta fix.
+        (C38359, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        UMBREL_ROW,
+        OLD_52911,
+        PAST_25_1,
+        OLD_46598,
+        OLD_62859,
+        OLD_62861,
+        CORE_SCOPE,
+        OLD_117349,
+        BTCPAY_BACKEND,
+        RTL_ROW,
+        OLD_MINT,
+        // Alby Hub could have answered and nothing establishes internet reachability.
+        (
+            ALBY,
+            &[
+                ("Instance(alby-hub)", POSSIBLY),
+                ("Product(alby-hub)", POSSIBLY),
+            ],
+            POSSIBLY,
+            &[EXPOSED, ALBY_PORT],
+        ),
+        BTCPAY_ROW,
+        OLD_CLN,
+        COLDCARD_ROW,
+        FEDIMINT_ROW,
+        // The unidentified reply cannot rule out LND before 0.20.0-beta.
+        (BRONTIDE, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        // LND is unidentified and neither its chain nor its bootstrap setting was read.
+        (DNS, LND_UNKNOWN, POSSIBLY, &[NOBOOTSTRAP, LND_PORT, CHAIN]),
+        // The missing LND version leaves [0.19.0-beta, 0.20.1-beta) possible.
+        (GOSSIP, LND_UNKNOWN, POSSIBLY, &[LND_PORT]),
+        // The two other products are absent, but LND and use of any interceptor remain open.
+        (
+            TAPD,
+            &[
+                ("Product(lightning-terminal)", NOT_AFFECTED),
+                ("Product(lnd)", POSSIBLY),
+                ("Product(tapd)", NOT_AFFECTED),
+            ],
+            POSSIBLY,
+            &[INTERCEPTOR, LND_PORT],
+        ),
+    ];
+
+    [
+        ("ls-regtest", REGTEST_ROWS),
+        ("ls-old", OLD_ROWS),
+        ("ls-old-shared-port", SHARED_ROWS),
+    ]
+};
+
+/// A change of sensor or a stray owner statement can leave the verdicts
+/// unchanged. Check the observations separately, including the scan boundary.
+fn check_live_observations(
+    id: &str,
+    setup: &Setup,
+    products: &Products,
+    silent_lnd: bool,
+) -> Backend {
+    assert_eq!(setup.id(), &setup_id(id));
+    let reviewed = reviewed_products();
+    assert!(products.iter().eq(reviewed.iter()), "{id}: catalog");
+    let facts = setup.facts();
+    let chain = facts
+        .iter()
+        .find(|f| {
+            f.subject == svc("bitcoin-core")
+                && matches!(f.claim, Claim::Chain(Observed::Seen(Chain::Regtest)))
+        })
+        .expect("Core's own regtest chain");
+    assert_eq!(chain.source.sensor, SensorId::BitcoindRpc);
+    assert!(matches!(chain.source.backend, Backend::Live { .. }));
+
+    // Exactly one fact per catalog service (the probe replaces LND),
+    // plus the chain. No host metadata, settings or other observations.
+    let services: Vec<_> = reviewed
+        .iter()
+        .filter(|p| p.kind == ProductKind::Service)
+        .collect();
+    assert_eq!(facts.len(), services.len() + 1, "{id}");
+    for p in services {
+        let name = p.id.as_str();
+        if id == LS_SHARED && name == "lnd" {
+            assert!(!facts.iter().any(|f| on_instance(f, "lnd", "")));
+            let probe = facts
+                .iter()
+                .find(|f| f.subject == Subject::Host)
+                .expect("shared port probe");
+            assert_eq!(probe.source.sensor, SensorId::EndpointProbe);
+            assert_eq!(probe.source.backend, chain.source.backend);
+            let Claim::Unrecognized {
+                runs_as: RunsAs::Endpoint { port: 8080, .. },
+                candidates,
+                version_label: None,
+                source_label: None,
+            } = &probe.claim
+            else {
+                panic!("{id}: expected an unidentified reply on port 8080");
+            };
+            assert_eq!(candidates, &[cid("alby-hub"), cid("lnd")]);
+            continue;
+        }
+        let f = facts
+            .iter()
+            .find(|f| on_instance(f, name, "") && matches!(f.claim, Claim::Service { .. }))
+            .unwrap_or_else(|| panic!("{id}: missing service fact for {name}"));
+        let (sensor, current, old) = match name {
+            "bitcoin-core" => (SensorId::BitcoindRpc, "32.1", "28.1"),
+            "lnd" => (SensorId::LndRest, "0.21.6-beta", "0.18.4-beta"),
+            "core-lightning" => (SensorId::ClnRest, "26.06.9", "25.12.1"),
+            "nutshell" => (SensorId::Nut06, "0.21.0", "0.17.0"),
+            "strfry" => (SensorId::Nip11, "1.1.2-148-g4cd3cf6", "1.1.2-148-g4cd3cf6"),
+            _ => {
+                assert_eq!(f.source, lab_src(id));
+                assert!(is_absence(f, name), "{id}: {name} absence");
+                continue;
+            }
+        };
+        assert_eq!(f.source.sensor, sensor, "{id}: {name}");
+        assert_eq!(f.source.backend, chain.source.backend, "{id}: {name}");
+        let Claim::Service {
+            state,
+            version,
+            runs_as: RunsAs::Endpoint { .. },
+            method: Method::ServiceReply,
+        } = &f.claim
+        else {
+            panic!("{id}: expected an endpoint reading for {name}");
+        };
+        if silent_lnd && name == "lnd" {
+            assert!(matches!(state, Observed::Unknown(u) if u.reason == FactUnknown::NoReply));
+            assert!(matches!(version, Observed::Unknown(u) if u.reason == FactUnknown::NoReply));
+        } else {
+            let want = if id == LS_REGTEST { current } else { old };
+            assert!(
+                matches!(state, Observed::Seen(ServiceState::Running)),
+                "{id}: {name} state"
+            );
+            assert!(
+                matches!(version, Observed::Seen(v) if v.as_str() == want),
+                "{id}: {name} version"
+            );
+        }
+    }
+    chain.source.backend.clone()
+}
+
+#[test]
+fn live_recordings_require_known_headers() {
+    for recording in [
+        include_str!("../../../fixtures/lab-recorded/manifest.toml"),
+        include_str!("../../../fixtures/lab-old-recorded/manifest.toml"),
+    ] {
+        recorded_manifest(recording);
+        for (header, invalid) in [
+            ("format = 1", ""),
+            ("format = 1", "format = 2"),
+            ("format = 1", "format = '1'"),
+            ("recorder = \"lab/up.sh format 1\"", "recorder = 'unknown'"),
+            ("source = \"lab\"", "source = 'unknown'"),
+        ] {
+            let text = recording.replacen(header, invalid, 1);
+            assert!(text != recording, "missing test header");
+            assert!(
+                panics_with(|| {
+                    recorded_manifest(&text);
+                })
+                .is_some(),
+                "invalid manifest header accepted in place of {header}"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_shaped_observations() {
+    let mut scans = BTreeSet::new();
+    for (id, setup, products) in live_shaped() {
+        let scan = check_live_observations(id, &setup, &products, false);
+        assert!(scans.insert(scan), "{id}: reused another scan");
+    }
+}
+
+/// CV16 has the same setup id as ls-old, but a silent LND. CV16b is
+/// ls-old-shared-port. Neither variant can stand in for the unedited lab.
+#[test]
+fn live_shaped_setups_reach_the_judges() {
+    let verdict = judged();
+    let curation = curation_setups();
+    for (name, id) in [
+        (LS_REGTEST, LS_REGTEST),
+        (LS_OLD, LS_OLD),
+        ("CV16", LS_OLD),
+        ("CV16b", LS_SHARED),
+    ] {
+        let mut rows = verdict.iter().filter(|j| short(&j.name) == name);
+        let j = rows
+            .next()
+            .unwrap_or_else(|| panic!("{name}: missing from verdict judges"));
+        assert!(rows.next().is_none(), "{name}: repeated verdict setup");
+        check_live_observations(id, &j.setup(), &j.products, name == "CV16");
+        assert!(
+            j.records.iter().map(id_of).eq(ALL_IDS),
+            "{name}: verdict records"
+        );
+
+        let mut rows = curation.iter().filter(|(n, ..)| short(n) == name);
+        let (_, s, p) = rows
+            .next()
+            .unwrap_or_else(|| panic!("{name}: missing from curation judge"));
+        assert!(rows.next().is_none(), "{name}: repeated curation setup");
+        check_live_observations(id, s, p, name == "CV16");
+    }
+    assert_eq!(verdict.len(), 88);
+    assert_eq!(curation.len(), 46);
+}
+
+#[test]
+fn live_shaped_matches_expectations() {
+    let records = corpus();
+    for ((id, setup, products), (expected_id, rows)) in
+        live_shaped().into_iter().zip(LIVE_EXPECTATIONS)
+    {
+        assert_eq!(id, expected_id);
+        let pairs = verdicts(&setup, &products, &records);
+        assert_eq!(pairs.len(), rows.len(), "{id}");
+        for ((advisory, subjects, result, questions), pair) in rows.into_iter().zip(&pairs) {
+            let at = format!("{id} x {advisory}");
+            assert!(pair.advisory().as_str() == advisory, "{at}: advisory order");
+            assert_eq!(pair.result().label(), result, "{at}");
+            // Name the failing row without printing any unexpected text.
+            assert!(pair.questions() == questions, "{at}: pair questions");
+            assert_eq!(pair.subjects().len(), subjects.len(), "{at}");
+            for (&(subject, want), got) in subjects.iter().zip(pair.subjects()) {
+                assert!(
+                    subject_label(got.subject()) == subject,
+                    "{at}: expected {subject}"
+                );
+                assert_eq!(got.combined().result().label(), want, "{at}: {subject}");
+                let asked = if want == POSSIBLY { questions } else { &[] };
+                assert!(got.questions() == asked, "{at}: {subject} questions");
+                if id == LS_SHARED
+                    && want == POSSIBLY
+                    && (LND_ALL.contains(&advisory) || advisory == ALBY)
+                {
+                    assert!(
+                        answers_for(pair, got.subject())
+                            == [EntryOutcome::PresenceUnknown(PresenceGap::Unidentified)],
+                        "{at}: {subject} must be unidentified"
+                    );
+                }
+            }
+            contract(pair);
+        }
+        println!("{id}: {} exact live-shaped pairs", pairs.len());
+    }
 }
 
 // ------------------------------------------------------------ the reference
