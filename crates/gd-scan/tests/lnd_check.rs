@@ -5,6 +5,7 @@ use gd_core::{
     Untrusted,
     catalog::{self, Call, CallKind, ProbeKind},
 };
+use gd_notify::alert::{NO_KNOWN_ISSUES_LINE, SCAM_LINE};
 use gd_scan::{
     ScanError,
     lnd::{Finding, LndSource, scan_lnd_with_corpus, scan_lnd_with_euid},
@@ -829,19 +830,40 @@ fn embedded_corpus_matches_the_directory() {
     }
 }
 
-#[test]
-fn reports_never_promise_safety() {
-    let mut fakes: Vec<_> = CASES
+fn report_cases() -> impl Iterator<Item = Fake> {
+    CASES
         .iter()
         .map(|(version, _)| Fake::new(version))
-        .collect();
-    fakes.extend([Fake::new("0.20.0-beta commit=x"), two_chains()]);
-    for fake in fakes {
+        .chain([Fake::new("0.20.0-beta commit=x"), two_chains()])
+}
+
+#[test]
+fn every_scan_report_ends_with_the_closing_lines() {
+    let ending = format!("\n\n{NO_KNOWN_ISSUES_LINE}\n{SCAM_LINE}\n");
+    let mut checked = 0;
+    for fake in report_cases() {
+        let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
+        let version = fake.version;
+        assert!(output.ends_with(&ending), "wrong ending for {version}");
+        for closing in [NO_KNOWN_ISSUES_LINE, SCAM_LINE] {
+            assert!(
+                output.lines().filter(|line| *line == closing).count() == 1,
+                "wrong closing line count for {version}"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked == 8, "wrong report count");
+}
+
+#[test]
+fn reports_never_promise_safety() {
+    for fake in report_cases() {
         let output = render(&scan_lnd_with_euid(&fake, None).unwrap());
         let mut text = String::new();
         let mut lines = output.lines();
         while let Some(line) = lines.next() {
-            if line == "No known issues is not the same as secure." {
+            if line == NO_KNOWN_ISSUES_LINE {
                 continue;
             }
             if let Some((prefix, rest)) = line.split_once(". That is not a promise that this version is safe: the list is small and only knows what is in it.")
