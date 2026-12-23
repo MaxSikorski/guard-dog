@@ -493,9 +493,16 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `findings_sorted` | same | Reverses the input and checks severity, result, id (missing last) and subject order, plus verdict order. |
 | `refusal_without_a_record_still_asks` | same | A refusal with no matching record still produces an `Entry` alert and a question for either source. |
 | `withdrawal_only_suppresses_its_own_intake` | same | A clean external withdrawal leaves the reviewed finding for a damaged or refused corpus file with the same id. |
+| `identical_copies_share_one_finding_per_subject_and_source` | same | Same-source repeats keep the verified Core fix and all six xz subjects once. A corpus and an external copy stay separate. |
+| `conflicting_copies_cannot_verify_a_fix` | same | Conflicting Core releases, a range that affects only the proposed upgrade and two different hidden releases all block advice in either input order. |
+| `duplicate_refusals_keep_their_evidence` | same | Repeated readable ids share a product alert. Every refusal stays local, anonymous files stay separate and a refusal cannot confirm a parsed copy’s fix. |
+| `withdrawn_duplicates_do_not_silence_active_copies` | same | In both orders a clean withdrawal affects only its own copy. A damaged withdrawal stays active and prevents a verified fix. |
+| `duplicate_questions_survive_in_either_order` | same | Two possible Nutshell findings combine into one alert with both distinct questions. |
+| `duplicate_damage_keeps_the_hit_and_loudest_delivery` | same | A refused corpus copy and a quiet confirmed hit on the same subject produce one affected alert with no verified fix. |
 | `findings_negative_controls` | same | The exact Judge B check rejects both a missing quiet finding and results rebuilt with every required condition taken as true. |
 | `withdrawn_records_are_listed_not_reported` | same | Only a reviewed, undamaged withdrawal suppresses the Core finding. A changed severity, a shape fault or an unreadable entry keeps the alert. |
 | `withdrawn_records_obey_the_gates` | same | Checks the Coldcard history gate, schema and curation edits, and the external omission control. Every withdrawal records whether it was honoured. |
+| `open_history_blocks_version_only_delivery` | same | A version known only from a reply goes in the summary. An external copy carrying a history-bound id alerts while history is open. |
 | `gate_raised_findings_have_a_subject` | same | An absent Coldcard with open history still gets one product finding, both questions and no invented version or fix, even after withdrawal. |
 | `withdrawals_need_a_full_read` | same | An empty range or an unreadable boundary behind a positive range blocks an external withdrawal. Harmless extensions alone do not. |
 | `null_hard_lists_are_refused` | same | A null range list leaves an external refusal and a Core product alert. The intact list gives the affected instance. |
@@ -505,6 +512,8 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `corpus_gaps_and_marks_reach_findings` | same | Entry gaps and a changed withheld mark force alerts. Questions and all four Core candidates come from the reviewed record. |
 | `one_finding_per_advisory_and_subject` | same | Checks separate Core instances, six xz locations and the exact instance and product findings for two Lightning Terminal instances. |
 | `products_come_from_the_reviewed_catalog` | same | With the production catalog, the brontide advisory flags Lightning Terminal as a possible LND bundle and shows no component version. |
+| `bundle_fix_names_the_subject_product` | same | An image label at the Terminal boundary gives a Lightning Terminal finding and its own unverified candidate in both entry orders. |
+| `bundle_only_question_cannot_name_the_bundlers_fix` | same | When Terminal’s own entry clears and the LND component remains open, the LND finding carries no Terminal fix. |
 | `fix_advice_checks_every_entry` | same | A Lightning Terminal release stays unverified if a bundled component is unresolved, for both the reviewed and external advisories. |
 | `mixed_setting_scopes_never_clear` | same | Conflicting interceptor settings leave the LND finding with its verified release. The fixed tapd instance has no finding. |
 | `last_affected_fix_on_cv9b` | same | The Alby Hub finding identifies 1.18.5 as the last affected version. |
@@ -513,7 +522,8 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `partial_readings_and_disagreement_notes_reach_findings` | same | Pins component, disagreement and package questions, including the seventh xz location and the unverified LND fix. |
 | `pinned_source_cannot_print_its_bytes` | same | Checks every field of the five LND findings when a pinned reply carries a marker. The reported version stays local. |
 | `possibly_affected_findings_carry_questions` | same | Checks subject questions and tests each eligible injection payload, raw and inside version strings, on both live labs. |
-| `missing_curation_never_clears` | same | Across 46 setups, 464 edits in 28 forms, 792 single-field probes and 1,233 withdrawn copies preserve open subjects and force alerts on damage. |
+| `missing_curation_never_clears` | same | Across 46 setups, 464 edits in 28 forms, 792 single-field probes and 1,233 withdrawn copies preserve open subjects and force alerts on damage. Every newly opened subject must also have exactly one finding with its verdict and questions. |
+| `damage_judge_rejects_a_missing_new_finding` | same | Changing CVE-2024-35202’s High rating to Low invalidates a witnessed clearance. The judge rejects dropping the new Bitcoin Core alert. |
 | `fix_is_never_verified_on_an_uncertain_record` | same | Numeric and null gate fields prevent a verified fix and keep the release candidates. |
 | `lost_facts_join_the_summary` | same | Open Low and Medium findings join the summary, confirmed hits stay quiet, and a High finding with unresolved build scope alerts. |
 | `curation_missing_reaches_findings` | same | A new reviewed Core record missing its curation raises a witnessed clearance to a question. The external control clears. |

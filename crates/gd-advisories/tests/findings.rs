@@ -505,8 +505,12 @@ fn check_agreement(
         "{name}"
     );
     assert_verdicts(name, &report, &expected);
+    check_subjects(name, &expected, report.findings());
+}
+
+fn check_subjects(name: &str, expected: &[PairVerdict], actual: &[Finding]) {
     let mut remaining = BTreeMap::new();
-    for f in report.findings() {
+    for f in actual {
         assert_eq!(f.source(), Source::GuardDogCorpus);
         assert!(f.shown_advisory() == f.advisory() && f.advisory().is_some());
         assert_ne!(f.result(), NotAffected, "{name}");
@@ -518,7 +522,7 @@ fn check_agreement(
             "{name}: duplicate"
         );
     }
-    for pair in &expected {
+    for pair in expected {
         let mut worst = NotAffected;
         for subject in pair.subjects() {
             if subject.combined().result() != NotAffected {
@@ -677,6 +681,192 @@ fn withdrawal_only_suppresses_its_own_intake() {
     }
 }
 
+// A report may contain several revisions from a single source. Test both
+// orders so that keeping the first or last copy cannot pass.
+mod duplicates {
+    use super::*;
+
+    fn both_orders(mut copies: [Intake; 2], check: impl Fn(&MatchReport)) {
+        let s = setup(OLD, base_facts(OLD));
+        let products = judge_b_products();
+        for _ in 0..2 {
+            check(&findings(&s, &products, &copies));
+            copies.reverse();
+        }
+    }
+
+    fn core() -> Intake {
+        Intake::parse(&corpus_bytes(C52911))
+    }
+
+    #[test]
+    fn identical_copies_share_one_finding_per_subject_and_source() {
+        both_orders([core(), core()], |report| {
+            assert_eq!(report.verdicts().len(), 2);
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), Affected);
+            assert_eq!(fixed(f), &FixVersion::Release(v("29.0")));
+        });
+        both_orders([core(), corpus_copy(C52911, |_| {})], |report| {
+            assert_eq!(report.findings().len(), 2);
+            for source in [Source::External, Source::GuardDogCorpus] {
+                assert!(report.findings().iter().any(|f| f.source() == source));
+            }
+        });
+
+        let s = setup(REGTEST, base_facts(REGTEST));
+        let report = findings(
+            &s,
+            &judge_b_products(),
+            &[corpus_copy(XZ, |_| {}), corpus_copy(XZ, |_| {})],
+        );
+        assert_eq!(report.findings().len(), 6);
+        assert_eq!(split(&report), [3, 3, 0]);
+    }
+
+    #[test]
+    fn conflicting_copies_cannot_verify_a_fix() {
+        assert_eq!(
+            fixed(only(&on_lab(OLD, fixed_copy(C52911, "30.0")))),
+            &FixVersion::Release(v("30.0"))
+        );
+        // The second range can also exclude this setup yet include the
+        // other copy's proposed upgrade. An empty finding list proves nothing.
+        let later_range = || {
+            external_copy(C52911, |j| {
+                j["affected"][0]["ranges"][0]["events"] =
+                    json!([{"introduced":"29.0"},{"fixed":"30.0"}]);
+            })
+        };
+        assert_eq!(
+            on_lab(OLD, later_range()).verdicts()[0].result(),
+            NotAffected
+        );
+        for other in [fixed_copy(C52911, "30.0"), later_range()] {
+            both_orders([core(), other], |report| {
+                assert_eq!(report.verdicts().len(), 2);
+                let f = only(report);
+                assert_alert(f, instance("bitcoin-core"), Affected);
+                assert!(f.fix() == &FixAdvice::NoneNamed);
+            });
+        }
+        // Two different boundaries may have the same display placeholder.
+        for release in ["0.18.1", "0.19.1"] {
+            assert_eq!(
+                fixed(only(&on_lab(OLD, fixed_copy(PYSEC, release)))),
+                &FixVersion::SeeAdvisory
+            );
+        }
+        both_orders(
+            [fixed_copy(PYSEC, "0.18.1"), fixed_copy(PYSEC, "0.19.1")],
+            |report| {
+                let f = only(report);
+                assert_alert(f, instance("nutshell"), Affected);
+                assert!(f.fix() == &FixAdvice::NoneNamed);
+            },
+        );
+    }
+
+    #[test]
+    fn duplicate_refusals_keep_their_evidence() {
+        let refused = || {
+            external_copy(C52911, |j| {
+                j.as_object_mut().unwrap().remove("modified");
+            })
+        };
+        both_orders([refused(), refused()], |report| {
+            assert_eq!(report.refused().len(), 2);
+            assert!(report.verdicts().is_empty());
+            let f = only(report);
+            assert_alert(
+                f,
+                AnswerSubject::Product(cid("bitcoin-core")),
+                PossiblyAffected,
+            );
+            assert_eq!(f.questions().len(), 1);
+        });
+        both_orders([core(), refused()], |report| {
+            assert_eq!(report.refused().len(), 1);
+            assert_eq!(report.findings().len(), 2); // instance and product
+            assert!(
+                report
+                    .findings()
+                    .iter()
+                    .all(|f| f.delivery() == Alert && f.fix() == &FixAdvice::NoneNamed)
+            );
+        });
+        // No id means no evidence that the files describe one advisory.
+        both_orders([Intake::parse(b"{"), Intake::parse(b"[]")], |report| {
+            assert_eq!(report.refused().len(), 2);
+            assert_eq!(report.findings().len(), 2);
+        });
+    }
+
+    #[test]
+    fn withdrawn_duplicates_do_not_silence_active_copies() {
+        for damaged in [false, true] {
+            let withdrawn = external_copy(C52911, |j| {
+                j["withdrawn"] = json!("2026-12-11T00:00:00Z");
+                if damaged {
+                    j["schema_version"] = json!(null);
+                }
+            });
+            both_orders([core(), withdrawn], |report| {
+                assert_eq!(report.withdrawn().len(), 1);
+                assert_eq!(report.withdrawn()[0].honoured(), !damaged);
+                assert_eq!(report.verdicts().len(), 2);
+                let f = only(report);
+                assert_alert(f, instance("bitcoin-core"), Affected);
+                if damaged {
+                    assert!(f.fix() == &FixAdvice::NoneNamed);
+                } else {
+                    assert_eq!(fixed(f), &FixVersion::Release(v("29.0")));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn duplicate_questions_survive_in_either_order() {
+        let [(_, s, products), ..] = live_shaped();
+        let mut copies = [
+            external_copy(PYSEC, |_| {}),
+            external_copy(PYSEC, |j| j["schema_version"] = json!("1.8.0")),
+        ];
+        let mut questions: Vec<_> = copies
+            .iter()
+            .flat_map(|copy| {
+                let report = findings(&s, &products, std::slice::from_ref(copy));
+                only(&report).questions().to_vec()
+            })
+            .collect();
+        questions.sort();
+        questions.dedup();
+        assert_eq!(questions.len(), 2);
+        for _ in 0..2 {
+            let report = findings(&s, &products, &copies);
+            let f = only(&report);
+            assert_alert(f, instance("nutshell"), PossiblyAffected);
+            assert!(f.questions() == questions);
+            copies.reverse();
+        }
+    }
+
+    #[test]
+    fn duplicate_damage_keeps_the_hit_and_loudest_delivery() {
+        let clean = corpus_copy(C46598, |_| {});
+        let refused = Intake::__test_only_parse_as_corpus(b"{", C46598);
+        both_orders([clean, refused], |report| {
+            assert_eq!(report.refused().len(), 1);
+            assert_eq!(report.verdicts().len(), 2);
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), Affected);
+            assert!(f.questions().is_empty());
+            assert!(f.fix() == &FixAdvice::NoneNamed);
+        });
+    }
+}
+
 mod intake_cases {
     use super::*;
     use gd_advisories::{ConditionName, GapKind, Verdict};
@@ -794,6 +984,24 @@ mod intake_cases {
         let report = on_lab(OLD, gap);
         listed(&report, CORE_ID, Source::GuardDogCorpus, false);
         core_finding(&report, Affected);
+    }
+
+    #[test]
+    fn open_history_blocks_version_only_delivery() {
+        let [(_, s, products), ..] = live_shaped();
+        // A feed can attach a history-bound id to any package. Use a
+        // product with a version check and no independent clearing source.
+        for (id, delivery) in [(PYSEC, UnverifiedOnly), (COLDCARD, Alert)] {
+            let intake = external_copy(PYSEC, |j| j["id"] = json!(id));
+            let history = gd_advisories::history_gate(&s, intake.parsed().unwrap());
+            assert_eq!(history.is_bound(), id == COLDCARD);
+            assert!(!history.is_cleared());
+            let report = run(&s, &products, intake);
+            let f = only(&report);
+            assert_eq!(f.subject(), &instance("nutshell"));
+            assert_eq!(f.result(), PossiblyAffected);
+            assert_eq!(f.delivery(), delivery);
+        }
     }
 
     #[test]
@@ -1344,6 +1552,62 @@ mod subjects {
     }
 
     #[test]
+    fn bundle_fix_names_the_subject_product() {
+        let mut facts = by_name(&variants(), "G3").facts.clone();
+        replace_state(
+            &mut facts,
+            LIT,
+            "",
+            fact(
+                svc(LIT),
+                running(LIT, "0.15.0-alpha", Method::ImageName),
+                live(SensorId::DockerProxy),
+            ),
+        );
+        let s = setup(REGTEST, facts);
+        let products = reviewed_products();
+        for intake in [
+            corpus_copy(TAPD, |_| {}),
+            external_copy(TAPD, |_| {}),
+            external_copy(TAPD, |j| j["affected"].as_array_mut().unwrap().reverse()),
+        ] {
+            let report = run(&s, &products, intake);
+            let f = only(&report);
+            assert_eq!(f.subject(), &instance(LIT));
+            assert_eq!(f.result(), PossiblyAffected);
+            assert_eq!(f.delivery(), Alert);
+            assert_eq!(f.product(), Some(&cid(LIT)));
+            assert_eq!(f.product_name(), Some("Lightning Terminal"));
+            assert!(f.shown_version().is_none());
+            assert!(f.reported_version() == Some(&v("0.15.0-alpha")));
+            assert!(f.fix() == &unverified(&["0.15.0-alpha"]));
+        }
+    }
+
+    #[test]
+    fn bundle_only_question_cannot_name_the_bundlers_fix() {
+        // G2's witnessed Terminal precedes this range. Its own entry
+        // clears, but both component versions remain open.
+        let s = by_name(&variants(), "G2").setup();
+        let products = reviewed_products();
+        let intake = external_copy(TAPD, |j| {
+            j["affected"][2]["ranges"][0]["events"][0]["introduced"] = json!("0.14.2-alpha");
+        });
+        let subject = instance(LIT);
+        assert!(
+            gd_advisories::fix_for_subject(&s, &products, intake.parsed().unwrap(), &subject)
+                == unverified(&["0.15.0-alpha"])
+        );
+        let report = run(&s, &products, intake);
+        let f = only(&report);
+        assert_alert(f, subject, PossiblyAffected);
+        assert_eq!(f.product(), Some(&cid("lnd")));
+        assert_eq!(f.product_name(), Some("LND"));
+        assert!(f.shown_version().is_none());
+        assert!(f.fix() == &FixAdvice::NoneNamed);
+    }
+
+    #[test]
     fn fix_advice_checks_every_entry() {
         let s = by_name(&variants(), "G3").setup();
         let products = Products::reviewed().unwrap();
@@ -1801,15 +2065,20 @@ mod subjects {
                             "Which LND version does this Lightning Terminal contain?";
                         match name {
                             "lnd" => check_lnd_questions(f, UNREADABLE_VERSION),
-                            LIT if advisory == TAPD => assert!(
-                                f.questions()
-                                    == [
-                                        INTERCEPTOR,
-                                        UNREADABLE_VERSION,
-                                        BUNDLE,
-                                        "Which Taproot Assets daemon (tapd) version does this Lightning Terminal contain?",
-                                    ]
-                            ),
+                            LIT if advisory == TAPD => {
+                                assert_eq!(f.product(), Some(&cid(LIT)));
+                                assert_eq!(f.product_name(), Some("Lightning Terminal"));
+                                assert!(f.fix() == &unverified(&["0.15.0-alpha"]));
+                                assert!(
+                                    f.questions()
+                                        == [
+                                            INTERCEPTOR,
+                                            UNREADABLE_VERSION,
+                                            BUNDLE,
+                                            "Which Taproot Assets daemon (tapd) version does this Lightning Terminal contain?",
+                                        ]
+                                );
+                            }
                             LIT => check_lnd_questions(f, BUNDLE),
                             "nutshell" if release.as_str() != payload => assert!(
                                 f.questions()
@@ -2211,26 +2480,19 @@ mod curation {
             assert!(w.advisory().as_str() == id && w.source() == Source::GuardDogCorpus);
             assert!(!w.honoured(), "{id} {form}");
         }
-        for f in after.findings() {
-            assert!(id_of(f) == id && f.shown_advisory() == f.advisory());
-            assert_ne!(f.result(), NotAffected);
-            assert_eq!(f.severity().level(), SeverityLevel::Unknown);
-            assert!(!f.severity().stated());
-            // Alert is the loudest class, including for an optional fault.
-            assert_eq!(f.delivery(), Alert, "{id} {form}");
-        }
+        assert_eq!(after.verdicts().len(), 1);
+        let pair = &after.verdicts()[0];
+        assert!(pair.advisory().as_str() == id);
+        check_damaged_subjects(pair, after.findings(), form);
         if !listed && form == "e" {
             assert_eq!(before.findings().len(), after.findings().len());
         }
         for old in before.findings() {
-            let mut kept = after
+            let f = after
                 .findings()
                 .iter()
-                .filter(|f| f.advisory() == old.advisory() && f.subject() == old.subject());
-            let f = kept
-                .next()
+                .find(|f| f.advisory() == old.advisory() && f.subject() == old.subject())
                 .unwrap_or_else(|| panic!("{id} {form}: lost finding"));
-            assert!(kept.next().is_none(), "{id} {form}: duplicate");
             if form == "e" {
                 assert_eq!(f.result(), old.result());
                 assert!(f.fix() == old.fix());
@@ -2239,6 +2501,45 @@ mod curation {
                 assert_eq!(f.result(), Affected, "{id} {form}");
             }
         }
+    }
+
+    fn check_damaged_subjects(pair: &PairVerdict, actual: &[Finding], form: &str) {
+        let id = pair.advisory().as_str();
+        // Damage may open a subject even if there was nothing to preserve.
+        check_subjects(id, std::slice::from_ref(pair), actual);
+        for f in actual {
+            assert_eq!(f.severity().level(), SeverityLevel::Unknown);
+            assert!(!f.severity().stated());
+            // Alert is the loudest class, including for an optional fault.
+            assert_eq!(f.delivery(), Alert, "{id} {form}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "missing subject")]
+    fn damage_judge_rejects_a_missing_new_finding() {
+        // Core 28.1 is beyond 25.0. Changing the reviewed High rating
+        // invalidates that clearance even though the range is unchanged.
+        let original = on_lab(OLD, corpus_copy(C35202, |_| {}));
+        assert!(original.findings().is_empty());
+        let copy = on_lab(
+            OLD,
+            corpus_copy(C35202, |j| {
+                j["database_specific"]["vendor_severity"] = json!("Low");
+            }),
+        );
+        let f = only(&copy);
+        assert_alert(f, instance("bitcoin-core"), PossiblyAffected);
+        assert!(
+            f.questions()
+                == [
+                    "Guard Dog could not read all of this advisory. Is Bitcoin Core installed here, and which version?"
+                ]
+        );
+        let pair = &copy.verdicts()[0];
+        check_damaged_subjects(pair, copy.findings(), "i-record");
+        // Dropping only the new subject must fail the very same judge.
+        check_damaged_subjects(pair, original.findings(), "i-record");
     }
 
     fn exercise(series: &Series, name: &str, s: &Setup, products: &Products) {
@@ -2778,6 +3079,7 @@ mod mutants {
             } else {
                 withheld(r) != Tri::False
             };
+            let history = history_gate(s, r);
             for sv in pair.subjects() {
                 let combined = sv.combined();
                 let result = combined.result();
@@ -2827,7 +3129,7 @@ mod mutants {
                     && (!damaged || change == M6)
                     && !gate
                     && !combined.uncertain_applied()
-                    && !combined.history_applied()
+                    && (!history.is_bound() || history.is_cleared())
                     && !combined.coverage_applied()
                     && (required == Tri::True || change == IgnoreRequired)
                     && sv.version() == PairVersion::Unknown

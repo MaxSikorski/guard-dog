@@ -133,7 +133,8 @@ impl Finding {
         self.delivery
     }
 
-    /// Fix advice checked for this subject.
+    /// Fix advice for the named product. On repeated records, every active
+    /// copy must support the same visible advice for this subject.
     pub fn fix(&self) -> &FixAdvice {
         &self.fix
     }
@@ -246,6 +247,7 @@ struct Matched<'a> {
     record: &'a Record,
     pair: PairVerdict,
     damaged: bool,
+    history_open: bool,
     severity: SeverityCall,
 }
 
@@ -254,11 +256,10 @@ impl Matched<'_> {
         if !self.record.advisory().is_withdrawn() {
             return None;
         }
-        let history = history_gate(self.setup, self.record);
         Some(Withdrawal {
             advisory: self.pair.advisory().clone(),
             source: self.record.source(),
-            honoured: !self.damaged && (!history.is_bound() || history.is_cleared()),
+            honoured: !self.damaged && !self.history_open,
         })
     }
 
@@ -271,7 +272,9 @@ impl Matched<'_> {
             && !self.damaged
             && !combined.withheld_applied()
             && !combined.uncertain_applied()
-            && !combined.history_applied()
+            // An open history matters even if the version was already
+            // uncertain and the gate had no clearance to overturn.
+            && !self.history_open
             && !combined.coverage_applied()
             && subject.conditions().required() == Tri::True
             && subject.version() == PairVersion::Unknown
@@ -299,8 +302,9 @@ impl Matched<'_> {
             .iter()
             .filter(|a| a.subject() == key)
             .collect();
-        // Answers are in entry order. An in-range answer outranks an open
-        // question, even if the question came from an earlier entry.
+        // Keep entry order within a class. After a hit, prefer a question
+        // about the subject itself over one about a component it may contain.
+        let mut open = answers.iter().copied().filter(|a| a.question().is_some());
         let deciding = answers
             .iter()
             .copied()
@@ -310,15 +314,16 @@ impl Matched<'_> {
                     EntryOutcome::Version(VersionEvidence::InRange(_))
                 )
             })
-            .or_else(|| answers.iter().copied().find(|a| a.question().is_some()));
-        let (product, fix) = match deciding {
-            Some(answer) => (
-                answer.product(),
-                fix_for_subject(self.setup, self.products, self.record, key),
-            ),
-            // A gate can raise even a subject with only absence answers.
-            // Keep its question without attributing a version or a fix.
-            None => (key.product(), FixAdvice::NoneNamed),
+            .or_else(|| open.clone().find(|a| a.product() == key.product()))
+            .or_else(|| open.next());
+        // A gate can raise a subject with only absence answers. A component
+        // question can name an upstream product. Neither licenses a release
+        // of the subject's own product alongside that question.
+        let product = deciding.map_or_else(|| key.product(), EntryAnswer::product);
+        let fix = if deciding.is_some() && product.is_some() && product == key.product() {
+            fix_for_subject(self.setup, self.products, self.record, key)
+        } else {
+            FixAdvice::NoneNamed
         };
         let calls = subject.conditions().calls();
         let (required, exposure_notes) = calls.iter().cloned().partition(ConditionCall::required);
@@ -430,8 +435,105 @@ fn refused_finding(
     }
 }
 
+/// Findings for one source and readable id. Count every active intake, even
+/// a refusal or one that clears this setup. A copy with no finding here may
+/// still consider a proposed upgrade affected.
+#[derive(Default)]
+struct Copies {
+    active: usize,
+    subjects: BTreeMap<AnswerSubject, Vec<Finding>>,
+}
+
+impl Copies {
+    fn add(&mut self, findings: impl IntoIterator<Item = Finding>) {
+        self.active += 1;
+        for finding in findings {
+            self.subjects
+                .entry(finding.subject.clone())
+                .or_default()
+                .push(finding);
+        }
+    }
+
+    fn finish(self) -> impl Iterator<Item = Finding> {
+        self.subjects
+            .into_values()
+            .filter_map(move |group| consolidate(group, self.active))
+    }
+}
+
+// Two hidden boundaries both read SeeAdvisory. Only visible releases can
+// establish agreement without exposing or reinterpreting the file text.
+fn comparable(advice: &FixAdvice) -> bool {
+    use crate::FixVersion::Release;
+    use FixAdvice::{FixedIn, LastAffected, NamedFixes, NoneNamed, NoneVerified};
+    match advice {
+        FixedIn(fix) => matches!(fix.version(), Release(_)),
+        LastAffected(version) => matches!(version, Release(_)),
+        NamedFixes(versions) | NoneVerified(versions) => {
+            versions.iter().all(|v| matches!(v, Release(_)))
+        }
+        NoneNamed => false,
+    }
+}
+
+fn consolidate(mut group: Vec<Finding>, active: usize) -> Option<Finding> {
+    if active == 1 {
+        return group.pop();
+    }
+
+    // Use the strongest verdict's product and condition calls. Break ties
+    // in favour of the loudest delivery, then a direct product answer.
+    let priority = |f: &Finding| match f.delivery {
+        Delivery::Alert => 2,
+        Delivery::UnverifiedOnly => 1,
+        Delivery::Quiet => 0,
+    };
+    let loudest = group.iter().max_by_key(|f| priority(f))?.delivery;
+    let severity = group.iter().min_by_key(|f| f.severity.level())?.severity;
+    let count = group.len();
+    let (index, _) = group.iter().enumerate().max_by_key(|(_, f)| {
+        (
+            f.result,
+            priority(f),
+            f.product.as_ref() == f.subject.product(),
+            &f.product,
+        )
+    })?;
+    let mut best = group.swap_remove(index);
+    best.delivery = loudest;
+    best.severity = severity;
+    if count != active
+        || !comparable(&best.fix)
+        || group
+            .iter()
+            .any(|f| f.product != best.product || f.fix != best.fix)
+    {
+        best.fix = FixAdvice::NoneNamed;
+    }
+    if best.result == Verdict::PossiblyAffected {
+        for f in &mut group {
+            best.questions.append(&mut f.questions);
+        }
+        best.questions.sort();
+        best.questions.dedup();
+    }
+    let evidence: Vec<_> = std::iter::once(&best)
+        .chain(&group)
+        .map(Finding::evidence)
+        .collect();
+    best.evidence = merged(&evidence);
+    Some(best)
+}
+
 /// Match all the intakes on one setup and classify their findings for delivery.
 /// A withdrawal can suppress only its own record's findings, never its verdict.
+/// Repeated copies produce one finding per source, readable id and subject.
+/// The strongest result and loudest delivery win independently. Open subjects
+/// carry every distinct question. Conditions and local prose come from the
+/// selected record, with the other decisions still available in the verdicts.
+/// The report retains each intake's verdict, refusal and withdrawal. Different
+/// sources remain separate, as do refusals without an id.
 pub fn findings(setup: &Setup, products: &Products, intakes: &[Intake]) -> MatchReport {
     let mut report = MatchReport {
         findings: Vec::new(),
@@ -439,8 +541,14 @@ pub fn findings(setup: &Setup, products: &Products, intakes: &[Intake]) -> Match
         withdrawn: Vec::new(),
         refused: Vec::new(),
     };
+    let mut corpus = BTreeMap::<AdvisoryId, Copies>::new();
+    let mut external = BTreeMap::new();
     for intake in intakes {
         let source = intake.source();
+        let groups = match source {
+            Source::GuardDogCorpus => &mut corpus,
+            Source::External => &mut external,
+        };
         // A refused corpus file can have both a refusal and a reviewed
         // record. Only use the parser's package hints if there is no record.
         if let Some(refusal) = intake.refusal() {
@@ -451,31 +559,43 @@ pub fn findings(setup: &Setup, products: &Products, intakes: &[Intake]) -> Match
         }
         let Some(record) = intake.record() else {
             if let Some(refusal) = intake.refusal() {
-                report
-                    .findings
-                    .extend(refused_findings(setup, products, source, refusal));
+                let items = refused_findings(setup, products, source, refusal);
+                if let Some(id) = &refusal.id {
+                    groups.entry(id.clone()).or_default().add(items);
+                } else {
+                    report.findings.extend(items);
+                }
             }
             continue;
         };
+        let history = history_gate(setup, record);
         let matched = Matched {
             setup,
             products,
             record,
             pair: match_pair(setup, products, record),
             damaged: record_damaged(record, products),
+            history_open: history.is_bound() && !history.is_cleared(),
             severity: severity(record, products),
         };
         let withdrawal = matched.withdrawal();
         if !withdrawal.as_ref().is_some_and(Withdrawal::honoured) {
-            for subject in matched.pair.subjects() {
-                if subject.combined().result() != Verdict::NotAffected {
-                    report.findings.push(matched.finding(subject));
-                }
-            }
+            let items = matched
+                .pair
+                .subjects()
+                .iter()
+                .filter(|s| s.combined().result() != Verdict::NotAffected)
+                .map(|s| matched.finding(s));
+            groups
+                .entry(matched.pair.advisory().clone())
+                .or_default()
+                .add(items);
         }
         report.withdrawn.extend(withdrawal);
         report.verdicts.push(matched.pair);
     }
+    let groups = corpus.into_values().chain(external.into_values());
+    report.findings.extend(groups.flat_map(Copies::finish));
     report
         .verdicts
         .sort_by(|a, b| a.advisory().cmp(b.advisory()));
