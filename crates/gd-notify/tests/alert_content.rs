@@ -1,7 +1,16 @@
 //! Synthetic values for the alert-content check. Failures identify rows and shapes only.
 
+mod common;
+
 use Shape::*;
+use gd_core::{Untrusted, catalog::scan_secret_shapes};
+use gd_notify::alert::{
+    Alert, AlertParts, Chain, MatchResult, Severity, plan_dms, plan_dms_noting,
+};
 use gd_notify::content::{Shape, check, shapes};
+use gd_notify::relay::RelayUrl;
+use gd_notify::{Clock, Entropy, NotifyError, test_support};
+use std::{fs, path::PathBuf};
 
 #[test]
 fn names_and_refusals_are_fixed() {
@@ -305,5 +314,377 @@ fn long_repeats_are_scanned_without_panic() {
         let mut text = pattern.repeat(SIZE.div_ceil(pattern.len()));
         text.truncate(SIZE);
         assert_eq!(check(&text), expected, "row {row}");
+    }
+}
+
+const CHECKED: u64 = 1_795_000_000;
+
+fn parts() -> AlertParts {
+    AlertParts {
+        product: "LND",
+        version: "0.18.4-beta".to_owned(),
+        chain: Chain::Regtest,
+        advisory_id: "x_lightning-labs-example-1".to_owned(),
+        result: MatchResult::Affected,
+        severity: Severity::High,
+        fixed_in: Some("0.18.5-beta".to_owned()),
+        summary: Untrusted::new("A crafted invoice can crash the node.".to_owned()),
+        playbook: Untrusted::new("1. Stop LND. 2. Install the new release.".to_owned()),
+        question: None,
+        checked_at: CHECKED,
+        blind_spots: vec!["Container images were not checked."],
+    }
+}
+
+// A high-severity regtest example with the exact prose of one shipped record.
+fn reviewed_parts() -> AlertParts {
+    AlertParts {
+        version: "0.20.0-beta".to_owned(),
+        advisory_id: "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall".to_owned(),
+        fixed_in: Some("0.20.1-beta".to_owned()),
+        summary: Untrusted::new("LND: a flood of malformed channel announcements can stall the node's gossip processing".to_owned()),
+        playbook: Untrusted::new(concat!(
+            "Check the LND version. ",
+            "If it is 0.19.0-beta up to (not including) 0.20.1-beta, update to 0.20.1-beta or later. ",
+            "If gossip seems stuck in the meantime, restart LND."
+        ).to_owned()),
+        blind_spots: vec!["No network exposure check was run."],
+        ..parts()
+    }
+}
+
+const QUESTION: &str = "Is port 9735 open?";
+
+fn refused_parts() -> AlertParts {
+    AlertParts {
+        version: "0.18.3-beta.rc821432704172032000".to_owned(),
+        ..reviewed_parts()
+    }
+}
+
+#[test]
+fn every_fixture_message_passes() {
+    for (row, question) in [None, Some(QUESTION)].into_iter().enumerate() {
+        let text = Alert::render_fixture(AlertParts {
+            question: question.map(|q| Untrusted::new(q.to_owned())),
+            ..parts()
+        })
+        .unwrap_or_else(|_| panic!("fixture row {row}"));
+        assert_eq!(check(&text), Ok(()), "fixture row {row}");
+    }
+
+    let mut alerts: Vec<_> = (0..23)
+        .map(|row| {
+            Alert::new(AlertParts {
+                version: format!("0.19.{row}-beta"),
+                ..reviewed_parts()
+            })
+            .unwrap_or_else(|_| panic!("alert row {row}"))
+        })
+        .collect();
+    alerts.push(
+        Alert::new(AlertParts {
+            severity: Severity::Medium,
+            ..reviewed_parts()
+        })
+        .expect("alert row 23"),
+    );
+    let messages = plan_dms_noting(&alerts, 2);
+    assert_eq!(messages.len(), 21);
+    let summary = &messages[20];
+    assert!(summary.contains("3 more findings"), "row 20");
+    assert!(
+        summary.contains("1 medium or low finding not sent"),
+        "row 20"
+    );
+    assert!(summary.contains("2 findings not sent because"), "row 20");
+    for (row, message) in messages.iter().enumerate() {
+        assert_eq!(check(message), Ok(()), "message row {row}");
+    }
+}
+
+#[test]
+fn every_corpus_record_passes_as_an_alert() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../advisories/corpus");
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .expect("corpus directory")
+        .map(|entry| entry.expect("corpus entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 23);
+    for (row, path) in files.iter().enumerate() {
+        let name = path.file_name().expect("corpus file name");
+        let bytes = fs::read(path).unwrap_or_else(|_| panic!("{name:?} row {row}"));
+        let record: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{name:?} row {row}"));
+        let id = record["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+        let summary = record["summary"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+        let steps = record["database_specific"]["guard_dog"]["playbook"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+        let playbook = steps
+            .iter()
+            .map(|step| {
+                step.as_str()
+                    .unwrap_or_else(|| panic!("{name:?} row {row}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = Alert::render_fixture(AlertParts {
+            advisory_id: id.to_owned(),
+            summary: Untrusted::new(summary.to_owned()),
+            playbook: Untrusted::new(playbook),
+            ..parts()
+        })
+        .unwrap_or_else(|_| panic!("{name:?} row {row}"));
+        assert_eq!(check(&text), Ok(()), "{name:?} row {row}");
+    }
+}
+
+#[test]
+fn a_planted_value_in_any_outside_field_refuses_the_whole_run() {
+    let clean = vec![Alert::render_fixture(parts()).unwrap(); 3];
+    assert!(test_support::checked_messages(clean.clone()) == Ok(clean.clone()));
+
+    let rows: Vec<_> = table_a().into_iter().chain(table_b()).collect();
+    for (row, shape) in Shape::ALL.into_iter().enumerate() {
+        let (_, value) = rows
+            .iter()
+            .find(|(kind, _)| *kind == shape)
+            .unwrap_or_else(|| panic!("row {row} {shape:?}"));
+        for placement in 0..4 {
+            let case = 4 * row + placement;
+            let mut fixture = parts();
+            match placement {
+                0 => {
+                    fixture.summary =
+                        Untrusted::new(format!("{} {value}", fixture.summary.expose_untrusted()))
+                }
+                1 => {
+                    fixture.playbook =
+                        Untrusted::new(format!("{} {value}", fixture.playbook.expose_untrusted()))
+                }
+                2 => fixture.question = Some(Untrusted::new(format!("{QUESTION} {value}"))),
+                _ => {
+                    fixture.playbook =
+                        Untrusted::new(format!("{}\n{value}", fixture.playbook.expose_untrusted()))
+                }
+            }
+            let text =
+                Alert::render_fixture(fixture).unwrap_or_else(|_| panic!("row {case} {shape:?}"));
+            if placement == 3 {
+                assert!(
+                    text.contains(&format!(r"\n{value}")),
+                    "row {case} {shape:?}"
+                );
+            }
+            let mut messages = clean.clone();
+            messages[case % 3] = text;
+            // Never print the returned messages, even if the gate fails open.
+            assert!(
+                matches!(test_support::checked_messages(messages),
+                    Err(error) if error == NotifyError::Refused(shape.refusal())
+                        && !error.to_string().contains(value)),
+                "row {case} {shape:?}"
+            );
+        }
+    }
+
+    let real = Alert::new(reviewed_parts()).unwrap();
+    let refused = Alert::new(refused_parts()).unwrap();
+    assert_eq!(shapes(&refused.render()), vec![ChannelId], "row 56");
+    let chains = [Chain::Regtest];
+    assert!(
+        test_support::planned_messages(&[real.clone(), refused, real.clone()], &chains)
+            == Err(NotifyError::Refused(ChannelId.refusal())),
+        "row 56 {ChannelId:?}"
+    );
+    let alerts = [real.clone(), real];
+    assert!(
+        test_support::planned_messages(&alerts, &chains) == Ok(plan_dms(&alerts)),
+        "row 57"
+    );
+}
+
+#[test]
+fn a_refused_message_is_never_wrapped_or_sent() {
+    struct TestClock;
+    impl Clock for TestClock {
+        fn now_unix(&self) -> Result<u64, NotifyError> {
+            Err(NotifyError::Invalid("test clock"))
+        }
+    }
+    struct TestEntropy;
+    impl Entropy for TestEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
+            Err(NotifyError::Entropy)
+        }
+    }
+
+    let sender = test_support::keys_generate(&mut common::SeqEntropy(1)).unwrap();
+    let recipient = sender.public_x().unwrap();
+    let relay = RelayUrl::parse("ws://strfry:7777").unwrap();
+    let send = |alerts: &[Alert]| {
+        test_support::send_alerts_with(
+            &relay,
+            &sender,
+            &recipient,
+            alerts,
+            &[Chain::Regtest],
+            &TestClock,
+            &mut TestEntropy,
+        )
+        .err()
+    };
+    let real = Alert::new(reviewed_parts()).unwrap();
+    let refused = Alert::new(refused_parts()).unwrap();
+    assert!(
+        send(&[real.clone(), refused]) == Some(NotifyError::Refused(ChannelId.refusal())),
+        "row 0 {ChannelId:?}"
+    );
+    assert!(
+        matches!(
+            send(&[real]),
+            Some(NotifyError::Invalid("test clock") | NotifyError::Entropy)
+        ),
+        "row 1"
+    );
+}
+
+#[test]
+fn the_check_agrees_with_gd_cores_public_scan() {
+    let samples = [
+        (ExtendedKey, format!("xpub{}", "Q".repeat(24))),
+        (NostrKey, format!("nsec1{}", "q".repeat(24))),
+        (LongHex, "ab".repeat(32)),
+        (SecretToken, format!("ASIA{}", "Q".repeat(16))),
+        (OnionName, "qqqq.onion".into()),
+        (KeyBlock, concat!("-----BEGIN ", "PRIVATE KEY-----").into()),
+        (PaymentString, format!("lnbc1{}", "q".repeat(10))),
+        (PaymentString, format!("cashuA{}", "q".repeat(12))),
+        // Also a mixed-case token, but long hex comes first in refusal order.
+        (LongHex, "Aa1".repeat(14)),
+        (IpAddress, "10.0.0.1".into()),
+        (IpAddress, "fd00::1".into()),
+    ];
+    let catalog_refuses = |s: &str| scan_secret_shapes(&format!("x = \"{s}\"\n")).is_err();
+    for (row, (shape, sample)) in samples.iter().enumerate() {
+        assert_eq!(check(sample), Err(*shape), "row {row}");
+        assert!(catalog_refuses(sample), "row {row} {shape:?}");
+    }
+    // The catalog's seed-word rule also catches ordinary playbook prose.
+    // The alert check deliberately lets these twelve words through.
+    let prose = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    assert!(catalog_refuses(prose), "row 11");
+    assert_eq!(check(prose), Ok(()), "row 11");
+}
+
+// SplitMix64 keeps every round reproducible, including on 32-bit hosts.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
+        choices[self.below(choices.len())]
+    }
+
+    fn body(&mut self, alphabet: &[u8], min: usize, max: usize) -> String {
+        let len = min + self.below(max - min + 1);
+        (0..len).map(|_| char::from(self.pick(alphabet))).collect()
+    }
+
+    fn planted_value(&mut self, shape: Shape) -> String {
+        const BECH: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        match shape {
+            ExtendedKey => format!(
+                "{}{}",
+                self.pick(&["tpub", "tprv", "Vpub"]),
+                self.body(BASE58, 20, 48)
+            ),
+            NostrKey => format!(
+                "{}{}",
+                self.pick(&["npub1", "NOTE1", "naddr1"]),
+                self.body(BECH, 20, 48)
+            ),
+            BitcoinAddress => format!("bcrt1{}", self.body(BECH, 11, 42)),
+            PaymentString => format!("lnbcrt{}{}", self.below(10), self.body(BECH, 1, 32)),
+            LongHex => self.body(b"0123456789abcdefABCDEF", 32, 64),
+            KeyBlock => format!(
+                "-----{} CERTIFICATE-----",
+                self.pick(&["BEGIN", "begin", "bEgIn"])
+            ),
+            SecretToken => format!("Zz9{}", self.body(b"abcXYZ123+/=_-", 37, 60)),
+            OnionName => format!(
+                "{}.onion",
+                self.body(b"abcdefghijklmnopqrstuvwxyz234567", 1, 32)
+            ),
+            IpAddress if self.below(2) == 0 => {
+                format!(
+                    "10.{}.{}.{}",
+                    self.below(256),
+                    self.below(256),
+                    self.below(256)
+                )
+            }
+            IpAddress => {
+                let bits = (u128::from(self.next()) << 64) | u128::from(self.next());
+                std::net::Ipv6Addr::from(bits).to_string()
+            }
+            HostPort => format!("gd-test.example:{}", 1 + self.below(65_535)),
+            Link => format!("https://example.invalid/{}", self.below(1000)),
+            FilePath => format!("/data/gd/{}", self.below(1000)),
+            Amount => format!(
+                "{}{}{}",
+                self.below(1_000_000),
+                self.pick(&["", " "]),
+                self.pick(&["BTC", "sats", "msat", "satoshi"])
+            ),
+            ChannelId => self.body(b"0123456789", 15, 20),
+        }
+    }
+}
+
+#[test]
+fn seeded_values_are_always_caught_and_prose_never_is() {
+    let mut rng = SplitMix64(0x5EED_0004);
+    let words: Vec<_> = "check the node after each update and before you start \
+        use new release with this service keep an eye on \
+        any change to your setup restart only when it is \
+        safe then read all steps again open local report now \
+        0.18.4-beta port 8080 12:00 2026-11-17 and/or std::bad_alloc"
+        .split_ascii_whitespace()
+        .collect();
+    assert_eq!(words.len(), 40 + 7);
+    for round in 0..2_000 {
+        let mut sentence: Vec<_> = (0..2 + rng.below(19)).map(|_| rng.pick(&words)).collect();
+        let found = shapes(&sentence.join(" "));
+        assert!(found.is_empty(), "round {round} {found:?}");
+
+        let shape = rng.pick(&Shape::ALL);
+        let value = rng.planted_value(shape);
+        sentence.insert(1 + rng.below(sentence.len() - 1), &value);
+        let found = shapes(&sentence.join(" "));
+        assert!(
+            found.contains(&shape),
+            "round {round} {shape:?} got {found:?}"
+        );
     }
 }
