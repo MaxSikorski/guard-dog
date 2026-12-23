@@ -1,11 +1,13 @@
+use super::format;
 use super::{
     ABOVE_UNREADABLE, DIR_CHANGED_INSTALL, KEY_FILE_NAME, KEY_OTHER_FS, Mount, OLD_KERNEL,
     STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
-    ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
-    check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
-    landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
+    all_digits, ancestor_crossing_allowed, can_replace_legacy, check_new_link, check_passed_dir,
+    check_path_text, check_state_dir_meta, check_state_mount, crossing_allowed, deleted_temporary,
+    fs_magic, full_process_view, is_stale, is_temp_name, landed_on, owners_match, parse_mountinfo,
+    proc_field, proc_fs_may_be_crossed, refuse, segments, should_upgrade, writes_inode,
 };
-use crate::encoding::{hex_encode, hex32_secret};
+use crate::encoding::hex_encode;
 use crate::{Entropy, Keys, NotifyError};
 use rustix::fs::{
     AtFlags, Dir, Mode, OFlags, ResolveFlags, Statx, StatxFlags, fchmod, fstatfs, fsync, linkat,
@@ -48,6 +50,7 @@ struct Seen {
     ino: u64,
     uid: u32,
     mode: u32,
+    links: Option<u32>,
     mtime: Option<i64>,
 }
 
@@ -63,6 +66,7 @@ impl Seen {
             ino: s.stx_ino,
             uid: s.stx_uid,
             mode: u32::from(s.stx_mode),
+            links: reported.contains(StatxFlags::NLINK).then_some(s.stx_nlink),
             mtime: reported
                 .contains(StatxFlags::MTIME)
                 .then_some(s.stx_mtime.tv_sec),
@@ -377,6 +381,19 @@ fn probe_key(dir: &StateDir) -> Result<Option<Seen>, NotifyError> {
 const KEY_MODE: &str = "the key file must be readable and writable by its owner only (0600)";
 
 fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
+    read_key_file(dir, euid).map(|loaded| loaded.keys)
+}
+
+struct Loaded {
+    keys: Keys,
+    file: Seen,
+    // Pin the inode through the upgrade so its number cannot be reused.
+    _opened: fs::File,
+    legacy: bool,
+    original: Zeroizing<[u8; 32]>,
+}
+
+fn read_key_file(dir: &StateDir, euid: u32) -> Result<Loaded, NotifyError> {
     let before = probe_key(dir)?.ok_or(refuse("cannot look at the key file"))?;
     if before.mode & S_IFMT != S_IFREG {
         return Err(refuse(KEY_NOT_REGULAR));
@@ -414,9 +431,8 @@ fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
         return Err(refuse(KEY_MODE));
     }
     let mut file = fs::File::from(fd);
-    // A fixed wiped buffer, never a growing string: 64 hex characters, an
-    // optional newline, and one byte more to notice a file that is too long.
-    let mut buf = Zeroizing::new([0u8; 66]);
+    // One byte beyond the limit lets the parser detect an oversized file.
+    let mut buf = Zeroizing::new([0u8; format::READ_BUF_BYTES]);
     let mut len = 0usize;
     while len < buf.len() {
         let room = buf
@@ -429,12 +445,15 @@ fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
             Err(_) => return Err(refuse("the key file is not text")),
         }
     }
-    let text = buf.get(..len).ok_or(refuse("the key file is not text"))?;
-    let text = text.strip_suffix(b"\n").unwrap_or(text);
-    let text = std::str::from_utf8(text).map_err(|_| refuse("the key file is not text"))?;
-    // Decoded once, into a wiped buffer; the text is never echoed.
-    let bytes = hex32_secret(text).map_err(|_| refuse("the key file does not hold a key"))?;
-    Keys::from_secret_bytes(&bytes).map_err(|_| refuse("the key file does not hold a valid key"))
+    let bytes = buf.get(..len).ok_or(refuse("the key file is not text"))?;
+    let parsed = format::parse(bytes)?;
+    Ok(Loaded {
+        keys: Keys::from_key_file(&parsed)?,
+        file: after,
+        _opened: file,
+        legacy: parsed.form == format::Form::V1,
+        original: parsed.secret,
+    })
 }
 
 fn remove_stale_temporaries(dir: &StateDir) {
@@ -534,16 +553,38 @@ fn dumpability_error(_: Errno) -> NotifyError {
     refuse("could not stop this process from being dumped")
 }
 
-pub(crate) fn load_or_create_with(
-    state_dir: &Path,
-    entropy: &mut dyn Entropy,
-) -> Result<Keys, NotifyError> {
+fn checked_system(state_dir: &Path) -> Result<(Vec<Mount>, RealSys), NotifyError> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(dumpability_error)?;
     check_path_text(state_dir)?;
     let proc = open_proc()?;
     let table = read_mount_table(proc.as_fd())?;
     let sys = RealSys::open(proc, &table)?;
+    Ok((table, sys))
+}
+
+pub(crate) fn load_or_create_with(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+) -> Result<Keys, NotifyError> {
+    let (table, sys) = checked_system(state_dir)?;
     load_or_create_as(state_dir, entropy, euid(), &table, &sys)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn load_fixture_with(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+) -> Result<Keys, NotifyError> {
+    let (table, sys) = checked_system(state_dir)?;
+    load_or_create_at(
+        state_dir,
+        entropy,
+        &crate::SystemClock,
+        euid(),
+        &table,
+        &sys,
+        |_, _| Some(false),
+    )
 }
 
 fn load_or_create_as(
@@ -553,27 +594,59 @@ fn load_or_create_as(
     table: &[Mount],
     sys: &dyn SysView,
 ) -> Result<Keys, NotifyError> {
+    load_or_create_at(
+        state_dir,
+        entropy,
+        &crate::SystemClock,
+        euid,
+        table,
+        sys,
+        legacy_writer,
+    )
+}
+
+fn temporary_name(entropy: &mut dyn Entropy) -> Result<String, NotifyError> {
+    let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
+    entropy.fill(&mut suffix)?;
+    Ok(format!("{TEMP_PREFIX}{}", hex_encode(&suffix)))
+}
+
+fn load_or_create_at(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+    clock: &dyn crate::Clock,
+    euid: u32,
+    table: &[Mount],
+    sys: &dyn SysView,
+    check_writer: fn(&Loaded, u32) -> Option<bool>,
+) -> Result<Keys, NotifyError> {
     let dir = open_state_dir(state_dir, table, sys, euid)?;
-    let exists = probe_key(&dir)?.is_some();
-    remove_stale_temporaries(&dir);
-    if exists {
-        return read_key(&dir, euid);
+    if probe_key(&dir)?.is_some() {
+        let loaded = read_key_file(&dir, euid)?;
+        let upgrade = should_upgrade(loaded.legacy, loaded.file.links);
+        // Even a stale temporary may be the other name of a version 1
+        // installation in progress. Preserve that evidence for later loads.
+        if !loaded.legacy || upgrade {
+            remove_stale_temporaries(&dir);
+        }
+        if !upgrade {
+            return Ok(loaded.keys);
+        }
+        let writer = check_writer(&loaded, euid);
+        return match upgrade_v1(&dir, &loaded, euid, entropy, writer)? {
+            Upgrade::Done | Upgrade::NotWritten => Ok(loaded.keys),
+            Upgrade::FileChanged => read_key(&dir, euid),
+        };
     }
     let keys = Keys::generate(entropy)?;
-    // Reserve 65 bytes up front so adding the newline never leaves an
-    // unwiped copy behind in a discarded allocation.
-    let mut line = Zeroizing::new(String::with_capacity(65));
-    line.push_str(&keys.secret_hex());
-    line.push('\n');
-    let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
-    let (temporary, _file, temp) = create_temporary(
-        &dir,
-        || {
-            entropy.fill(&mut suffix)?;
-            Ok(format!("{TEMP_PREFIX}{}", hex_encode(&suffix)))
-        },
-        line.as_bytes(),
-    )?;
+    let created = clock
+        .now_unix()
+        .ok()
+        .filter(|t| *t <= format::MAX_CREATED)
+        .unwrap_or(0);
+    let text = keys.key_file_text(created)?;
+    let (temporary, _file, temp) =
+        create_temporary(&dir, || temporary_name(entropy), text.as_bytes())?;
     // Install the complete, synced file without replacing another run's key.
     let linked = linkat(
         &dir.fd,
@@ -601,11 +674,244 @@ fn load_or_create_as(
     match linked {
         Ok(()) => {
             verify_installed(&dir, &temp)?;
+            // Cleaning an empty store earlier could unlink a legacy writer's
+            // temporary just after it linked it to notify.key.
+            remove_stale_temporaries(&dir);
             Ok(keys)
         }
         Err(Errno::EXIST) => read_key(&dir, euid),
         Err(_) => Err(refuse("cannot create the key file")),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Upgrade {
+    Done,
+    NotWritten,
+    FileChanged,
+}
+
+// An old creator holds its O_WRONLY descriptor from before linkat until
+// after the last possible unlink. Once this particular inode is installed,
+// no other Guard Dog can start creating it. Its number is pinned by Loaded.
+// A second old loader can erase the temporary name, but not this descriptor.
+fn legacy_writer(loaded: &Loaded, uid: u32) -> Option<bool> {
+    let proc = open_proc().ok()?;
+    let mount = seen(proc.as_fd()).ok()?.mnt_id;
+    let table = read_mount_table(proc.as_fd()).ok()?;
+    let root = table
+        .iter()
+        .find(|m| m.id == mount && m.fstype == b"proc")?;
+    let me = openat2(
+        &proc,
+        "self",
+        PROC_DIR,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+    )
+    .ok()?;
+    let namespace = |name: &str| {
+        let fd = open_name(me.as_fd(), OsStr::new(name), WALK).ok()?;
+        Some(readlinkat(fd, "", Vec::new()).ok()?.into_bytes())
+    };
+    if !full_process_view(
+        &namespace("ns/pid")?,
+        &namespace("ns/user")?,
+        &root.super_opts,
+    ) {
+        return None;
+    }
+
+    // Bound the work on a busy host. Only kernel-generated numeric IDs
+    // are used, never a descriptor's target path or a process name.
+    let mut remaining = 65_536usize;
+    if local_installer(me.as_fd(), &mut remaining).ok()? {
+        return Some(true);
+    }
+
+    let mut found_self = false;
+    let result = any_proc_entry(proc.as_fd(), ".", &mut remaining, |pid, remaining| {
+        if pid == std::process::id() {
+            found_self = true;
+            return Ok(false);
+        }
+        let task = openat2(&proc, pid.to_string(), PROC_DIR, Mode::empty(), WALK)?;
+        peer_writer(task.as_fd(), uid, loaded.file.ino, remaining)
+    })
+    .ok()?;
+    (result || found_self).then_some(result)
+}
+
+fn local_installer(me: BorrowedFd<'_>, remaining: &mut usize) -> Result<bool, Errno> {
+    // A non-dumpable process may lack access even to its own fdinfo.
+    // Its fd links are accessible to the process itself. Never follow one.
+    let local = openat2(me, "fd", PROC_DIR, Mode::empty(), WALK)?;
+    any_proc_entry(local.as_fd(), ".", remaining, |number, _| {
+        let name = number.to_string();
+        let link = open_name(local.as_fd(), OsStr::new(&name), WALK)?;
+        let s = statx(
+            &link,
+            "",
+            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+            STAT_MASK,
+        )?;
+        if !StatxFlags::from_bits_retain(s.stx_mask).contains(StatxFlags::MODE) {
+            return Err(Errno::INVAL);
+        }
+        if s.stx_mode & 0o200 == 0 {
+            return Ok(false);
+        }
+        let target = readlinkat(link, "", Vec::new())?;
+        Ok(deleted_temporary(target.to_bytes()))
+    })
+}
+
+fn peer_writer(
+    task: BorrowedFd<'_>,
+    uid: u32,
+    inode: u64,
+    remaining: &mut usize,
+) -> Result<bool, Errno> {
+    // A thread can have its own descriptor table.
+    any_proc_entry(task, "task", remaining, |tid, remaining| {
+        let thread = openat2(task, format!("task/{tid}"), PROC_DIR, Mode::empty(), WALK)?;
+        let mut status = Zeroizing::new([0u8; 512]);
+        let header = proc_header(thread.as_fd(), "status", status.as_mut_slice())?;
+        let owner = proc_field(header, b"Uid:")
+            .and_then(|ids| ids.split_ascii_whitespace().nth(1))
+            .and_then(|id| id.parse::<u32>().ok())
+            .ok_or(Errno::INVAL)?;
+        if owner != uid {
+            return Ok(false);
+        }
+        // An older Guard Dog normally forbids inspection. Permission
+        // denied, missing fields and other incomplete evidence all defer.
+        any_proc_entry(thread.as_fd(), "fdinfo", remaining, |number, _| {
+            let mut info = Zeroizing::new([0u8; 128]);
+            let name = format!("fdinfo/{number}");
+            let header = proc_header(thread.as_fd(), &name, info.as_mut_slice())?;
+            writes_inode(header, inode).ok_or(Errno::INVAL)
+        })
+    })
+}
+
+fn proc_header<'a>(dir: BorrowedFd<'_>, name: &str, buf: &'a mut [u8]) -> Result<&'a [u8], Errno> {
+    let fd = openat2(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )?;
+    let n = rustix::io::read(fd, &mut *buf)?;
+    buf.get(..n).ok_or(Errno::INVAL)
+}
+
+fn any_proc_entry(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    remaining: &mut usize,
+    mut check: impl FnMut(u32, &mut usize) -> Result<bool, Errno>,
+) -> Result<bool, Errno> {
+    let fd = openat2(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )?;
+    for entry in Dir::read_from(&fd)? {
+        let entry = entry?;
+        let id = entry.file_name().to_bytes();
+        if !all_digits(id) {
+            continue;
+        }
+        *remaining = remaining.checked_sub(1).ok_or(Errno::OVERFLOW)?;
+        let number = std::str::from_utf8(id)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or(Errno::INVAL)?;
+        match check(number, remaining) {
+            // A process that exited or a descriptor that closed can no
+            // longer belong to an installer paused before its check.
+            Ok(false) => {}
+            Err(Errno::NOENT | Errno::SRCH) => {
+                // A missing child (such as fdinfo) of a *live* task
+                // instead means we couldn't inspect it.
+                if !matches!(
+                    entry.file_type(),
+                    rustix::fs::FileType::RegularFile | rustix::fs::FileType::Symlink
+                ) && !matches!(
+                    open_name(fd.as_fd(), OsStr::new(&number.to_string()), WALK),
+                    Err(Errno::NOENT | Errno::SRCH)
+                ) {
+                    return Err(Errno::INVAL);
+                }
+            }
+            Ok(true) => return Ok(true),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+fn upgrade_v1(
+    dir: &StateDir,
+    loaded: &Loaded,
+    euid: u32,
+    entropy: &mut dyn Entropy,
+    writer: Option<bool>,
+) -> Result<Upgrade, NotifyError> {
+    let still_installed = || {
+        matches!(
+            probe_key(dir),
+            Ok(Some(s)) if s.mode & S_IFMT == S_IFREG
+                && (s.mnt_id, s.ino) == (loaded.file.mnt_id, loaded.file.ino)
+                && should_upgrade(loaded.legacy, s.links)
+        )
+    };
+    if !can_replace_legacy(loaded.legacy, loaded.file.links, writer) {
+        return Ok(if still_installed() {
+            Upgrade::NotWritten
+        } else {
+            Upgrade::FileChanged
+        });
+    }
+    // Version 1 has no creation time. Zero makes concurrent upgrades identical.
+    let Ok(text) = loaded.keys.upgraded_key_file_text(&loaded.original) else {
+        return Ok(Upgrade::NotWritten);
+    };
+    let Ok((temporary, _file, _)) =
+        create_temporary(dir, || temporary_name(entropy), text.as_bytes())
+    else {
+        return Ok(Upgrade::NotWritten);
+    };
+    if !still_installed() {
+        let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
+        return Ok(Upgrade::FileChanged);
+    }
+    replace_and_confirm(dir, loaded, euid, &temporary)
+}
+
+fn replace_and_confirm(
+    dir: &StateDir,
+    loaded: &Loaded,
+    euid: u32,
+    temporary: &OsStr,
+) -> Result<Upgrade, NotifyError> {
+    if rustix::fs::renameat(&dir.fd, temporary, &dir.fd, KEY_FILE_NAME).is_err() {
+        let _ = unlinkat(&dir.fd, temporary, AtFlags::empty());
+        return Ok(Upgrade::NotWritten);
+    }
+
+    // After replacement, another upgrader can have installed the same key
+    // under a different inode. Confirm the sender through a full checked read.
+    fsync(&dir.fd).map_err(|_| refuse("cannot save the key file's folder entry"))?;
+    let installed = read_key_file(dir, euid)?;
+    if installed.legacy || installed.keys.public_x()? != loaded.keys.public_x()? {
+        return Err(refuse(DIR_CHANGED_INSTALL));
+    }
+    Ok(Upgrade::Done)
 }
 
 #[cfg(test)]
@@ -617,11 +923,54 @@ mod tests {
         clippy::panic
     )]
 
+    use super::super::format::vectors::{
+        PUBLIC_1F, PUBLIC_11, SECRET_1F, SECRET_11, V2_1F_0, V2_11_0,
+    };
     use super::super::{
         ABOVE_OPEN, STATE_NOT_DIR, ancestor_verdict, has_flag, key_mount_verdict, mounts_at,
     };
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+
+    struct Counter {
+        seed: u64,
+        calls: u64,
+    }
+
+    impl Entropy for Counter {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), NotifyError> {
+            for chunk in buf.chunks_mut(32) {
+                let block = Sha256::new()
+                    .chain_update(self.seed.to_be_bytes())
+                    .chain_update(self.calls.to_be_bytes())
+                    .finalize();
+                self.calls += 1;
+                chunk.copy_from_slice(&block[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NoEntropy {
+        calls: u64,
+    }
+
+    impl Entropy for NoEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
+            self.calls += 1;
+            Err(NotifyError::Entropy)
+        }
+    }
+
+    struct FixedClock(Result<u64, NotifyError>);
+
+    impl crate::Clock for FixedClock {
+        fn now_unix(&self) -> Result<u64, NotifyError> {
+            self.0
+        }
+    }
 
     fn real() -> (Vec<Mount>, RealSys) {
         let proc = open_proc().unwrap();
@@ -949,6 +1298,559 @@ mod tests {
         p
     }
 
+    fn private_file(path: &Path, text: &str) {
+        let mut file = fs::File::create_new(path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn make_hour_old(path: &Path) {
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    fn load_at_fixed_time(dir: &Path, entropy: &mut dyn Entropy) -> Keys {
+        let (table, sys) = real();
+        load_or_create_at(
+            dir,
+            entropy,
+            &FixedClock(Ok(1_795_000_000)),
+            euid(),
+            &table,
+            &sys,
+            |_, _| Some(false),
+        )
+        .unwrap()
+    }
+
+    fn key_bytes(path: &Path) -> Zeroizing<Vec<u8>> {
+        let mut file = fs::File::open(path).unwrap();
+        let len = usize::try_from(file.metadata().unwrap().len()).unwrap();
+        assert!(len <= format::READ_BUF_BYTES);
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        file.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn assert_only_key(dir: &Path, expected: &str, i: u64) {
+        let path = dir.join(KEY_FILE_NAME);
+        assert!(
+            key_bytes(&path).as_slice() == expected.as_bytes(),
+            "case {i}"
+        );
+        assert!(
+            fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
+            "case {i}"
+        );
+        assert!(fs::read_dir(dir).unwrap().count() == 1, "case {i}");
+    }
+
+    #[test]
+    fn a_new_key_is_written_as_version_2_with_the_injected_time() {
+        let (table, sys) = real();
+        for (i, (time, expected, len)) in [
+            (Ok(1_795_000_000), 1_795_000_000, 230),
+            (Err(NotifyError::Refused("clock unavailable")), 0, 221),
+            (Ok(1_000_000_000_000), 0, 221),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("new-v2-{i}"));
+            let mut entropy = Counter { seed: 1, calls: 0 };
+            let keys = load_or_create_at(
+                &dir,
+                &mut entropy,
+                &FixedClock(time),
+                euid(),
+                &table,
+                &sys,
+                legacy_writer,
+            )
+            .unwrap_or_else(|_| panic!("case {i}"));
+            let path = dir.join(KEY_FILE_NAME);
+            let bytes = key_bytes(&path);
+            assert!(bytes.len() == len, "case {i}");
+            assert!(
+                fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
+                "case {i}"
+            );
+            assert!(fs::read_dir(&dir).unwrap().count() == 1, "case {i}");
+            let parsed = format::parse(&bytes).unwrap_or_else(|_| panic!("case {i}"));
+            let format::Form::V2 {
+                created,
+                fingerprint,
+                ..
+            } = parsed.form
+            else {
+                panic!("case {i}");
+            };
+            assert!(created == expected, "case {i}");
+            assert!(
+                keys.fingerprint_hex()
+                    .is_ok_and(|fp| fp == hex_encode(&fingerprint)),
+                "case {i}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_replace_leaves_the_old_file_and_the_next_start_upgrades_it() {
+        let dir = temp_dir("before-replace");
+        let path = dir.join(KEY_FILE_NAME);
+        let temp = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
+        private_file(&path, &format!("{SECRET_1F}\n"));
+        private_file(&temp, V2_1F_0);
+        // Even a pause longer than the cleanup threshold must leave this
+        // fixture fresh. The production cleanup clock is the system clock.
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800))
+            .unwrap();
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert!(key_bytes(&path).as_slice() == V2_1F_0.as_bytes(), "case 0");
+        assert!(key_bytes(&temp).as_slice() == V2_1F_0.as_bytes(), "case 0");
+
+        make_hour_old(&temp);
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 2, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 1");
+        assert!(!temp.exists(), "case 1");
+        assert_only_key(&dir, V2_1F_0, 1);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = temp_dir("before-replace-partial");
+        let temp = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
+        private_file(&dir.join(KEY_FILE_NAME), &format!("{SECRET_11}\n"));
+        private_file(&temp, &V2_1F_0[..100]);
+        make_hour_old(&temp);
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 3, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_11), "case 2");
+        assert!(!temp.exists(), "case 2");
+        assert_only_key(&dir, V2_11_0, 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crash_after_the_replace_leaves_a_version_2_file_that_loads_untouched() {
+        let dir = temp_dir("after-replace");
+        let path = dir.join(KEY_FILE_NAME);
+        private_file(&path, V2_1F_0);
+        let ino = fs::metadata(&path).unwrap().ino();
+        let mut entropy = Counter { seed: 1, calls: 0 };
+        let key = load_at_fixed_time(&dir, &mut entropy);
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert!(entropy.calls == 0, "case 0");
+        assert!(fs::metadata(&path).unwrap().ino() == ino, "case 0");
+        assert_only_key(&dir, V2_1F_0, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_version_1_install_survives_repeated_loads_and_stale_cleanup() {
+        for i in 0..2 {
+            let path = temp_dir(&format!("v1-install-{i}"));
+            let dir = state(&path, euid()).unwrap();
+            let old = Zeroizing::new(format!("{SECRET_1F}\n"));
+            let (name, writer, temp) = create_temporary(
+                &dir,
+                || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+                old.as_bytes(),
+            )
+            .unwrap();
+            if i == 1 {
+                writer.set_modified(UNIX_EPOCH).unwrap();
+            }
+
+            // Pause the version 1 creator after linking, before its inode check.
+            linkat(&dir.fd, &name, &dir.fd, KEY_FILE_NAME, AtFlags::empty()).unwrap();
+            let mut entropy = Counter { seed: 7, calls: 0 };
+            for _ in 0..2 {
+                let key = load_at_fixed_time(&path, &mut entropy);
+                assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+            }
+
+            // A mismatch here would make the old binary unlink notify.key.
+            let s = statx(&dir.fd, KEY_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW, STAT_MASK).unwrap();
+            let s = Seen::from_statx(s).unwrap();
+            assert!(
+                check_new_link((dir.mnt_id, dir.dev), temp.ino, (s.mnt_id, s.dev, s.ino)).is_ok(),
+                "case {i}"
+            );
+            assert!(writer.metadata().unwrap().nlink() == 2, "case {i}");
+            assert!(entropy.calls == 0, "case {i}");
+            unlinkat(&dir.fd, &name, AtFlags::empty()).unwrap();
+            assert!(verify_installed(&dir, &temp).is_ok(), "case {i}");
+            drop(writer);
+            assert_only_key(&path, &old, i);
+
+            let key = load_at_fixed_time(&path, &mut entropy);
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+            assert_only_key(&path, V2_1F_0, i);
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_cleanup_cannot_hide_a_creator_still_checking_its_key() {
+        let path = temp_dir("v1-cleanup-during-install");
+        let dir = state(&path, euid()).unwrap();
+        let old = Zeroizing::new(format!("{SECRET_1F}\n"));
+        let (name, writer, temp) = create_temporary(
+            &dir,
+            || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+            old.as_bytes(),
+        )
+        .unwrap();
+        writer.set_modified(UNIX_EPOCH).unwrap();
+        linkat(&dir.fd, &name, &dir.fd, KEY_FILE_NAME, AtFlags::empty()).unwrap();
+
+        // A second old loader cleans before reading. The first still has
+        // its writable descriptor and has yet to check the installed inode.
+        remove_stale_temporaries(&dir);
+        assert!(writer.metadata().unwrap().nlink() == 1, "case 0");
+        assert!(
+            read_key(&dir, euid()).unwrap().public_hex().as_deref() == Ok(PUBLIC_1F),
+            "case 0"
+        );
+        let mut entropy = Counter { seed: 9, calls: 0 };
+        for i in 0..2 {
+            let key = load_or_create_with(&path, &mut entropy).unwrap();
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+        }
+
+        // Resume the old creator, including its unlink on mismatch.
+        let installed = probe_key(&dir).unwrap().unwrap();
+        if check_new_link(
+            (dir.mnt_id, dir.dev),
+            temp.ino,
+            (installed.mnt_id, installed.dev, installed.ino),
+        )
+        .is_err()
+        {
+            fs::remove_file(path.join(KEY_FILE_NAME)).unwrap();
+        }
+        assert!(
+            unlinkat(&dir.fd, &name, AtFlags::empty()) == Err(Errno::NOENT),
+            "case 2"
+        );
+        assert!(verify_installed(&dir, &temp).is_ok(), "case 2");
+        assert!(entropy.calls == 0, "case 2");
+        drop(writer);
+        assert_only_key(&path, &old, 2);
+        let key = load_at_fixed_time(&path, &mut entropy);
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 3");
+        assert_only_key(&path, V2_1F_0, 3);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_writer_or_an_incomplete_descriptor_table_defers_the_upgrade() {
+        let path = temp_dir("v1-writer-view");
+        let dir = state(&path, euid()).unwrap();
+        let thread = path.join("task/42");
+        let table = thread.join("fdinfo");
+        fs::create_dir_all(&table).unwrap();
+        fs::write(thread.join("status"), b"Uid:\t7\t7\t7\t7\n").unwrap();
+        let info = table.join("3");
+        fs::write(&info, b"flags:\t02100001\nino:\t123\n").unwrap();
+        let check = |mut limit| peer_writer(dir.fd.as_fd(), 7, 123, &mut limit);
+        assert!(check(2) == Ok(true), "case 0");
+        assert!(check(1).is_err(), "case 1");
+        fs::write(&info, b"flags:\t0100000\nino:\t123\n").unwrap();
+        assert!(check(2) == Ok(false), "case 2");
+        fs::write(&info, b"flags:\t02100001\n").unwrap();
+        assert!(check(2).is_err(), "case 3");
+        fs::remove_dir_all(&table).unwrap();
+        assert!(check(2).is_err(), "case 4");
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn only_a_known_other_user_can_skip_an_unreadable_descriptor_table() {
+        let path = temp_dir("v1-peer-user");
+        let uid = euid();
+        let other = uid ^ 1;
+        let dir = state(&path, uid).unwrap();
+        let thread = path.join("task/42");
+        fs::create_dir_all(&thread).unwrap();
+        let status = thread.join("status");
+        let table = thread.join("fdinfo");
+        let check = || peer_writer(dir.fd.as_fd(), uid, 123, &mut 2);
+        // Only the effective ID (second column) decides whose table we need.
+        // Leave fdinfo absent so these checks also work as root.
+        fs::write(&status, format!("Uid:\t{uid}\t{other}\t{uid}\t{uid}\n")).unwrap();
+        assert!(check() == Ok(false), "case 0");
+        let ours = format!("Uid:\t{other}\t{uid}\t{other}\t{other}\n");
+        fs::write(&status, &ours).unwrap();
+        assert!(check().is_err(), "case 1");
+
+        // Even an empty table cannot clear a task whose owner is unknown.
+        fs::create_dir(&table).unwrap();
+        fs::remove_file(&status).unwrap();
+        assert!(check().is_err(), "case 2");
+        fs::write(&status, b"Pid:\t42\n").unwrap();
+        assert!(check().is_err(), "case 3");
+        fs::write(&status, format!("Uid:\t{other}\tbad\t{other}\t{other}\n")).unwrap();
+        assert!(check().is_err(), "case 4");
+        fs::write(&status, ours).unwrap();
+        fs::write(table.join("3"), b"flags:\t02100001\n").unwrap();
+        assert!(check().is_err(), "case 5");
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_live_peer_holding_the_unlinked_temporary_never_gets_an_all_clear() {
+        use std::process::{Command, Stdio};
+
+        let path = temp_dir("v1-live-peer");
+        let dir = state(&path, euid()).unwrap();
+        let old = Zeroizing::new(format!("{SECRET_1F}\n"));
+        let (name, writer, temp) = create_temporary(
+            &dir,
+            || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+            old.as_bytes(),
+        )
+        .unwrap();
+        linkat(&dir.fd, &name, &dir.fd, KEY_FILE_NAME, AtFlags::empty()).unwrap();
+        unlinkat(&dir.fd, &name, AtFlags::empty()).unwrap();
+        // The child is the sole writer. Its input stays open and empty
+        // until wait closes it, so the child never writes a byte.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        let verdict = legacy_writer(&loaded, euid());
+        let result = super::super::load_or_create(&path);
+        let running = child.try_wait().unwrap().is_none();
+        let finished = child.wait().unwrap().success();
+        assert!(running && finished, "case 0");
+        assert!(verdict != Some(false), "case 1");
+        assert!(
+            result.is_ok_and(|key| key.public_hex().as_deref() == Ok(PUBLIC_1F)),
+            "case 2"
+        );
+        assert!(verify_installed(&dir, &temp).is_ok(), "case 3");
+        assert_only_key(&path, &old, 4);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_deferred_upgrade_detects_a_replaced_key_without_drawing_entropy() {
+        let path = temp_dir("v1-changed-during-check");
+        let key = path.join(KEY_FILE_NAME);
+        private_file(&key, SECRET_1F);
+        let dir = state(&path, euid()).unwrap();
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        let replacement = path.join("replacement");
+        private_file(&replacement, V2_11_0);
+        fs::rename(replacement, &key).unwrap();
+        let mut entropy = Counter { seed: 5, calls: 0 };
+        for (i, writer) in [None, Some(true)].into_iter().enumerate() {
+            assert!(
+                upgrade_v1(&dir, &loaded, euid(), &mut entropy, writer) == Ok(Upgrade::FileChanged),
+                "case {i}"
+            );
+            assert!(entropy.calls == 0, "case {i}");
+        }
+        assert_only_key(&path, V2_11_0, 0);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_upgrade_rename_cleans_its_temporary_and_leaves_the_destination() {
+        let path = temp_dir("v1-rename-failed");
+        let dir = state(&path, euid()).unwrap();
+        let key = path.join(KEY_FILE_NAME);
+        private_file(&key, SECRET_1F);
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        let (name, _writer, _) = create_temporary(
+            &dir,
+            || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+            V2_1F_0.as_bytes(),
+        )
+        .unwrap();
+        // Simulate a change between the last probe and rename. Even root
+        // cannot replace a directory with a regular file.
+        let saved = path.join("saved");
+        fs::rename(&key, &saved).unwrap();
+        make_dir(&key, 0o700);
+        assert!(
+            replace_and_confirm(&dir, &loaded, euid(), &name) == Ok(Upgrade::NotWritten),
+            "case 0"
+        );
+        assert!(key.is_dir() && !path.join(name).exists(), "case 1");
+        assert!(
+            key_bytes(&saved).as_slice() == SECRET_1F.as_bytes(),
+            "case 2"
+        );
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_folder_sync_after_an_upgrade_refuses_the_installed_file() {
+        let path = temp_dir("v1-folder-sync");
+        let mut dir = state(&path, euid()).unwrap();
+        private_file(&path.join(KEY_FILE_NAME), SECRET_1F);
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        // O_PATH permits descriptor-relative lookups and rename, but not fsync.
+        dir.fd = open_name(dir.fd.as_fd(), OsStr::new("."), WALK).unwrap();
+        let mut entropy = Counter { seed: 17, calls: 0 };
+        assert!(
+            upgrade_v1(&dir, &loaded, euid(), &mut entropy, Some(false))
+                == Err(refuse("cannot save the key file's folder entry")),
+            "case 0"
+        );
+        assert_only_key(&path, V2_1F_0, 1);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn upgrade_read_back_requires_version_2_and_the_original_sender() {
+        for (i, text) in [SECRET_1F, V2_11_0].into_iter().enumerate() {
+            let path = temp_dir(&format!("v1-read-back-{i}"));
+            let dir = state(&path, euid()).unwrap();
+            private_file(&path.join(KEY_FILE_NAME), SECRET_1F);
+            let loaded = read_key_file(&dir, euid()).unwrap();
+            let (name, _writer, _) = create_temporary(
+                &dir,
+                || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+                text.as_bytes(),
+            )
+            .unwrap();
+            assert!(
+                replace_and_confirm(&dir, &loaded, euid(), &name)
+                    == Err(refuse(DIR_CHANGED_INSTALL)),
+                "case {i}"
+            );
+            assert_only_key(&path, text, i as u64);
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upgrade_rechecks_the_link_count_before_replacing_a_key() {
+        let path = temp_dir("upgrade-new-link");
+        let key = path.join(KEY_FILE_NAME);
+        private_file(&key, SECRET_1F);
+        let dir = state(&path, euid()).unwrap();
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        let alias = path.join("another-name");
+        fs::hard_link(&key, &alias).unwrap();
+        let mut entropy = Counter { seed: 8, calls: 0 };
+        assert!(
+            upgrade_v1(&dir, &loaded, euid(), &mut entropy, Some(false))
+                == Ok(Upgrade::FileChanged),
+            "case 0"
+        );
+        assert!(entropy.calls == 1, "case 0");
+        assert!(fs::metadata(&alias).unwrap().nlink() == 2, "case 0");
+        fs::remove_file(&alias).unwrap();
+        assert_only_key(&path, SECRET_1F, 0);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_never_replaces_a_file_it_did_not_read() {
+        let dir = temp_dir("upgrade-changed");
+        let path = dir.join(KEY_FILE_NAME);
+        private_file(&path, &format!("{SECRET_1F}\n"));
+        let checked = state(&dir, euid()).unwrap();
+        let loaded = read_key_file(&checked, euid()).unwrap();
+        let replacement = dir.join("replacement");
+        private_file(&replacement, V2_11_0);
+        fs::rename(&replacement, &path).unwrap();
+        let mut entropy = Counter { seed: 1, calls: 0 };
+        assert!(
+            upgrade_v1(&checked, &loaded, euid(), &mut entropy, Some(false))
+                == Ok(Upgrade::FileChanged),
+            "case 0"
+        );
+        assert!(entropy.calls == 1, "case 0");
+        assert_only_key(&dir, V2_11_0, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_that_cannot_be_written_still_returns_the_key() {
+        let dir = temp_dir("upgrade-unwritable");
+        let old = format!("{SECRET_1F}\n");
+        private_file(&dir.join(KEY_FILE_NAME), &old);
+        let checked = state(&dir, euid()).unwrap();
+        let loaded = read_key_file(&checked, euid()).unwrap();
+        let mut failed = NoEntropy::default();
+        assert!(
+            upgrade_v1(&checked, &loaded, euid(), &mut failed, Some(false))
+                == Ok(Upgrade::NotWritten),
+            "case 0"
+        );
+        assert!(failed.calls == 1, "case 0");
+        let key = load_at_fixed_time(&dir, &mut failed);
+        assert!(failed.calls == 2, "case 0");
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert_only_key(&dir, &old, 0);
+
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 1");
+        assert_only_key(&dir, V2_1F_0, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upgrades_at_once_end_with_one_identical_version_2_file() {
+        for round in 0..20 {
+            let dir = temp_dir(&format!("upgrade-race-{round}"));
+            private_file(&dir.join(KEY_FILE_NAME), &format!("{SECRET_1F}\n"));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|t| {
+                        let (dir, start) = (&dir, &start);
+                        let mut entropy = Counter {
+                            seed: 1000 * round + t,
+                            calls: 0,
+                        };
+                        scope.spawn(move || {
+                            start.wait();
+                            load_fixture_with(dir, &mut entropy)
+                        })
+                    })
+                    .collect();
+                let mut successes = 0;
+                for handle in handles {
+                    match handle.join().unwrap() {
+                        Ok(key) => {
+                            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {round}");
+                            successes += 1;
+                        }
+                        Err(NotifyError::KeyFile(
+                            "the key file changed while it was being opened",
+                        )) => {}
+                        Err(_) => panic!("case {round}"),
+                    }
+                }
+                assert!(successes > 0, "case {round}");
+            });
+            let mut failed = NoEntropy::default();
+            let key = load_fixture_with(&dir, &mut failed).unwrap();
+            assert!(failed.calls == 0, "case {round}");
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {round}");
+            assert_only_key(&dir, V2_1F_0, round);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_symlinked_state_folder_is_refused_before_anything_is_written_in_its_target() {
         let base = temp_dir("symlink");
@@ -1084,7 +1986,12 @@ mod tests {
             let seen: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
             assert!(seen.iter().all(|k| k == &seen[0]), "different keys");
             let path = dir.join(KEY_FILE_NAME);
-            assert_eq!(fs::metadata(&path).unwrap().len(), 65, "not a whole key");
+            let bytes = key_bytes(&path);
+            assert!(
+                matches!(format::parse(&bytes).unwrap().form, format::Form::V2 { created, .. }
+                    if bytes.len() == 220 + created.to_string().len()),
+                "case {round}"
+            );
             // The key on disk is the one every caller got, and nothing else is left.
             assert_eq!(
                 read_key(&state(&dir, euid()).unwrap(), euid())

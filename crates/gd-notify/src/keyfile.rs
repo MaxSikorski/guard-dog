@@ -1,11 +1,40 @@
 //! Where Guard Dog's own key lives: `<state_dir>/notify.key`.
 //!
-//! Created on first use from the OS random generator, as hex, with
-//! `create_new` and mode 0600. Reading refuses a symlink, anything that is not
-//! a regular file, a file another user could read or write, and a state folder
-//! that is not exactly 0700. The folder and the file must both belong to the
-//! user running Guard Dog, so a key planted by anyone else (root included) is
-//! refused.
+//! Guard Dog creates its sender key on first use with OS randomness and
+//! saves it in a version 2 file with mode 0600. Reading refuses a symlink,
+//! anything that is not a regular file, a file another user could read or
+//! write, and a state folder that is not exactly 0700. The folder and the file
+//! must both belong to the user running Guard Dog, so a key planted by anyone
+//! else (root included) is refused.
+//!
+//! The five lines give the version, algorithm (`secp256k1-bip340`), creation
+//! time in Unix seconds (0 if unknown), SHA-256 fingerprint and secret in hex.
+//! On each read, Guard Dog checks whether it can safely upgrade a valid
+//! hex-only file through a private 0600 temporary and one atomic rename.
+//! While waiting, or if writing or renaming fails, the old key still works
+//! and the next start tries again.
+//!
+//! A paused older installer can delete a replacement if its final inode
+//! check fails. Guard Dog leaves a hex-only key and its temporaries alone
+//! until it sees exactly one link. Another old process can remove the extra
+//! link after 60 seconds while the installer still has the file open for
+//! writing. Guard Dog checks for writers running as the same user. An
+//! ID-mapped mount can show the folder to another user and hide an older
+//! copy running as that user, so stop older copies before switching versions.
+//!
+//! A possible writer or an incomplete process check delays the upgrade.
+//! Containers, login sessions and Linux kernels before 5.14 often limit
+//! what Guard Dog can check, so the file can stay in the old format
+//! indefinitely. The old key keeps working. Guard Dog does not yet report
+//! a pending upgrade.
+//!
+//! A process under the same user can replace the file between the last
+//! check and the rename without detection. Guard Dog never writes a different
+//! key there today. Future key rotation and this upgrade must both hold the
+//! same exclusive lock on the state folder descriptor while reading and
+//! replacing the file. Any run opening the file during another run's rename,
+//! including one checking its own upgrade, can get “the key file changed
+//! while it was being opened”. Its next start reads the new file.
 //!
 //! Before it reads or makes the key, the notifier marks itself not dumpable, so
 //! a core dump of the notifier never holds the key.
@@ -153,11 +182,9 @@ fn owners_match(file_uid: u32, euid: u32) -> bool {
 }
 
 const TEMP_PREFIX: &str = ".notify-key-tmp-";
-/// A temporary this old is from a run that was killed; a live run needs
-/// milliseconds. The age is wall-clock time against the file's mtime. If the
-/// clock jumps forward, a live temporary can look stale and be removed; that
-/// run's hard link then fails with `NotFound` and returns an error, never a
-/// wrong key. If the clock jumps back, cleanup just waits. Both fail safe.
+/// Cleanup uses wall-clock time against the file's mtime. A paused run or
+/// clock jump can make a live temporary look stale. Only clean up after a
+/// key is installed and a version 1 creator no longer needs its other link.
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn is_stale(mtime: Option<i64>, now_secs: u64) -> bool {
@@ -746,6 +773,52 @@ fn check_state_dir_meta(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Result<
     Ok(())
 }
 
+// A version 1 creator still checking its link will unlink notify.key if
+// we replace the inode. Age cannot tell us whether that check has finished.
+fn should_upgrade(legacy: bool, links: Option<u32>) -> bool {
+    legacy && links == Some(1)
+}
+
+fn can_replace_legacy(legacy: bool, links: Option<u32>, writer: Option<bool>) -> bool {
+    should_upgrade(legacy, links) && writer == Some(false)
+}
+
+// Linux reserves these inode numbers for its initial PID and user namespaces.
+// A private namespace or a filtered procfs can hide an older installer.
+fn full_process_view(pid: &[u8], user: &[u8], options: &[u8]) -> bool {
+    pid == b"pid:[4026531836]"
+        && user == b"user:[4026531837]"
+        && options.split(|b| *b == b',').all(|option| {
+            !option.starts_with(b"hidepid") || matches!(option, b"hidepid=0" | b"hidepid=off")
+        })
+}
+
+// Only use complete lines from a bounded procfs read.
+fn proc_field<'a>(bytes: &'a [u8], field: &[u8]) -> Option<&'a str> {
+    let line = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .find_map(|line| line.strip_suffix(b"\n")?.strip_prefix(field))?;
+    std::str::from_utf8(line.trim_ascii()).ok()
+}
+
+fn writes_inode(info: &[u8], inode: u64) -> Option<bool> {
+    let flags = u32::from_str_radix(proc_field(info, b"flags:")?, 8).ok()?;
+    let ino = proc_field(info, b"ino:")?.parse::<u64>().ok()?;
+    // Comparing only inode numbers also covers a writer on a bind mount.
+    // An equal number on another device can only postpone the upgrade.
+    Some(flags & 3 != 0 && ino == inode)
+}
+
+// A descriptor opened under the temporary name keeps that name after
+// unlink. Bind mounts can show the same directory under different paths.
+// Only look at the basename in memory, never follow the link.
+fn deleted_temporary(target: &[u8]) -> bool {
+    target
+        .strip_suffix(b" (deleted)")
+        .and_then(|path| path.rsplit(|&b| b == b'/').next())
+        .is_some_and(|name| is_temp_name(OsStr::from_bytes(name)))
+}
+
 fn check_new_link(
     folder: (u64, (u32, u32)),
     temp_ino: u64,
@@ -757,11 +830,15 @@ fn check_new_link(
     Err(refuse(DIR_CHANGED_INSTALL))
 }
 
+pub(crate) mod format;
+
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::load_or_create_with;
+// Only lib.rs's test_support helper calls this. The public store always
+// checks for a real writer, even when Cargo unifies the test feature.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub(crate) use linux::load_fixture_with as load_or_create_with;
 
 /// Reads Guard Dog's key, creating it on first use. `state_dir` must already
 /// exist with mode 0700 and belong to the user running Guard Dog, and must be
@@ -769,7 +846,7 @@ pub(crate) use linux::load_or_create_with;
 /// `state_dir` must be the folder's real path: no symlink anywhere on it.
 #[cfg(target_os = "linux")]
 pub fn load_or_create(state_dir: &Path) -> Result<SenderKey, NotifyError> {
-    load_or_create_with(state_dir, &mut crate::OsEntropy).map(SenderKey::new)
+    linux::load_or_create_with(state_dir, &mut crate::OsEntropy).map(SenderKey::new)
 }
 
 /// The key store is available on Linux only.
@@ -1743,6 +1820,117 @@ mod tests {
             ancestor_crossing_allowed(&table, b"/srv", &sys),
             Err(NotifyError::NotLocalFilesystem)
         ));
+    }
+
+    #[test]
+    fn only_a_version_1_key_with_one_known_link_can_be_upgraded() {
+        for (i, links) in [Some(2), Some(3), None, Some(0), Some(1)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                should_upgrade(true, links) == (links == Some(1)),
+                "case {i}"
+            );
+            assert!(!should_upgrade(false, links), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_single_link_does_not_rule_out_an_unfinished_installation() {
+        // An old process can remove the temporary link while the creator
+        // still holds its writable descriptor. An incomplete view cannot
+        // distinguish that case from a finished installation either.
+        for (i, writer) in [Some(true), None, Some(false)].into_iter().enumerate() {
+            let upgrade = can_replace_legacy(true, Some(1), writer);
+            assert!(upgrade == (writer == Some(false)), "case {i}");
+            assert!(!can_replace_legacy(false, Some(1), writer), "case {i}");
+            assert!(!can_replace_legacy(true, None, writer), "case {i}");
+            assert!(!can_replace_legacy(true, Some(2), writer), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_installers_temporary_can_have_another_mount_path() {
+        for (i, target) in [
+            "/other/.notify-key-tmp-0123456789abcdef (deleted)",
+            "/nested/bind/.notify-key-tmp-0123456789abcdef (deleted)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(deleted_temporary(target.as_bytes()), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_writer_check_needs_an_unrestricted_process_view_and_complete_fields() {
+        for (i, (name, expected)) in [
+            ("/state/.notify-key-tmp-0123456789abcdef (deleted)", true),
+            ("/state2/.notify-key-tmp-0123456789abcdef (deleted)", true),
+            ("/state/.notify-key-tmp-0123456789abcdef", false),
+            ("/state/.notify-key-tmp-0123456789abcdeg (deleted)", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(deleted_temporary(name.as_bytes()) == expected, "case {i}");
+        }
+        for (i, (pid, user, options, expected)) in [
+            ("pid:[4026531836]", "user:[4026531837]", "rw", true),
+            (
+                "pid:[4026531836]",
+                "user:[4026531837]",
+                "rw,hidepid=off",
+                true,
+            ),
+            (
+                "pid:[4026531836]",
+                "user:[4026531837]",
+                "rw,hidepid=2",
+                false,
+            ),
+            (
+                "pid:[4026531836]",
+                "user:[4026531837]",
+                "hidepid=invisible,rw",
+                false,
+            ),
+            (
+                "pid:[4026531836]",
+                "user:[4026531837]",
+                "rw,hidepid=other",
+                false,
+            ),
+            ("pid:[42]", "user:[4026531837]", "rw", false),
+            ("pid:[4026531836]", "user:[42]", "rw", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                full_process_view(pid.as_bytes(), user.as_bytes(), options.as_bytes()) == expected,
+                "case {i}"
+            );
+        }
+        for (i, (info, expected)) in [
+            (
+                "pos:\t65\nflags:\t02100001\nmnt_id:\t1\nino:\t42\n",
+                Some(true),
+            ),
+            ("flags:\t0100002\nino:\t42\n", Some(true)),
+            ("flags:\t0100000\nino:\t42\n", Some(false)),
+            ("flags:\t0100001\nino:\t43\n", Some(false)),
+            ("flags:\t0100001\nino:\t42", None),
+            ("flags:\t0100001\n", None),
+            ("flags:\t8\nino:\t42\n", None),
+            ("ino:\t42\n", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(writes_inode(info.as_bytes(), 42) == expected, "case {i}");
+        }
     }
 
     #[test]
