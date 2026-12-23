@@ -551,6 +551,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `MatchReport.findings` edit (`compile_fail`) | same | A caller cannot remove findings from the report. |
 | `Withdrawal.honoured` assignment (`compile_fail`) | same | A caller cannot change whether a withdrawal was honoured. |
 | `RefusedRecord.source` assignment (`compile_fail`) | same | A caller cannot change the source of a refused advisory. |
+| `impossible_seconds_are_refused` | `crates/gd-advisories/tests/osv.rs` (Phase 2.1, PR M8b) | Checks seconds 59 and 60 at 12:34 and 23:59 on June 30 and December 31 with both UTC suffixes, with and without fractions. The parser accepts 59, refuses records with 60 in `modified` or `withdrawn`, and flags `published` with 60 as unreadable. |
 | `judge_b_findings_exact` | `crates/gd-advisories/tests/findings.rs` (Phase 2.1, PR M8b) | Checks the nine advisory, subject and result combinations on lab-old-synthetic and compares all 46 report verdicts with M8a, including their answers, conditions, evidence and questions. |
 | `lab_old_synthetic_alert_set` | same | Pins the six `Alert` and three `Quiet` advisories on lab-old-synthetic. None are `UnverifiedOnly`. |
 | `lab_regtest_findings_exact` | same | Checks the six xz subjects, umbrelOS and two Bitcoin Core findings, including their severity and questions. Four are `Alert`, five `UnverifiedOnly` and none `Quiet`. |
@@ -572,6 +573,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `open_history_blocks_version_only_delivery` | same | A version known only from a reply goes in the summary. An external copy carrying a history-bound id alerts while history is open. |
 | `gate_raised_findings_have_a_subject` | same | An absent Coldcard with open history still gets one product finding, both questions and no invented version or fix, even after withdrawal. |
 | `withdrawals_need_a_full_read` | same | An empty range or an unreadable boundary behind a positive range blocks an external withdrawal. Harmless extensions alone do not. |
+| `an_impossible_withdrawal_never_silences` | same | A valid external withdrawal suppresses its own Core finding on lab-old-synthetic. Second 60 in any of the three dates keeps an alert. |
 | `null_hard_lists_are_refused` | same | A null range list leaves an external refusal and a Core product alert. The intact list gives the affected instance. |
 | `refused_records_still_ask` | same | External refusals keep questions for mapped and unknown products. Only complete, mapped absence without a history obligation may be quiet. |
 | `refused_corpus_files_keep_their_findings` | same | A broken file cannot redirect the reviewed Core finding to BTCPay or silence it. Tests absence and the Coldcard gate too. |

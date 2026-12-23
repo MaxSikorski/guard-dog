@@ -1150,6 +1150,38 @@ mod intake_cases {
         }
     }
 
+    #[test]
+    fn an_impossible_withdrawal_never_silences() {
+        for suffix in ["Z", "+00:00"] {
+            let copy = |bad_field: Option<&str>| {
+                external_copy(C52911, |j| {
+                    j["withdrawn"] = json!(format!("2026-11-17T12:34:59{suffix}"));
+                    if let Some(field) = bad_field {
+                        j[field] = json!(format!("2026-11-17T12:34:60{suffix}"));
+                    }
+                })
+            };
+            let clean = on_lab(OLD, copy(None));
+            listed(&clean, C52911, Source::External, true);
+            assert_eq!(clean.verdicts()[0].result(), Affected);
+
+            for field in ["withdrawn", "modified"] {
+                let report = on_lab(OLD, copy(Some(field)));
+                refusal(&report, Source::External, "bad_timestamp");
+                assert!(report.withdrawn().is_empty());
+                assert_alert(
+                    only(&report),
+                    AnswerSubject::Product(cid("bitcoin-core")),
+                    PossiblyAffected,
+                );
+            }
+
+            let report = on_lab(OLD, copy(Some("published")));
+            listed(&report, C52911, Source::External, false);
+            assert_alert(only(&report), instance("bitcoin-core"), Affected);
+        }
+    }
+
     pub(super) fn swap_package(j: &mut Value) {
         j["affected"][0]["package"]["name"] = json!("https://github.com/btcpayserver/btcpayserver");
     }

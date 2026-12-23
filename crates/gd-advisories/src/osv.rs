@@ -183,7 +183,10 @@ impl AdvisoryId {
 }
 
 /// A validated OSV timestamp, `YYYY-MM-DDTHH:MM:SS[.fraction]Z` (or `+00:00`
-/// for the zone), kept as written.
+/// for the zone), kept as written. Years start at 0001. Guard Dog has no
+/// leap-second table, and neither the corpus nor the feed uses leap seconds.
+/// Refusing second 60 even at 23:59 keeps an unverifiable withdrawal from
+/// silencing an alert.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Timestamp(String);
 
@@ -243,7 +246,7 @@ fn valid_timestamp(s: &str) -> bool {
         2 => 28,
         _ => return false,
     };
-    (1..=days).contains(&da) && h < 24 && mi < 60 && se <= 60
+    y > 0 && (1..=days).contains(&da) && h < 24 && mi < 60 && se < 60
 }
 
 /// What kind of severity score a record carries.
