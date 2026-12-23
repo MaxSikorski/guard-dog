@@ -955,18 +955,22 @@ impl Record {
         })
     }
 
-    /// The reviewed record that stands in for a refused corpus file: its
-    /// reviewed entries under its expected id, with no curation, marked as a
-    /// refused file (so it is always uncertain).
-    pub(crate) fn reviewed_after_refusal(expected: &str, rows: &[Row]) -> Option<Record> {
+    /// The expected id and its reviewed entries, independent of the file.
+    fn reviewed_advisory(expected: &str, rows: &[Row]) -> Option<Advisory> {
         let affected = pins::reviewed_entry_objects(rows)?;
         let top = json!({
             "id": expected,
             "modified": "1970-01-01T00:00:00Z",
             "affected": affected,
         });
-        let advisory =
-            parse_advisory_from(top.to_string().as_bytes(), Source::GuardDogCorpus).ok()?;
+        parse_advisory_from(top.to_string().as_bytes(), Source::GuardDogCorpus).ok()
+    }
+
+    /// The reviewed record that stands in for a refused corpus file: its
+    /// reviewed entries under its expected id, with no curation, marked as a
+    /// refused file (so it is always uncertain).
+    pub(crate) fn reviewed_after_refusal(expected: &str, rows: &[Row]) -> Option<Record> {
+        let advisory = Self::reviewed_advisory(expected, rows)?;
         Some(Record {
             evaluated: advisory.clone(),
             advisory,
@@ -1317,6 +1321,8 @@ pub(crate) fn record_damaged(record: &Record, products: &Products) -> bool {
 
 // An unreadable exposure note still raises delivery, but only a damaged
 // required condition prevents verifying a fix. Use the reviewed optionality.
+// Catalog drift makes a parsed call unreadable during evaluation. It leaves
+// the advisory intact. The corpus judge checks that every service resolves.
 fn required_condition_damaged(record: &Record) -> bool {
     crate::condition::read_condition_shapes(record)
         .items
@@ -1905,7 +1911,7 @@ pub enum EntryFix {
     LastAffected(FixVersion),
     /// For unknown answers: the entry's fixed boundaries, record order, deduplicated.
     NamedFixes(Vec<FixVersion>),
-    /// Nothing named.
+    /// No candidate to offer, including one contradicted by the reviewed record.
     NoneNamed,
 }
 
@@ -2625,6 +2631,7 @@ impl Draft {
                 ctx,
                 entry,
                 self.product.as_ref(),
+                scope_instance(&self.subject),
                 &self.outcome,
                 self.reported.as_ref(),
                 self.rc,
@@ -3325,6 +3332,7 @@ mod fix_reader {
                 &ctx,
                 entry,
                 Some(&lnd),
+                None,
                 &unknown,
                 Some(&installed),
                 RcEvidence::Reported
@@ -3341,6 +3349,7 @@ mod fix_reader {
                 &ctx,
                 entry,
                 Some(&lnd),
+                None,
                 &hit,
                 Some(&installed),
                 RcEvidence::Reported

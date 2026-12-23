@@ -3289,6 +3289,142 @@ fn fixed(f: &Finding) -> &FixVersion {
     fix.version()
 }
 
+// Change the closing event itself, including its role. The caller cannot
+// turn a reviewed last-affected release into the next fixed release.
+fn external_boundary(id: &str, release: &str, rename: bool) -> Intake {
+    external_copy(id, |j| {
+        if rename {
+            j["id"] = json!("x_test-other-advisory");
+        }
+        j["affected"][0]["ranges"][0]["events"][1] = json!({"fixed":release});
+    })
+}
+
+#[track_caller]
+fn assert_withheld(s: &Setup, copy: Intake, subject: AnswerSubject) {
+    let products = judge_b_products();
+    let record = copy.parsed().unwrap();
+    assert!(!record.__test_only_damaged(&products));
+    let report = findings(s, &products, std::slice::from_ref(&copy));
+    let f = report
+        .findings()
+        .iter()
+        .find(|f| f.subject() == &subject)
+        .unwrap();
+    assert_alert(f, subject.clone(), Affected);
+    assert!(f.fix() == &FixAdvice::NoneNamed);
+    assert!(gd_advisories::fix_for_subject(s, &products, record, &subject) == FixAdvice::NoneNamed);
+    let answer = report.verdicts()[0]
+        .answers()
+        .iter()
+        .find(|a| a.subject() == &subject)
+        .unwrap();
+    assert!(answer.fix() == &gd_advisories::EntryFix::NoneNamed);
+}
+
+#[test]
+fn external_last_affected_cannot_become_a_fix() {
+    let alby = condition_variants()
+        .into_iter()
+        .find(|case| case.short() == "CV9b")
+        .unwrap()
+        .setup();
+    let rtl = setup(
+        OLD,
+        vec![fact(
+            svc("rtl"),
+            running("rtl", "0.15.0", gd_core::Method::UserEntered),
+            fixture_src(OLD),
+        )],
+    );
+    let mut facts = base_facts(OLD);
+    facts.push(fact(
+        svc("bitcoin-core"),
+        package_claim("xz-utils", "5.6.0", ""),
+        fixture_src(OLD),
+    ));
+    let xz = setup(OLD, facts);
+    for (s, id, subject, release) in [
+        (&alby, ALBY, instance("alby-hub"), "1.18.5"),
+        (&rtl, RTL, instance("rtl"), "0.15.11"),
+        (&xz, XZ, package("bitcoin-core"), "5.6.1"),
+    ] {
+        let control = run(s, &judge_b_products(), Intake::parse(&corpus_bytes(id)));
+        let f = control
+            .findings()
+            .iter()
+            .find(|f| f.subject() == &subject)
+            .unwrap();
+        assert!(f.fix() == &FixAdvice::LastAffected(FixVersion::Release(v(release))));
+        for rename in [false, true] {
+            assert_withheld(s, external_boundary(id, release, rename), subject.clone());
+        }
+    }
+}
+
+#[test]
+fn external_fixes_must_clear_the_reviewed_advisory() {
+    let s = setup(OLD, base_facts(OLD));
+    assert_withheld(&s, fixed_copy(BRONTIDE, "0.19.0-beta"), instance("lnd"));
+    // The omitted second interval starts at the proposed upgrade.
+    let reopened = external_copy(C62861, |j| {
+        j["affected"][0]["ranges"][0]["events"][1] = json!({"fixed":"29.0"});
+        j["affected"][0]["ranges"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+    });
+    assert_withheld(&s, reopened, instance("bitcoin-core"));
+    // Later reviewed boundaries still qualify when this advisory clears them.
+    let later = on_lab(OLD, fixed_copy(BRONTIDE, "0.20.2-beta"));
+    assert_eq!(fixed(only(&later)), &FixVersion::Release(v("0.20.2-beta")));
+}
+
+#[test]
+fn external_fixes_respect_all_reviewed_scopes() {
+    let copy = || {
+        external_copy(C117346, |j| {
+            j["affected"].as_array_mut().unwrap().truncate(1);
+            j["affected"][0]["ranges"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        })
+    };
+    // The unbounded 32-bit or FAT32 entry is excluded only with witnesses.
+    let clear = on_lab(OLD, copy());
+    assert_eq!(fixed(only(&clear)), &FixVersion::Release(v("29.5")));
+    let mut facts = base_facts(OLD);
+    facts.retain(|f| !matches!(f.claim, gd_core::Claim::BlockStorage(_)));
+    assert_withheld(&setup(OLD, facts), copy(), instance("bitcoin-core"));
+}
+
+#[test]
+fn external_unknown_answers_hide_contradictory_candidates() {
+    let s = setup(
+        OLD,
+        vec![fact(
+            svc("lnd"),
+            service_claim(
+                "lnd",
+                gd_core::Observed::Seen(gd_core::ServiceState::Running),
+                unknown(gd_core::UnknownReason::Unparsable),
+                gd_core::Method::UserEntered,
+            ),
+            fixture_src(OLD),
+        )],
+    );
+    let copy = fixed_copy(BRONTIDE, "0.19.0-beta");
+    let report = run(&s, &judge_b_products(), copy);
+    let answer = report.verdicts()[0]
+        .answers()
+        .iter()
+        .find(|a| a.subject() == &instance("lnd"))
+        .unwrap();
+    assert!(answer.question().is_some());
+    assert!(answer.fix() == &gd_advisories::EntryFix::NoneNamed);
+}
+
 #[test]
 fn advisory_fix_text_is_release_shaped() {
     let s = btcpay_setup();
@@ -3979,14 +4115,18 @@ mod mutants {
         let text = fixed.next().unwrap().expose_untrusted().trim_ascii();
         assert!(fixed.next().is_none());
         let version = v(text);
-        let reviewed = r.source() == Source::GuardDogCorpus || corpus().iter().any(|review| {
-            review.advisory().affected.iter().any(|entry| {
-                entry.package.key.as_ref().is_ok_and(|key| p.for_package(key).iter().any(|owner| owner.id == product.id))
-                && entry.ranges.iter().flat_map(|range| &range.events).any(|e| {
-                    matches!(e, Event::Fixed(t) | Event::LastAffected(t) if t.expose_untrusted().trim_ascii() == text)
+        let reviewed = r.source() == Source::GuardDogCorpus
+            || corpus().iter().any(|review| {
+                review.advisory().affected.iter().any(|entry| {
+                    entry.package.key.as_ref().is_ok_and(|key| {
+                    p.for_package(key)
+                        .iter()
+                        .any(|owner| owner.id == product.id)
+                }) && entry.ranges.iter().flat_map(|range| &range.events).any(
+                    |e| matches!(e, Event::Fixed(t) if t.expose_untrusted().trim_ascii() == text),
+                )
                 })
-            })
-        });
+            });
         if (change == F2 || display_shaped(&version, &product.scheme))
             && (change == FX1 || reviewed)
         {

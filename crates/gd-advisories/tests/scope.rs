@@ -2911,13 +2911,11 @@ fn fixed_in_is_built_in_one_place() {
             found.push((path.clone(), name));
         }
     }
-    // The verification step of `fix_for_subject`, and the guard at its one exit.
     assert!(
-        found.iter().all(|(path, name)| path.ends_with("fix.rs")
-            && (name == "fix_for_subject" || name == "uncertain_fix")),
+        matches!(found.as_slice(), [(path, name)]
+            if std::path::Path::new(path).ends_with("scope/fix.rs") && name == "fix_for_subject"),
         "{found:?}"
     );
-    assert!(found.iter().any(|(_, name)| name == "fix_for_subject"));
 }
 
 #[test]
