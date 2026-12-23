@@ -542,7 +542,8 @@ fn consolidate(mut group: Vec<Finding>, active: usize) -> Option<Finding> {
 /// Repeated copies produce one finding per source, readable id and subject.
 /// The strongest result and loudest delivery win independently. Open subjects
 /// carry every distinct question. Conditions and local prose come from the
-/// selected record, with the other decisions still available in the verdicts.
+/// selected record. When result, delivery and product tie, the last such copy
+/// supplies those fields. The other decisions remain available in the verdicts.
 /// The report retains each intake's verdict, refusal and withdrawal. Different
 /// sources remain separate, as do refusals without an id.
 pub fn findings(setup: &Setup, products: &Products, intakes: &[Intake]) -> MatchReport {

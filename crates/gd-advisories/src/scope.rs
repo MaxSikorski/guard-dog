@@ -1863,7 +1863,8 @@ pub enum FixAdvice {
     NamedFixes(Vec<FixVersion>),
     /// The record names fixes, but none could be verified for this setup.
     NoneVerified(Vec<FixVersion>),
-    /// Nothing named.
+    /// No fix offered here. A finding can also withhold a named fix, as
+    /// described by [`Finding::fix`](crate::Finding::fix).
     NoneNamed,
 }
 
