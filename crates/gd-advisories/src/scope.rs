@@ -1363,8 +1363,8 @@ fn external_unread(record: &Record, products: &Products) -> bool {
 /// it compares anything (the shared reader `range::range_problem`: the range
 /// kind, every boundary, and the range's shape; both halves of the dual check
 /// for a channel product), or a listed version the scheme's `parse` rejects. A
-/// `GIT` range is skipped: the evaluator never reads its events, and its
-/// `NoCommitGraph` never clears.
+/// `GIT` range is skipped here. Intake checks its repository and commit
+/// syntax, and the evaluator's `NoCommitGraph` never clears.
 fn scheme_unread(scheme: &SchemeChoice, entry: &AffectedEntry) -> bool {
     let ranges = |unread: &dyn Fn(usize, &Range) -> bool| {
         entry
@@ -3350,11 +3350,13 @@ mod external_reads {
         let semver =
             json!({"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "30.0.0"}]});
         assert!(external_unread(&with_core_range(semver), &products));
-        // A range the evaluator reads is no damage, and a GIT range is never read.
+        // The evaluator skips Git. Intake still catches a malformed commit.
         let read = ecosystem(json!([{"introduced": "0"}, {"fixed": "30.0"}]));
         assert!(!external_unread(&with_core_range(read), &products));
         let git = json!({"type": "GIT", "repo": "https://github.com/bitcoin/bitcoin", "events": [{"introduced": "0"}, {"fixed": "not-a-commit"}]});
-        assert!(!external_unread(&with_core_range(git), &products));
+        let rec = with_core_range(git);
+        assert!(!external_unread(&rec, &products));
+        assert!(record_uncertain(&rec, &products));
     }
 }
 

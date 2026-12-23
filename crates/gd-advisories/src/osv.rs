@@ -748,7 +748,8 @@ pub fn parse_advisory_from(bytes: &[u8], source: Source) -> Result<Advisory, Ref
         let (packages, packages_complete) = scan_packages(top);
         Refusal {
             error,
-            id: present(top, "id")
+            id: top
+                .get("id")
                 .and_then(Value::as_str)
                 .and_then(|s| AdvisoryId::parse(s).ok()),
             packages,
@@ -764,7 +765,7 @@ pub fn parse_advisory_from(bytes: &[u8], source: Source) -> Result<Advisory, Ref
 fn scan_packages(top: &Object) -> (Vec<PackageKey>, bool) {
     let mut complete = true;
     let mut keys = Vec::new();
-    // `get`, not `present`: a supplied `null` is not the omitted list.
+    // A supplied null is different from the omitted list.
     match top.get("affected") {
         None => {}
         Some(Value::Array(entries)) => {
@@ -912,23 +913,10 @@ impl<'de> Visitor<'de> for Strict<'_> {
 // read best effort: a bad or oversized value is left out and listed as an
 // `UnreadableField` gap, so a cosmetic problem can never hide an advisory.
 
-fn present<'a>(o: &'a Object, key: &str) -> Option<&'a Value> {
+// Only for required fields (both cases refuse) and corpus curation whose
+// own readers handle missing data. An optional OSV field must see the null.
+fn non_null<'a>(o: &'a Object, key: &str) -> Option<&'a Value> {
     o.get(key).filter(|v| !v.is_null())
-}
-
-/// The root keys a gate reads (the matcher's `GATE_FIELDS`): a `null` there is
-/// recorded as an unreadable field before `present` erases it.
-const GATE_KEYS: [&str; 2] = ["schema_version", "database_specific"];
-
-/// A hard list supplied as `null` is malformed (the schema requires an array
-/// wherever the key is given), so the record is refused; an omitted key stays
-/// the empty list.
-fn refuse_null(o: &Object, key: &str, field: &'static str) -> Result<(), OsvError> {
-    if o.get(key).is_some_and(Value::is_null) {
-        Err(OsvError::WrongType(field))
-    } else {
-        Ok(())
-    }
 }
 
 fn string<'a>(v: &'a Value, field: &'static str, max: usize) -> Result<&'a str, OsvError> {
@@ -947,7 +935,7 @@ fn required<'a>(
     max: usize,
 ) -> Result<&'a str, OsvError> {
     string(
-        present(o, key).ok_or(OsvError::MissingField(field))?,
+        non_null(o, key).ok_or(OsvError::MissingField(field))?,
         field,
         max,
     )
@@ -959,7 +947,7 @@ fn optional<'a>(
     field: &'static str,
     max: usize,
 ) -> Result<Option<&'a str>, OsvError> {
-    present(o, key).map(|v| string(v, field, max)).transpose()
+    o.get(key).map(|v| string(v, field, max)).transpose()
 }
 
 fn items<'a>(
@@ -968,7 +956,7 @@ fn items<'a>(
     field: &'static str,
     max: usize,
 ) -> Result<&'a [Value], OsvError> {
-    let Some(v) = present(o, key) else {
+    let Some(v) = o.get(key) else {
         return Ok(&[]);
     };
     let list = v.as_array().ok_or(OsvError::WrongType(field))?;
@@ -981,6 +969,24 @@ fn items<'a>(
 
 fn object<'a>(v: &'a Value, field: &'static str) -> Result<&'a Object, OsvError> {
     v.as_object().ok_or(OsvError::WrongType(field))
+}
+
+// Credits stay opaque, but every supplied field must have its OSV type.
+fn credit_shape(credit: &Value) -> bool {
+    credit.get("name").is_some_and(Value::is_string)
+        && credit.get("type").is_none_or(Value::is_string)
+        && credit.get("contact").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|contacts| contacts.iter().all(Value::is_string))
+        })
+}
+
+// A Git range cannot be ordered here, but its event syntax is checkable
+// without a commit graph. As for release ranges, only introduced can be 0.
+fn git_boundary(kind: &str, text: &str) -> bool {
+    (kind == "introduced" && text == "0")
+        || (matches!(text.len(), 40 | 64)
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 fn untrusted(s: &str) -> Untrusted<String> {
@@ -1107,7 +1113,7 @@ impl Reader {
 
     /// An optional object field kept whole; a non-object is left out with a gap.
     fn soft_object(&mut self, o: &Object, key: &'static str, at: &str) -> Object {
-        match present(o, key).map(|v| object(v, key)).transpose() {
+        match o.get(key).map(|v| object(v, key)).transpose() {
             Ok(found) => found.cloned().unwrap_or_default(),
             Err(_) => {
                 self.gap(GapKind::UnreadableField, at, Some(key), None);
@@ -1125,9 +1131,13 @@ impl Reader {
         at: &str,
         max: usize,
     ) -> &'a [Value] {
-        let Some(v) = present(o, key) else {
+        let Some(v) = o.get(key) else {
             return &[];
         };
+        // These are the only nullable metadata lists in OSV 1.9.2.
+        if v.is_null() && matches!(key, "aliases" | "references" | "severity") {
+            return &[];
+        }
         let Some(list) = v.as_array() else {
             self.gap(GapKind::UnreadableField, at, Some(key), None);
             return &[];
@@ -1198,22 +1208,17 @@ impl Reader {
         let upstream = self.soft_texts(top, "upstream");
         let severity = self.severities(top, "");
         let references = self.references(top);
-        let credits = match present(top, "credits") {
+        let credits = match top.get("credits") {
             None => None,
-            Some(v) if v.is_array() => Some(Untrusted::new(v.clone())),
+            Some(v) if v.as_array().is_some_and(|a| a.iter().all(credit_shape)) => {
+                Some(Untrusted::new(v.clone()))
+            }
             Some(_) => {
                 self.gap(GapKind::UnreadableField, "", Some("credits"), None);
                 None
             }
         };
         let db = self.soft_object(top, "database_specific", "");
-        // A gate key supplied as `null` is a wrong-typed value, not an omission
-        // (the schema types both and allows `null` for neither).
-        for key in GATE_KEYS {
-            if top.get(key).is_some_and(Value::is_null) {
-                self.gap(GapKind::UnreadableField, "", Some(key), None);
-            }
-        }
 
         if schema_version.is_some_and(|v| v != "1.9.2") {
             self.gap(
@@ -1254,7 +1259,8 @@ impl Reader {
             RecordSupplied::default()
         };
 
-        refuse_null(top, "affected", "affected")?;
+        // Stricter than the schema. A supplied null cannot establish which
+        // packages the advisory covers.
         let entries = items(top, "affected", "affected", MAX_AFFECTED)?;
         let mut affected = Vec::with_capacity(entries.len());
         for (i, entry) in entries.iter().enumerate() {
@@ -1373,7 +1379,7 @@ impl Reader {
             .soft(kind, at, "primary_source_kind")
             .flatten()
             .map(untrusted);
-        match present(db, "details_withheld_by_vendor").map(Value::as_bool) {
+        match non_null(db, "details_withheld_by_vendor").map(Value::as_bool) {
             None => {}
             Some(Some(flag)) => c.details_withheld_by_vendor = Some(flag),
             Some(None) => self.gap(
@@ -1383,7 +1389,7 @@ impl Reader {
                 None,
             ),
         }
-        let Some(guard) = present(db, "guard_dog") else {
+        let Some(guard) = non_null(db, "guard_dog") else {
             return c;
         };
         let at = "database_specific.guard_dog";
@@ -1396,7 +1402,7 @@ impl Reader {
             );
             return c;
         };
-        c.conditions = present(g, "conditions").map(|v| Untrusted::new(v.clone()));
+        c.conditions = non_null(g, "conditions").map(|v| Untrusted::new(v.clone()));
         for (key, slot) in [
             ("conditions_format", &mut c.conditions_format),
             ("source_checked", &mut c.source_checked),
@@ -1427,11 +1433,11 @@ impl Reader {
         let e = object(value, "affected")?;
         self.unknown_keys(e, &KNOWN, GapKind::UnknownField, at);
         let package = self.package(
-            present(e, "package").ok_or(OsvError::MissingField("affected.package"))?,
+            non_null(e, "package").ok_or(OsvError::MissingField("affected.package"))?,
             &format!("{at}.package"),
         )?;
         let severity = self.severities(e, at);
-        let ecosystem_specific = present(e, "ecosystem_specific").map(|v| {
+        let ecosystem_specific = e.get("ecosystem_specific").map(|v| {
             if let Some(specific) = v.as_object() {
                 let here = format!("{at}.ecosystem_specific");
                 self.unknown_keys(specific, &[], GapKind::UnreviewedExtension, &here);
@@ -1446,8 +1452,6 @@ impl Reader {
             Untrusted::new(v.clone())
         });
 
-        refuse_null(e, "ranges", "affected.ranges")?;
-        refuse_null(e, "versions", "affected.versions")?;
         let range_list = items(e, "ranges", "affected.ranges", MAX_RANGES_AND_EVENTS)?;
         let mut ranges = Vec::with_capacity(range_list.len());
         for (j, range) in range_list.iter().enumerate() {
@@ -1548,16 +1552,23 @@ impl Reader {
             GapKind::UnknownField,
             at,
         );
-        let repo = optional(r, "repo", "range.repo", MAX_URL_BYTES);
-        let repo = self.soft(repo, at, "repo").flatten().map(untrusted);
-        let event_list = items(r, "events", "range.events", MAX_RANGES_AND_EVENTS)?;
-        if present(r, "events").is_none() {
+        let git = matches!(kind, RangeKind::Git);
+        let repo = match optional(r, "repo", "range.repo", MAX_URL_BYTES) {
+            Ok(Some(s)) if !git || !s.trim().is_empty() => Some(untrusted(s)),
+            Ok(None) if !git => None,
+            _ => {
+                self.gap(GapKind::UnreadableField, at, Some("repo"), None);
+                None
+            }
+        };
+        if non_null(r, "events").is_none() {
             return Err(OsvError::MissingField("range.events"));
         }
+        let event_list = items(r, "events", "range.events", MAX_RANGES_AND_EVENTS)?;
         self.count_ranges_and_events(event_list.len())?;
         let mut events = Vec::with_capacity(event_list.len());
         for (k, event) in event_list.iter().enumerate() {
-            events.push(self.event(event, &format!("{at}.events[{k}]"))?);
+            events.push(self.event(event, &format!("{at}.events[{k}]"), git)?);
         }
         let has = |f: fn(&Event) -> bool| events.iter().any(f);
         if events.is_empty() {
@@ -1577,7 +1588,7 @@ impl Reader {
         })
     }
 
-    fn event(&mut self, value: &Value, at: &str) -> Result<Event, OsvError> {
+    fn event(&mut self, value: &Value, at: &str, git: bool) -> Result<Event, OsvError> {
         let o = value
             .as_object()
             .filter(|o| o.len() == 1)
@@ -1596,6 +1607,9 @@ impl Reader {
         let text = v.as_str().ok_or(OsvError::BadEvent)?;
         if text.len() > MAX_VERSION_BYTES {
             return Err(OsvError::TooLong("event version"));
+        }
+        if git && !git_boundary(key, text) {
+            self.gap(GapKind::UnreadableField, at, Some(key), None);
         }
         Ok(make(untrusted(text)))
     }

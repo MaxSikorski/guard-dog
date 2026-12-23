@@ -827,6 +827,32 @@ mod duplicates {
     }
 
     #[test]
+    fn incomplete_withdrawals_keep_their_fix_veto() {
+        for git in [false, true] {
+            let copy = external_copy(C52911, |j| {
+                j["withdrawn"] = json!("2026-11-17T12:34:59Z");
+                let ranges = &mut j["affected"][0]["ranges"];
+                ranges[0]["events"][1]["fixed"] = json!("30.0");
+                if git {
+                    ranges.as_array_mut().unwrap().push(json!({
+                        "type":"GIT","events":[{"introduced":"0"},{"fixed":"not-a-commit"}]
+                    }));
+                } else {
+                    j["published"] = json!(null);
+                }
+            });
+            both_orders([core(), copy], |report| {
+                assert_eq!(report.verdicts().len(), 2);
+                let f = only(report);
+                assert_alert(f, instance("bitcoin-core"), Affected);
+                assert!(f.fix() == &FixAdvice::NoneNamed);
+                assert_eq!(report.withdrawn().len(), 1);
+                assert!(!report.withdrawn()[0].honoured());
+            });
+        }
+    }
+
+    #[test]
     fn duplicate_questions_survive_in_either_order() {
         let [(_, s, products), ..] = live_shaped();
         let mut copies = [
@@ -1219,6 +1245,139 @@ mod intake_cases {
             let report = on_lab(OLD, copy(Some("published")));
             listed(&report, C52911, Source::External, false);
             assert_alert(only(&report), instance("bitcoin-core"), Affected);
+        }
+    }
+
+    #[test]
+    fn null_withdrawn_is_a_refusal() {
+        let report = on_lab(OLD, external_copy(C52911, |j| j["withdrawn"] = Value::Null));
+        refusal(&report, Source::External, "wrong_type");
+        assert!(report.withdrawn().is_empty() && report.verdicts().is_empty());
+        assert_alert(
+            only(&report),
+            AnswerSubject::Product(cid("bitcoin-core")),
+            PossiblyAffected,
+        );
+    }
+
+    // Keep a positive release range in every copy. Unreadable metadata or
+    // a second range must independently prevent suppression of that hit.
+    #[track_caller]
+    fn check_external_withdrawal(edit: impl FnOnce(&mut Value), honoured: bool) {
+        let copy = external_copy(C52911, |j| {
+            j["withdrawn"] = json!("2026-11-17T12:34:59Z");
+            edit(j);
+        });
+        let record = copy.parsed().unwrap();
+        let unreadable = record
+            .advisory()
+            .gaps
+            .iter()
+            .any(|g| g.kind == GapKind::UnreadableField);
+        let report = on_lab(OLD, copy);
+        listed(&report, C52911, Source::External, honoured);
+        assert_eq!(report.verdicts()[0].result(), Affected);
+        assert_eq!(unreadable, !honoured);
+        if !honoured {
+            core_finding(&report, Affected);
+        }
+    }
+
+    #[test]
+    fn null_soft_fields_block_withdrawal_unless_nullable() {
+        check_external_withdrawal(
+            |j| {
+                for key in ["published", "summary", "details"] {
+                    j.as_object_mut().unwrap().remove(key);
+                }
+                for key in ["aliases", "references", "severity"] {
+                    j[key] = Value::Null;
+                }
+                j["affected"][0]["severity"] = Value::Null;
+                j["credits"] = json!([{"name":"Reviewer","contact":[],"type":"OTHER"}]);
+            },
+            true,
+        );
+        for key in [
+            "published",
+            "summary",
+            "details",
+            "related",
+            "upstream",
+            "credits",
+            "schema_version",
+            "database_specific",
+        ] {
+            check_external_withdrawal(|j| j[key] = Value::Null, false);
+        }
+        for credits in [
+            json!([null]),
+            json!([{"name":null}]),
+            json!([{"name":"Reviewer","type":null}]),
+            json!([{"name":"Reviewer","contact":null}]),
+            json!([{"name":"Reviewer","contact":[null]}]),
+        ] {
+            check_external_withdrawal(|j| j["credits"] = credits, false);
+        }
+        for entry in [false, true] {
+            check_external_withdrawal(
+                |j| {
+                    let at = if entry { &mut j["affected"][0] } else { j };
+                    at["severity"] = json!([{"type":"Ubuntu","score":"high","source":null}]);
+                },
+                false,
+            );
+        }
+        for key in ["ecosystem_specific", "database_specific"] {
+            check_external_withdrawal(|j| j["affected"][0][key] = Value::Null, false);
+        }
+        check_external_withdrawal(|j| j["affected"][0]["package"]["purl"] = Value::Null, false);
+        for key in ["repo", "database_specific"] {
+            check_external_withdrawal(|j| j["affected"][0]["ranges"][0][key] = Value::Null, false);
+        }
+    }
+
+    #[test]
+    fn git_ranges_need_a_repository_and_full_commits() {
+        let check = |range: &Value, honoured| {
+            check_external_withdrawal(
+                |j| {
+                    j["affected"][0]["ranges"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(range.clone());
+                },
+                honoured,
+            );
+        };
+        let mut git = json!({"type":"GIT","events":[{"introduced":"0"},{"fixed":"a".repeat(40)}]});
+        check(&git, false);
+        for bad in [Value::Null, json!(1), json!(""), json!(" ")] {
+            git["repo"] = bad;
+            check(&git, false);
+        }
+        git["repo"] = json!("https://example.test/project");
+        check(&git, true);
+        for kind in ["introduced", "fixed", "last_affected", "limit"] {
+            for len in [40, 64] {
+                git["events"] = json!([{"introduced":"a".repeat(len)},{"fixed":"b".repeat(len)}]);
+                let index = usize::from(kind != "introduced");
+                git["events"][index] = json!({(kind): "c".repeat(len)});
+                check(&git, true);
+                for bad in [
+                    "not-a-commit".to_string(),
+                    "c".repeat(len - 1),
+                    "c".repeat(len + 1),
+                    "C".repeat(len),
+                    "g".repeat(len),
+                    format!("{} ", "c".repeat(len)),
+                ] {
+                    git["events"][index][kind] = json!(bad);
+                    check(&git, false);
+                }
+                git["events"][index][kind] = json!("0");
+                check(&git, kind == "introduced");
+            }
         }
     }
 
