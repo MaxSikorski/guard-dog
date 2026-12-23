@@ -11,11 +11,15 @@
 mod common;
 
 use common::SeqEntropy;
+#[cfg(target_os = "linux")]
+use gd_notify::NotifyError;
 use gd_notify::keyfile::{KEY_FILE_NAME, load_or_create};
 use gd_notify::test_support::keys_from_secret_hex;
 #[cfg(target_os = "linux")]
 use gd_notify::test_support::load_or_create_with;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -52,7 +56,20 @@ fn first_use_creates_a_0600_key_and_later_use_reads_it() {
     let file = dir.path().join(KEY_FILE_NAME);
     assert_eq!(mode(&file), 0o600);
     let text = fs::read_to_string(&file).unwrap();
-    assert_eq!(text.trim().len(), 64);
+    let lines: Vec<_> = text.split('\n').collect();
+    assert!(
+        text.starts_with("guard-dog-notify-key v2\nalgorithm: secp256k1-bip340\ncreated: ")
+            && lines.len() == 6
+            && lines[5].is_empty()
+            && lines[2]
+                .strip_prefix("created: ")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|t| text.len() == 220 + t.to_string().len())
+            && sender
+                .fingerprint_hex()
+                .is_ok_and(|fp| lines[3] == format!("fingerprint: sha256:{fp}")),
+        "case 0"
+    );
     // A second call with different entropy must read, not regenerate.
     let mut entropy = SeqEntropy(2);
     let reopened = load_or_create_with(dir.path(), &mut entropy).unwrap();
@@ -65,6 +82,163 @@ fn first_use_creates_a_0600_key_and_later_use_reads_it() {
         fs::read_to_string(&file).unwrap() == text,
         "key file changed"
     );
+}
+
+// Independent fixtures for the old key and its exact replacement.
+#[cfg(target_os = "linux")]
+const PUBLIC_1F: &str = "505f234a81fe3af88625ebda259dbaec44c72b181e2f64735f8b8ec8d7cf7377";
+#[cfg(target_os = "linux")]
+const V2_1F_0: &str = concat!(
+    "guard-dog-notify-key v2\n",
+    "algorithm: secp256k1-bip340\n",
+    "created: 0\n",
+    "fingerprint: sha256:a1ad400e6948bee3bf50b6a7416909a853c91b1c73c1a153f748eeef190c7f52\n",
+    "secret: 1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\n",
+);
+
+#[cfg(target_os = "linux")]
+fn write_private(file: &Path, text: &str) {
+    fs::write(file, text).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_1_key_file_is_upgraded_once_and_keeps_the_same_key() {
+    for (i, ending) in ["\n", ""].into_iter().enumerate() {
+        let dir = Dir::new(&format!("upgrade-{i}"));
+        let file = dir.path().join(KEY_FILE_NAME);
+        write_private(&file, &("1f".repeat(32) + ending));
+        let key = load_or_create_with(dir.path(), &mut SeqEntropy(1)).unwrap();
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+        assert!(mode(&file) == 0o600, "case {i}");
+        assert!(fs::read_dir(dir.path()).unwrap().count() == 1, "case {i}");
+
+        let inode = fs::metadata(&file).unwrap().ino();
+        let mut entropy = SeqEntropy(7);
+        let reopened = load_or_create_with(dir.path(), &mut entropy).unwrap();
+        assert!(
+            reopened.public_hex().as_deref() == Ok(PUBLIC_1F),
+            "case {i}"
+        );
+        assert!(entropy.0 == 7, "case {i}");
+        assert!(fs::metadata(&file).unwrap().ino() == inode, "case {i}");
+        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refused_untouched(name: &str, text: &str, expected: &str, i: usize) {
+    let dir = Dir::new(&format!("{name}-{i}"));
+    let file = dir.path().join(KEY_FILE_NAME);
+    write_private(&file, text);
+    let inode = fs::metadata(&file).unwrap().ino();
+    let result = load_or_create_with(dir.path(), &mut SeqEntropy(1));
+    assert!(
+        matches!(result, Err(NotifyError::KeyFile(t)) if t == expected),
+        "case {i}"
+    );
+    assert!(fs::read(&file).unwrap() == text.as_bytes(), "case {i}");
+    assert!(fs::metadata(&file).unwrap().ino() == inode, "case {i}");
+    assert!(mode(&file) == 0o600, "case {i}");
+    assert!(fs::read_dir(dir.path()).unwrap().count() == 1, "case {i}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unknown_version_or_algorithm_is_refused_and_the_file_is_left_alone() {
+    for (i, (text, expected)) in [
+        (
+            V2_1F_0.replace("v2", "v3"),
+            "the key file's version is not one this Guard Dog can read (it may come from a newer Guard Dog); it was left untouched",
+        ),
+        (
+            V2_1F_0.replace("secp256k1-bip340", "ml-dsa-65"),
+            "the key file names an algorithm this Guard Dog does not know (it may come from a newer Guard Dog); it was left untouched",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refused_untouched("unknown", &text, expected, i);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_damaged_or_oversized_version_2_file_is_refused_and_left_alone() {
+    const DAMAGED: &str = "the key file is damaged or incomplete; it was left untouched";
+    for (i, (text, expected)) in [
+        (V2_1F_0[..100].to_owned(), DAMAGED),
+        (
+            V2_1F_0.replace(
+                "a1ad400e6948bee3bf50b6a7416909a853c91b1c73c1a153f748eeef190c7f52",
+                "2671ad9b019bcda14c2f81c823323285a082927428c7adb31e7b501d2b24831c",
+            ),
+            "the key file's fingerprint does not match its key, so the file is damaged; it was left untouched",
+        ),
+        (format!("{V2_1F_0}rotation: x\n"), DAMAGED),
+        (
+            "1".repeat(16_385),
+            "the key file is too large to be a Guard Dog key file; it was left untouched",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refused_untouched("damaged", &text, expected, i);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_2_file_behind_a_symlink_or_with_group_or_other_bits_is_refused() {
+    let dir = Dir::new("v2-permissions");
+    let other = dir.path().join("other");
+    let file = dir.path().join(KEY_FILE_NAME);
+    write_private(&other, V2_1F_0);
+    symlink(&other, &file).unwrap();
+    let result = load_or_create_with(dir.path(), &mut SeqEntropy(1));
+    assert!(
+        matches!(
+            result,
+            Err(NotifyError::KeyFile(
+                "the key file is a symlink or not a regular file"
+            ))
+        ),
+        "case 0"
+    );
+    assert!(
+        file.is_symlink() && fs::read(&other).unwrap() == V2_1F_0.as_bytes(),
+        "case 0"
+    );
+
+    fs::remove_file(&file).unwrap();
+    fs::rename(&other, &file).unwrap();
+    for (i, bad) in [
+        0o640, 0o604, 0o660, 0o606, 0o644, 0o666, 0o601, 0o602, 0o610, 0o620,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::set_permissions(&file, fs::Permissions::from_mode(bad)).unwrap();
+        let result = load_or_create_with(dir.path(), &mut SeqEntropy(1));
+        assert!(
+            matches!(
+                result,
+                Err(NotifyError::KeyFile(
+                    "the key file must be readable and writable by its owner only (0600)"
+                ))
+            ),
+            "case {i}"
+        );
+        assert!(mode(&file) == bad, "case {i}");
+        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let key = load_or_create_with(dir.path(), &mut SeqEntropy(1)).unwrap();
+    assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 10");
 }
 
 #[cfg(target_os = "linux")]

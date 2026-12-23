@@ -135,7 +135,6 @@ impl Keys {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    #[allow(dead_code)] // PQ06a stage 2 removes this
     pub(crate) fn from_key_file(parsed: &format::Parsed) -> Result<Keys, NotifyError> {
         let invalid = NotifyError::KeyFile(format::KEY_NOT_VALID);
         let keys = Self::from_secret_bytes(&parsed.secret).map_err(|_| invalid)?;
@@ -159,14 +158,32 @@ impl Keys {
 
     /// Return only text that reads back as the same sender and creation time.
     #[cfg(any(target_os = "linux", test))]
-    #[allow(dead_code)] // PQ06a stage 2 removes this
     pub(crate) fn key_file_text(&self, created: u64) -> Result<Zeroizing<String>, NotifyError> {
+        self.checked_key_file_text(created, &self.secret_hex())
+    }
+
+    // A BIP-340 signer can normalize the secret to give an even-Y public key.
+    // An upgrade must preserve the original version 1 bytes in either case.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn upgraded_key_file_text(
+        &self,
+        original: &[u8; 32],
+    ) -> Result<Zeroizing<String>, NotifyError> {
+        self.checked_key_file_text(0, &Zeroizing::new(hex_encode(original)))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn checked_key_file_text(
+        &self,
+        created: u64,
+        secret_hex: &str,
+    ) -> Result<Zeroizing<String>, NotifyError> {
         let failed = NotifyError::KeyFile("cannot create the key file");
         let algorithm = KeyAlgorithm::Secp256k1Bip340;
         let public = self.public_x().map_err(|_| failed)?;
         let fingerprint = format::fingerprint(algorithm, &public);
-        let text = format::render_v2(algorithm, created, &fingerprint, &self.secret_hex())
-            .map_err(|_| failed)?;
+        let text =
+            format::render_v2(algorithm, created, &fingerprint, secret_hex).map_err(|_| failed)?;
         let parsed = format::parse(text.as_bytes()).map_err(|_| failed)?;
         let loaded = Self::from_key_file(&parsed).map_err(|_| failed)?;
         let expected = format::Form::V2 {

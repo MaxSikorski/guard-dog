@@ -1,11 +1,23 @@
 //! Where Guard Dog's own key lives: `<state_dir>/notify.key`.
 //!
-//! Created on first use from the OS random generator, as hex, with
-//! `create_new` and mode 0600. Reading refuses a symlink, anything that is not
-//! a regular file, a file another user could read or write, and a state folder
-//! that is not exactly 0700. The folder and the file must both belong to the
-//! user running Guard Dog, so a key planted by anyone else (root included) is
-//! refused.
+//! Guard Dog creates its sender key on first use with OS randomness and
+//! saves it in a version 2 file with mode 0600. Reading refuses a symlink,
+//! anything that is not a regular file, a file another user could read or
+//! write, and a state folder that is not exactly 0700. The folder and the file
+//! must both belong to the user running Guard Dog, so a key planted by anyone
+//! else (root included) is refused.
+//!
+//! The five lines give the version, algorithm (`secp256k1-bip340`), creation
+//! time in Unix seconds (0 if unknown), SHA-256 fingerprint and secret in hex.
+//! On first read, Guard Dog upgrades a valid hex-only file using a private
+//! 0600 temporary file and one atomic rename. If writing or renaming fails,
+//! the old key still works and the next start tries again. A process under
+//! the same user can replace the file between the last check and the rename
+//! without detection. Guard Dog never writes a different key there today. Future
+//! key rotation and this upgrade must both hold the same exclusive lock on
+//! the state folder descriptor while reading and replacing the file. A second
+//! run that sees the upgrade during open can get “the key file changed while
+//! it was being opened”. Its next start reads the new file.
 //!
 //! Before it reads or makes the key, the notifier marks itself not dumpable, so
 //! a core dump of the notifier never holds the key.
@@ -757,7 +769,6 @@ fn check_new_link(
     Err(refuse(DIR_CHANGED_INSTALL))
 }
 
-#[allow(dead_code)] // PQ06a stage 2 removes this
 pub(crate) mod format;
 
 #[cfg(target_os = "linux")]

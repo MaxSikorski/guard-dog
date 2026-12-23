@@ -1,3 +1,4 @@
+use super::format;
 use super::{
     ABOVE_UNREADABLE, DIR_CHANGED_INSTALL, KEY_FILE_NAME, KEY_OTHER_FS, Mount, OLD_KERNEL,
     STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
@@ -5,7 +6,7 @@ use super::{
     check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
     landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
 };
-use crate::encoding::{hex_encode, hex32_secret};
+use crate::encoding::hex_encode;
 use crate::{Entropy, Keys, NotifyError};
 use rustix::fs::{
     AtFlags, Dir, Mode, OFlags, ResolveFlags, Statx, StatxFlags, fchmod, fstatfs, fsync, linkat,
@@ -377,6 +378,17 @@ fn probe_key(dir: &StateDir) -> Result<Option<Seen>, NotifyError> {
 const KEY_MODE: &str = "the key file must be readable and writable by its owner only (0600)";
 
 fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
+    read_key_file(dir, euid).map(|loaded| loaded.keys)
+}
+
+struct Loaded {
+    keys: Keys,
+    file: Seen,
+    legacy: bool,
+    original: Zeroizing<[u8; 32]>,
+}
+
+fn read_key_file(dir: &StateDir, euid: u32) -> Result<Loaded, NotifyError> {
     let before = probe_key(dir)?.ok_or(refuse("cannot look at the key file"))?;
     if before.mode & S_IFMT != S_IFREG {
         return Err(refuse(KEY_NOT_REGULAR));
@@ -414,9 +426,8 @@ fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
         return Err(refuse(KEY_MODE));
     }
     let mut file = fs::File::from(fd);
-    // A fixed wiped buffer, never a growing string: 64 hex characters, an
-    // optional newline, and one byte more to notice a file that is too long.
-    let mut buf = Zeroizing::new([0u8; 66]);
+    // One byte beyond the limit lets the parser detect an oversized file.
+    let mut buf = Zeroizing::new([0u8; format::READ_BUF_BYTES]);
     let mut len = 0usize;
     while len < buf.len() {
         let room = buf
@@ -429,12 +440,14 @@ fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
             Err(_) => return Err(refuse("the key file is not text")),
         }
     }
-    let text = buf.get(..len).ok_or(refuse("the key file is not text"))?;
-    let text = text.strip_suffix(b"\n").unwrap_or(text);
-    let text = std::str::from_utf8(text).map_err(|_| refuse("the key file is not text"))?;
-    // Decoded once, into a wiped buffer; the text is never echoed.
-    let bytes = hex32_secret(text).map_err(|_| refuse("the key file does not hold a key"))?;
-    Keys::from_secret_bytes(&bytes).map_err(|_| refuse("the key file does not hold a valid key"))
+    let bytes = buf.get(..len).ok_or(refuse("the key file is not text"))?;
+    let parsed = format::parse(bytes)?;
+    Ok(Loaded {
+        keys: Keys::from_key_file(&parsed)?,
+        file: after,
+        legacy: parsed.form == format::Form::V1,
+        original: parsed.secret,
+    })
 }
 
 fn remove_stale_temporaries(dir: &StateDir) {
@@ -553,27 +566,45 @@ fn load_or_create_as(
     table: &[Mount],
     sys: &dyn SysView,
 ) -> Result<Keys, NotifyError> {
+    load_or_create_at(state_dir, entropy, &crate::SystemClock, euid, table, sys)
+}
+
+fn temporary_name(entropy: &mut dyn Entropy) -> Result<String, NotifyError> {
+    let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
+    entropy.fill(&mut suffix)?;
+    Ok(format!("{TEMP_PREFIX}{}", hex_encode(&suffix)))
+}
+
+fn load_or_create_at(
+    state_dir: &Path,
+    entropy: &mut dyn Entropy,
+    clock: &dyn crate::Clock,
+    euid: u32,
+    table: &[Mount],
+    sys: &dyn SysView,
+) -> Result<Keys, NotifyError> {
     let dir = open_state_dir(state_dir, table, sys, euid)?;
     let exists = probe_key(&dir)?.is_some();
     remove_stale_temporaries(&dir);
     if exists {
-        return read_key(&dir, euid);
+        let loaded = read_key_file(&dir, euid)?;
+        if !loaded.legacy {
+            return Ok(loaded.keys);
+        }
+        return match upgrade_v1(&dir, &loaded, euid, entropy)? {
+            Upgrade::Done | Upgrade::NotWritten => Ok(loaded.keys),
+            Upgrade::FileChanged => read_key(&dir, euid),
+        };
     }
     let keys = Keys::generate(entropy)?;
-    // Reserve 65 bytes up front so adding the newline never leaves an
-    // unwiped copy behind in a discarded allocation.
-    let mut line = Zeroizing::new(String::with_capacity(65));
-    line.push_str(&keys.secret_hex());
-    line.push('\n');
-    let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
-    let (temporary, _file, temp) = create_temporary(
-        &dir,
-        || {
-            entropy.fill(&mut suffix)?;
-            Ok(format!("{TEMP_PREFIX}{}", hex_encode(&suffix)))
-        },
-        line.as_bytes(),
-    )?;
+    let created = clock
+        .now_unix()
+        .ok()
+        .filter(|t| *t <= format::MAX_CREATED)
+        .unwrap_or(0);
+    let text = keys.key_file_text(created)?;
+    let (temporary, _file, temp) =
+        create_temporary(&dir, || temporary_name(entropy), text.as_bytes())?;
     // Install the complete, synced file without replacing another run's key.
     let linked = linkat(
         &dir.fd,
@@ -608,6 +639,51 @@ fn load_or_create_as(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Upgrade {
+    Done,
+    NotWritten,
+    FileChanged,
+}
+
+fn upgrade_v1(
+    dir: &StateDir,
+    loaded: &Loaded,
+    euid: u32,
+    entropy: &mut dyn Entropy,
+) -> Result<Upgrade, NotifyError> {
+    // Version 1 has no creation time. Zero makes concurrent upgrades identical.
+    let Ok(text) = loaded.keys.upgraded_key_file_text(&loaded.original) else {
+        return Ok(Upgrade::NotWritten);
+    };
+    let Ok((temporary, _file, _)) =
+        create_temporary(dir, || temporary_name(entropy), text.as_bytes())
+    else {
+        return Ok(Upgrade::NotWritten);
+    };
+    if !matches!(
+        probe_key(dir),
+        Ok(Some(s)) if s.mode & S_IFMT == S_IFREG
+            && (s.mnt_id, s.ino) == (loaded.file.mnt_id, loaded.file.ino)
+    ) {
+        let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
+        return Ok(Upgrade::FileChanged);
+    }
+    if rustix::fs::renameat(&dir.fd, &temporary, &dir.fd, KEY_FILE_NAME).is_err() {
+        let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
+        return Ok(Upgrade::NotWritten);
+    }
+
+    // After replacement, another upgrader can have installed the same key
+    // under a different inode. Confirm the sender through a full checked read.
+    fsync(&dir.fd).map_err(|_| refuse("cannot save the key file's folder entry"))?;
+    let installed = read_key_file(dir, euid)?;
+    if installed.legacy || installed.keys.public_x()? != loaded.keys.public_x()? {
+        return Err(refuse(DIR_CHANGED_INSTALL));
+    }
+    Ok(Upgrade::Done)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -617,11 +693,50 @@ mod tests {
         clippy::panic
     )]
 
+    use super::super::format::vectors::{
+        PUBLIC_1F, PUBLIC_11, SECRET_1F, SECRET_11, V2_1F_0, V2_11_0,
+    };
     use super::super::{
         ABOVE_OPEN, STATE_NOT_DIR, ancestor_verdict, has_flag, key_mount_verdict, mounts_at,
     };
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+
+    struct Counter {
+        seed: u64,
+        calls: u64,
+    }
+
+    impl Entropy for Counter {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), NotifyError> {
+            for chunk in buf.chunks_mut(32) {
+                let block = Sha256::new()
+                    .chain_update(self.seed.to_be_bytes())
+                    .chain_update(self.calls.to_be_bytes())
+                    .finalize();
+                self.calls += 1;
+                chunk.copy_from_slice(&block[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    struct NoEntropy;
+
+    impl Entropy for NoEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), NotifyError> {
+            Err(NotifyError::Entropy)
+        }
+    }
+
+    struct FixedClock(Result<u64, NotifyError>);
+
+    impl crate::Clock for FixedClock {
+        fn now_unix(&self) -> Result<u64, NotifyError> {
+            self.0
+        }
+    }
 
     fn real() -> (Vec<Mount>, RealSys) {
         let proc = open_proc().unwrap();
@@ -949,6 +1064,217 @@ mod tests {
         p
     }
 
+    fn private_file(path: &Path, text: &str) {
+        let mut file = fs::File::create_new(path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn make_hour_old(path: &Path) {
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    fn load_at_fixed_time(dir: &Path, entropy: &mut dyn Entropy) -> Keys {
+        let (table, sys) = real();
+        load_or_create_at(
+            dir,
+            entropy,
+            &FixedClock(Ok(1_795_000_000)),
+            euid(),
+            &table,
+            &sys,
+        )
+        .unwrap()
+    }
+
+    fn assert_only_key(dir: &Path, expected: &str, i: u64) {
+        let path = dir.join(KEY_FILE_NAME);
+        assert!(fs::read(&path).unwrap() == expected.as_bytes(), "case {i}");
+        assert!(
+            fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
+            "case {i}"
+        );
+        assert!(fs::read_dir(dir).unwrap().count() == 1, "case {i}");
+    }
+
+    #[test]
+    fn a_new_key_is_written_as_version_2_with_the_injected_time() {
+        let (table, sys) = real();
+        for (i, (time, expected, len)) in [
+            (Ok(1_795_000_000), 1_795_000_000, 230),
+            (Err(NotifyError::Refused("clock unavailable")), 0, 221),
+            (Ok(1_000_000_000_000), 0, 221),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("new-v2-{i}"));
+            let mut entropy = Counter { seed: 1, calls: 0 };
+            let keys =
+                load_or_create_at(&dir, &mut entropy, &FixedClock(time), euid(), &table, &sys)
+                    .unwrap_or_else(|_| panic!("case {i}"));
+            let path = dir.join(KEY_FILE_NAME);
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.len() == len, "case {i}");
+            assert!(
+                fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
+                "case {i}"
+            );
+            assert!(fs::read_dir(&dir).unwrap().count() == 1, "case {i}");
+            let parsed = format::parse(&bytes).unwrap_or_else(|_| panic!("case {i}"));
+            let format::Form::V2 {
+                created,
+                fingerprint,
+                ..
+            } = parsed.form
+            else {
+                panic!("case {i}");
+            };
+            assert!(created == expected, "case {i}");
+            assert!(
+                keys.fingerprint_hex()
+                    .is_ok_and(|fp| fp == hex_encode(&fingerprint)),
+                "case {i}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_replace_leaves_the_old_file_and_the_next_start_upgrades_it() {
+        let dir = temp_dir("before-replace");
+        let path = dir.join(KEY_FILE_NAME);
+        let temp = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
+        private_file(&path, &format!("{SECRET_1F}\n"));
+        private_file(&temp, V2_1F_0);
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert!(fs::read(&path).unwrap() == V2_1F_0.as_bytes(), "case 0");
+        assert!(fs::read(&temp).unwrap() == V2_1F_0.as_bytes(), "case 0");
+
+        make_hour_old(&temp);
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 2, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 1");
+        assert!(!temp.exists(), "case 1");
+        assert_only_key(&dir, V2_1F_0, 1);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = temp_dir("before-replace-partial");
+        let temp = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
+        private_file(&dir.join(KEY_FILE_NAME), &format!("{SECRET_11}\n"));
+        private_file(&temp, &V2_1F_0[..100]);
+        make_hour_old(&temp);
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 3, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_11), "case 2");
+        assert!(!temp.exists(), "case 2");
+        assert_only_key(&dir, V2_11_0, 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crash_after_the_replace_leaves_a_version_2_file_that_loads_untouched() {
+        let dir = temp_dir("after-replace");
+        let path = dir.join(KEY_FILE_NAME);
+        private_file(&path, V2_1F_0);
+        let ino = fs::metadata(&path).unwrap().ino();
+        let mut entropy = Counter { seed: 1, calls: 0 };
+        let key = load_at_fixed_time(&dir, &mut entropy);
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert!(entropy.calls == 0, "case 0");
+        assert!(fs::metadata(&path).unwrap().ino() == ino, "case 0");
+        assert_only_key(&dir, V2_1F_0, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_never_replaces_a_file_it_did_not_read() {
+        let dir = temp_dir("upgrade-changed");
+        let path = dir.join(KEY_FILE_NAME);
+        private_file(&path, &format!("{SECRET_1F}\n"));
+        let checked = state(&dir, euid()).unwrap();
+        let loaded = read_key_file(&checked, euid()).unwrap();
+        let replacement = dir.join("replacement");
+        private_file(&replacement, V2_11_0);
+        fs::rename(&replacement, &path).unwrap();
+        let mut entropy = Counter { seed: 1, calls: 0 };
+        assert!(
+            upgrade_v1(&checked, &loaded, euid(), &mut entropy) == Ok(Upgrade::FileChanged),
+            "case 0"
+        );
+        assert_only_key(&dir, V2_11_0, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_that_cannot_be_written_still_returns_the_key() {
+        let dir = temp_dir("upgrade-unwritable");
+        let old = format!("{SECRET_1F}\n");
+        private_file(&dir.join(KEY_FILE_NAME), &old);
+        let checked = state(&dir, euid()).unwrap();
+        let loaded = read_key_file(&checked, euid()).unwrap();
+        assert!(
+            upgrade_v1(&checked, &loaded, euid(), &mut NoEntropy) == Ok(Upgrade::NotWritten),
+            "case 0"
+        );
+        let key = load_at_fixed_time(&dir, &mut NoEntropy);
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
+        assert_only_key(&dir, &old, 0);
+
+        let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 1");
+        assert_only_key(&dir, V2_1F_0, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upgrades_at_once_end_with_one_identical_version_2_file() {
+        for round in 0..20 {
+            let dir = temp_dir(&format!("upgrade-race-{round}"));
+            private_file(&dir.join(KEY_FILE_NAME), &format!("{SECRET_1F}\n"));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|t| {
+                        let (dir, start) = (&dir, &start);
+                        let mut entropy = Counter {
+                            seed: 1000 * round + t,
+                            calls: 0,
+                        };
+                        scope.spawn(move || {
+                            start.wait();
+                            load_or_create_with(dir, &mut entropy)
+                        })
+                    })
+                    .collect();
+                let mut successes = 0;
+                for handle in handles {
+                    match handle.join().unwrap() {
+                        Ok(key) => {
+                            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {round}");
+                            successes += 1;
+                        }
+                        Err(NotifyError::KeyFile(
+                            "the key file changed while it was being opened",
+                        )) => {}
+                        Err(_) => panic!("case {round}"),
+                    }
+                }
+                assert!(successes > 0, "case {round}");
+            });
+            let key = load_or_create_with(&dir, &mut NoEntropy).unwrap();
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {round}");
+            assert_only_key(&dir, V2_1F_0, round);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_symlinked_state_folder_is_refused_before_anything_is_written_in_its_target() {
         let base = temp_dir("symlink");
@@ -1084,7 +1410,12 @@ mod tests {
             let seen: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
             assert!(seen.iter().all(|k| k == &seen[0]), "different keys");
             let path = dir.join(KEY_FILE_NAME);
-            assert_eq!(fs::metadata(&path).unwrap().len(), 65, "not a whole key");
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                matches!(format::parse(&bytes).unwrap().form, format::Form::V2 { created, .. }
+                    if bytes.len() == 220 + created.to_string().len()),
+                "case {round}"
+            );
             // The key on disk is the one every caller got, and nothing else is left.
             assert_eq!(
                 read_key(&state(&dir, euid()).unwrap(), euid())
