@@ -35,7 +35,7 @@ pub struct CoinCounts {
     total: usize,
     counts: BTreeMap<(ScriptKind, KeyVisibility), usize>,
     reuse_field_on_every_coin: bool,
-    history_used: bool,
+    history_claimed: bool,
 }
 
 impl CoinCounts {
@@ -69,10 +69,16 @@ impl CoinCounts {
         self.reuse_field_on_every_coin
     }
 
+    /// What the user said, even when the list ruled out using that claim.
+    #[must_use]
+    pub fn history_claimed(&self) -> bool {
+        self.history_claimed
+    }
+
     /// Whether the user's confirmation applies to this list.
     #[must_use]
     pub fn history_used(&self) -> bool {
-        self.history_used
+        self.history_claimed && self.reuse_field_on_every_coin
     }
 }
 
@@ -142,25 +148,24 @@ struct Tally {
 
 impl Tally {
     fn finish(self, history: History) -> CoinCounts {
-        let reuse_field_on_every_coin = self.total > 0 && self.fields == self.total;
-        let history_used = history == History::UserSaysComplete && reuse_field_on_every_coin;
-        let mut counts = BTreeMap::new();
+        let mut result = CoinCounts {
+            total: self.total,
+            counts: BTreeMap::new(),
+            reuse_field_on_every_coin: self.total > 0 && self.fields == self.total,
+            history_claimed: history == History::UserSaysComplete,
+        };
         for ((kind, reused), n) in self.by_reuse {
             let spends = match reused {
                 Some(true) => PastSpends::SpentBefore,
-                Some(false) if history_used => PastSpends::NoneRecordedHistoryConfirmed,
+                Some(false) if result.history_used() => PastSpends::NoneRecordedHistoryConfirmed,
                 Some(false) | None => PastSpends::NotKnown,
             };
-            *counts
+            *result
+                .counts
                 .entry((kind, key_visibility(kind, spends)))
                 .or_insert(0) += n;
         }
-        CoinCounts {
-            total: self.total,
-            counts,
-            reuse_field_on_every_coin,
-            history_used,
-        }
+        result
     }
 }
 
@@ -185,10 +190,20 @@ impl<'de> Visitor<'de> for List<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Tally, A::Error> {
         let mut tally = Tally::default();
-        while let Some((kind, reused)) = seq.next_element_seed(Entry {
+        // Core records one mark per address. Compare at most MAX_COINS hashes
+        // of 20 or 32 bytes each, then drop them before returning the tally.
+        let mut marks = BTreeMap::new();
+        while let Some((script, reused)) = seq.next_element_seed(Entry {
             prior: tally.total,
             reason: self.reason,
         })? {
+            let kind = script.kind;
+            if let (Some(hash), Some(mark)) = (script.hash, reused)
+                && let Some(prior) = marks.insert((kind, hash), mark)
+                && prior != mark
+            {
+                return Err(de::Error::custom("conflicting reuse marks"));
+            }
             tally.total += 1;
             tally.fields += usize::from(reused.is_some());
             *tally.by_reuse.entry((kind, reused)).or_insert(0) += 1;
@@ -203,7 +218,7 @@ struct Entry<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for Entry<'_> {
-    type Value = (ScriptKind, Option<bool>);
+    type Value = (ClassifiedScript, Option<bool>);
 
     fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
         // Called only if another element exists, before reading any of its fields.
@@ -216,18 +231,18 @@ impl<'de> DeserializeSeed<'de> for Entry<'_> {
 }
 
 impl<'de> Visitor<'de> for Entry<'_> {
-    type Value = (ScriptKind, Option<bool>);
+    type Value = (ClassifiedScript, Option<bool>);
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a coin object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut kind = None;
+        let mut script = None;
         let mut reused = None;
         while let Some(field) = map.next_key_seed(FieldName)? {
             match field {
-                Field::Script if kind.is_none() => kind = Some(map.next_value_seed(Script)?),
+                Field::Script if script.is_none() => script = Some(map.next_value_seed(Script)?),
                 Field::Reused if reused.is_none() => reused = Some(map.next_value::<bool>()?),
                 Field::Script | Field::Reused => {
                     return Err(de::Error::custom("duplicate coin field"));
@@ -238,8 +253,8 @@ impl<'de> Visitor<'de> for Entry<'_> {
                 })?,
             }
         }
-        let kind = kind.ok_or_else(|| de::Error::custom("missing script"))?;
-        Ok((kind, reused))
+        let script = script.ok_or_else(|| de::Error::custom("missing script"))?;
+        Ok((script, reused))
     }
 }
 
@@ -277,22 +292,27 @@ impl Visitor<'_> for FieldName {
 
 struct Script;
 
-impl<'de> DeserializeSeed<'de> for Script {
-    type Value = ScriptKind;
+struct ClassifiedScript {
+    kind: ScriptKind,
+    hash: Option<Box<[u8]>>,
+}
 
-    fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<ScriptKind, D::Error> {
+impl<'de> DeserializeSeed<'de> for Script {
+    type Value = ClassifiedScript;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
         decoder.deserialize_str(self)
     }
 }
 
 impl Visitor<'_> for Script {
-    type Value = ScriptKind;
+    type Value = ClassifiedScript;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a hex script")
     }
 
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<ScriptKind, E> {
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
         let (pairs, tail) = text.as_bytes().as_chunks::<2>();
         if !tail.is_empty() || pairs.len() > MAX_SCRIPT_BYTES {
             return Err(E::custom("invalid script length"));
@@ -307,12 +327,22 @@ impl Visitor<'_> for Script {
         for &[high, low] in pairs {
             script.push(digit(high)? << 4 | digit(low)?);
         }
-        Ok(ScriptKind::of(&script))
+        let kind = ScriptKind::of(&script);
+        // Only these four templates depend on reuse. Drop the script itself,
+        // including any public keys, as soon as it has been classified.
+        let hash = match (kind, script.as_slice()) {
+            (ScriptKind::P2pkh, [_, _, _, hash @ .., _, _])
+            | (ScriptKind::P2sh, [_, _, hash @ .., _])
+            | (ScriptKind::P2wpkh | ScriptKind::P2wsh, [_, _, hash @ ..]) => Some(Box::from(hash)),
+            _ => None,
+        };
+        Ok(ClassifiedScript { kind, hash })
     }
 }
 
 // Visit skipped values too, so strings and field names must be UTF-8 and
-// every open container counts toward the same limit.
+// every open container counts toward the same limit. Numbers outside
+// serde_json's range still invalidate the list, even in an unused field.
 #[derive(Clone, Copy)]
 struct Skip<'a> {
     depth: usize,

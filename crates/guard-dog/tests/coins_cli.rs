@@ -90,13 +90,14 @@ fn samples() -> [String; 2] {
     let p2pkh = format!("76a914{short}88ac");
     let p2sh = format!("a914{short}87");
     let p2wpkh = format!("0014{short}");
+    let reused_p2wpkh = format!("0014{}", "cc".repeat(20));
     let p2wsh = format!("0020{long}");
     [
         list(&[
             (&p2pk, false),
             (&p2tr, false),
             (&p2tr, false),
-            (&p2wpkh, true),
+            (&reused_p2wpkh, true),
             (&p2pkh, false),
             (&p2sh, false),
             (&p2wpkh, false),
@@ -106,7 +107,7 @@ fn samples() -> [String; 2] {
         list(&[
             (&p2tr, false),
             (&p2wsh, false),
-            (&p2wpkh, true),
+            (&reused_p2wpkh, true),
             (&p2sh, true),
             (&p2pkh, false),
             (&p2wpkh, false),
@@ -127,6 +128,20 @@ fn coins_prints_the_reviewed_report() -> io::Result<()> {
         assert_eq!(output.status.code(), Some(0));
         assert!(output.stderr.is_empty());
         assert!(output.stdout == expected.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn coins_refuses_conflicting_marks_without_a_partial_report() -> io::Result<()> {
+    let scratch = Scratch::new()?;
+    let script = format!("0014{}", "ab".repeat(20));
+    let conflicting = list(&[(&script, true), (&script, false), (&script, false)]);
+    for args in [&["--history-complete"][..], &[]] {
+        let output = scratch.coins(args, &conflicting)?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr == b"Guard Dog can't read this as a coin list. It needs exactly what bitcoin-cli listunspent prints, from one wallet at a time. Nothing was counted.\n");
     }
     Ok(())
 }

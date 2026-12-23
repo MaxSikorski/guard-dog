@@ -20,14 +20,15 @@ type Coin = (ScriptKind, Option<bool>);
 fn list(coins: &[Coin]) -> String {
     let mut entries = Vec::new();
     for (kind, reused) in coins {
+        let filler = if *reused == Some(true) { "cd" } else { "ab" };
         let script = match kind {
             P2pk => format!("2102{}ac", "22".repeat(32)),
             BareMultisig => format!("512102{}51ae", "22".repeat(32)),
             P2tr => format!("5120{}", "11".repeat(32)),
-            P2pkh => format!("76a914{}88ac", "ab".repeat(20)),
-            P2sh => format!("a914{}87", "cd".repeat(20)),
-            P2wpkh => format!("0014{}", "11".repeat(20)),
-            P2wsh => format!("0020{}", "11".repeat(32)),
+            P2pkh => format!("76a914{}88ac", filler.repeat(20)),
+            P2sh => format!("a914{}87", filler.repeat(20)),
+            P2wpkh => format!("0014{}", filler.repeat(20)),
+            P2wsh => format!("0020{}", filler.repeat(32)),
             Anchor => "51024e73".into(),
             Unrecognized => String::new(),
         };

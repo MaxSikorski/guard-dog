@@ -42,22 +42,23 @@ fn config(cases: u32) -> ProptestConfig {
 
 type Coin = (ScriptKind, Option<bool>);
 
-fn script(kind: ScriptKind) -> String {
+fn script(kind: ScriptKind, filler: &str) -> String {
     match kind {
         P2pk => format!("2102{}ac", "22".repeat(32)),
         BareMultisig => format!("512102{}51ae", "22".repeat(32)),
         P2tr => format!("5120{}", "11".repeat(32)),
-        P2pkh => format!("76a914{}88ac", "ab".repeat(20)),
-        P2sh => format!("a914{}87", "cd".repeat(20)),
-        P2wpkh => format!("0014{}", "11".repeat(20)),
-        P2wsh => format!("0020{}", "11".repeat(32)),
+        P2pkh => format!("76a914{}88ac", filler.repeat(20)),
+        P2sh => format!("a914{}87", filler.repeat(20)),
+        P2wpkh => format!("0014{}", filler.repeat(20)),
+        P2wsh => format!("0020{}", filler.repeat(32)),
         Anchor => "51024e73".into(),
         Unrecognized => String::new(),
     }
 }
 
 fn entry((kind, reused): Coin) -> String {
-    let script = script(kind);
+    // Different reuse marks must describe different addresses.
+    let script = script(kind, if reused == Some(true) { "cd" } else { "ab" });
     let field = match reused {
         Some(value) => format!(r#","reused":{value}"#),
         None => String::new(),
@@ -159,6 +160,49 @@ fn counts_match_the_hand_table() {
             }
         }
     }
+}
+
+#[test]
+fn one_script_cannot_have_opposite_reuse_marks() {
+    let coin = |hex: &str, mark: bool| format!(r#"{{"scriptPubKey":"{hex}","reused":{mark}}}"#);
+    for kind in [P2pkh, P2sh, P2wpkh, P2wsh] {
+        let hex = script(kind, "af");
+        let escaped = hex.to_ascii_uppercase().replacen('A', r#"\u0041"#, 1);
+        let missing = format!(r#"{{"scriptPubKey":"{hex}"}}"#);
+        for history in [NotConfirmed, UserSaysComplete] {
+            for mark in [false, true] {
+                let first = coin(&hex, mark);
+                let opposite = coin(&escaped, !mark);
+                let other = entry((P2tr, Some(false)));
+                for input in [
+                    format!("[{first},{opposite}]"),
+                    format!("[{first},{other},{missing},{opposite}]"),
+                ] {
+                    assert!(
+                        read(input, history) == Err(NotACoinList),
+                        "conflicting marks"
+                    );
+                }
+                let repeated = format!("[{first},{}]", coin(&escaped, mark));
+                let counts = accepted("consistent marks", repeated, history);
+                let answer = match (mark, history) {
+                    (true, _) => Visible,
+                    (false, UserSaysComplete) => NotSeen,
+                    (false, NotConfirmed) => Unknown(HistoryNotKnown),
+                };
+                assert_eq!(counts.count(kind, answer), 2);
+            }
+        }
+    }
+
+    // Equal payloads under different script types are different addresses.
+    let hash = "ab".repeat(20);
+    let legacy = coin(&format!("76a914{hash}88ac"), true);
+    let native = coin(&format!("0014{hash}"), false);
+    let distinct = format!("[{legacy},{native}]");
+    let counts = accepted("different scripts", distinct, UserSaysComplete);
+    assert_eq!(counts.count(P2pkh, Visible), 1);
+    assert_eq!(counts.count(P2wpkh, NotSeen), 1);
 }
 
 #[test]
@@ -282,7 +326,7 @@ proptest! {
 
 #[test]
 fn only_the_two_read_fields_matter() {
-    let hex = script(P2sh);
+    let hex = script(P2sh, "ab");
     let mut fields = vec![
         format!(r#""txid":"{}""#, "33".repeat(32)),
         r#""vout":1"#.into(),
@@ -365,6 +409,10 @@ fn refusals(marked: Option<&str>) -> Vec<(&'static str, Vec<u8>, CoinListError)>
         ("odd hex", r#"{"scriptPubKey":"abc"}"#),
         ("non-hex", r#"{"scriptPubKey":"gg"}"#),
         ("signed hex", r#"{"scriptPubKey":"+1"}"#),
+        (
+            "skipped number out of range",
+            r#"{"scriptPubKey":"","extra":1e400}"#,
+        ),
         (
             "oversized script",
             &format!(r#"{{"scriptPubKey":"{}"}}"#, "11".repeat(10_001)),
@@ -501,7 +549,7 @@ fn nothing_from_the_list_reaches_an_error_or_debug() {
     let label = "planted-L29783";
     let txid = "37".repeat(32);
     let amount = "0.58172946";
-    let script = "ad".repeat(20);
+    let script = format!("a914{}87", "ad".repeat(20));
     let redeem = "de".repeat(12);
     let witness = "ac".repeat(16);
     let desc = "invented-D83719";
@@ -513,7 +561,7 @@ fn nothing_from_the_list_reaches_an_error_or_debug() {
     let marked = format!(
         r#"{{
         "address":"{address}","label":"{label}","txid":"{txid}","amount":{amount},
-        "scriptPubKey":"a914{script}87","redeemScript":"{redeem}","witnessScript":"{witness}",
+        "scriptPubKey":"{script}","redeemScript":"{redeem}","witnessScript":"{witness}",
         "desc":"{desc}","parent_descs":["{parent}"],"{name}":null,"reused":true
     }}"#
     );
