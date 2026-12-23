@@ -955,22 +955,17 @@ impl Record {
         })
     }
 
-    /// The expected id and its reviewed entries, independent of the file.
-    fn reviewed_advisory(expected: &str, rows: &[Row]) -> Option<Advisory> {
-        let affected = pins::reviewed_entry_objects(rows)?;
-        let top = json!({
-            "id": expected,
-            "modified": "1970-01-01T00:00:00Z",
-            "affected": affected,
-        });
-        parse_advisory_from(top.to_string().as_bytes(), Source::GuardDogCorpus).ok()
-    }
-
     /// The reviewed record that stands in for a refused corpus file: its
     /// reviewed entries under its expected id, with no curation, marked as a
     /// refused file (so it is always uncertain).
     pub(crate) fn reviewed_after_refusal(expected: &str, rows: &[Row]) -> Option<Record> {
-        let advisory = Self::reviewed_advisory(expected, rows)?;
+        let top = json!({
+            "id": expected,
+            "modified": "1970-01-01T00:00:00Z",
+            "affected": pins::reviewed_entry_objects(rows)?,
+        });
+        let advisory =
+            parse_advisory_from(top.to_string().as_bytes(), Source::GuardDogCorpus).ok()?;
         Some(Record {
             evaluated: advisory.clone(),
             advisory,
@@ -1399,7 +1394,7 @@ fn unread_range(index: usize, range: &Range) -> bool {
 
 /// Check every outside range before resolving its package, then apply each
 /// owner's evaluator to its ranges and listed versions. A positive answer in
-/// one entry cannot cover up an unreadable sibling and allow a withdrawal.
+/// one entry cannot cover up an unreadable sibling and allow a clearance.
 fn external_unread(record: &Record, products: &Products) -> bool {
     if record.source != Source::External {
         return false;
@@ -1911,7 +1906,7 @@ pub enum EntryFix {
     LastAffected(FixVersion),
     /// For unknown answers: the entry's fixed boundaries, record order, deduplicated.
     NamedFixes(Vec<FixVersion>),
-    /// No candidate to offer, including one contradicted by the reviewed record.
+    /// No candidate offered. External records always give this answer.
     NoneNamed,
 }
 
@@ -1927,7 +1922,8 @@ pub enum FixAdvice {
     NamedFixes(Vec<FixVersion>),
     /// The record names fixes, but none could be verified for this setup.
     NoneVerified(Vec<FixVersion>),
-    /// No fix offered here. A finding can also withhold a named fix, as
+    /// No fix offered here, including for every external record. A finding
+    /// can also withhold a named fix, as
     /// described by [`Finding::fix`](crate::Finding::fix).
     NoneNamed,
 }
@@ -2631,7 +2627,6 @@ impl Draft {
                 ctx,
                 entry,
                 self.product.as_ref(),
-                scope_instance(&self.subject),
                 &self.outcome,
                 self.reported.as_ref(),
                 self.rc,
@@ -3314,7 +3309,9 @@ mod fix_reader {
     #[test]
     fn fix_advice_uses_the_evaluators_reader() {
         let json = r#"{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{"package":{"ecosystem":"Go","name":"github.com/lightningnetwork/lnd"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v0.20.0-beta"}]}]}]}"#;
-        let record = Record::parse(json.as_bytes()).unwrap();
+        let record =
+            Record::__test_only_parse_as_new_corpus_record(json.as_bytes(), NewRecord::default())
+                .unwrap();
         let products = Products::reviewed().unwrap();
         let setup = Setup::new(SetupId::parse("unit").unwrap(), vec![]).unwrap();
         let ctx = Ctx::new(&setup, &products, &record);
@@ -3332,7 +3329,6 @@ mod fix_reader {
                 &ctx,
                 entry,
                 Some(&lnd),
-                None,
                 &unknown,
                 Some(&installed),
                 RcEvidence::Reported
@@ -3349,7 +3345,6 @@ mod fix_reader {
                 &ctx,
                 entry,
                 Some(&lnd),
-                None,
                 &hit,
                 Some(&installed),
                 RcEvidence::Reported

@@ -310,7 +310,7 @@ impl Run<'_> {
         rc: RcEvidence,
     ) -> EntryFix {
         match self {
-            Run::Real => fix::entry_fix(ctx, entry, product, None, outcome, reported, rc),
+            Run::Real => fix::entry_fix(ctx, entry, product, outcome, reported, rc),
             Run::Copied(pipe) => pipe.entry_fix(ctx, entry, product, outcome, reported, rc),
         }
     }
@@ -2335,6 +2335,9 @@ impl Pipe {
         record: &Record,
         subject: &AnswerSubject,
     ) -> Advice {
+        if !fix::may_offer_fix(record) {
+            return Advice::Other(FixAdvice::NoneNamed);
+        }
         let all = self.answers(setup, products, record);
         let answers: Vec<&EntryAnswer> = all
             .iter()
@@ -2394,11 +2397,9 @@ impl Pipe {
             floored
         };
         let instance = scope_instance(subject);
-        let wrap =
-            |role, text: &str| fix::sendable_fix(record, setup, instance, product, role, text);
         let candidates: Vec<_> = candidates
             .iter()
-            .filter_map(|text| wrap(fix::Boundary::Fixed, text).map(|v| (text, v)))
+            .filter_map(|text| fix::display_fix(product, text).map(|v| (text, v)))
             .collect();
         if candidates.is_empty() {
             let hits: Vec<(&AffectedEntry, Place, &str)> = answers
@@ -2413,7 +2414,7 @@ impl Pipe {
                 .collect();
             let last = in_scheme!(scheme, rc, smallest_last_affected(&hits))
                 .flatten()
-                .and_then(|text| wrap(fix::Boundary::LastAffected, &text));
+                .and_then(|text| fix::display_fix(product, &text));
             return Advice::Other(last.map_or(FixAdvice::NoneNamed, FixAdvice::LastAffected));
         }
         let unverified = || {
@@ -2478,6 +2479,9 @@ impl Pipe {
         reported: Option<&PlainVersion>,
         rc: RcEvidence,
     ) -> EntryFix {
+        if !fix::may_offer_fix(ctx.record) {
+            return EntryFix::NoneNamed;
+        }
         let channel = product
             .and_then(|id| ctx.products.get(id))
             .and_then(|p| match p.scheme {
@@ -2485,10 +2489,10 @@ impl Pipe {
                 _ => None,
             });
         let Some((p, c)) = channel.filter(|_| self.is(Mutant::R34)) else {
-            return fix::entry_fix(ctx, entry, product, None, outcome, reported, rc);
+            return fix::entry_fix(ctx, entry, product, outcome, reported, rc);
         };
         if fold_of(outcome) != Fold::Unknown {
-            return fix::entry_fix(ctx, entry, product, None, outcome, reported, rc);
+            return fix::entry_fix(ctx, entry, product, outcome, reported, rc);
         }
         let bare = ChannelScheme::new(c);
         let mut named: Vec<String> = Vec::new();
@@ -2507,9 +2511,7 @@ impl Pipe {
         }
         let named: Vec<_> = named
             .iter()
-            .filter_map(|t| {
-                fix::sendable_fix(ctx.record, ctx.setup, None, p, fix::Boundary::Fixed, t)
-            })
+            .filter_map(|t| fix::display_fix(p, t))
             .collect();
         if named.is_empty() {
             EntryFix::NoneNamed

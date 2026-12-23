@@ -3,8 +3,6 @@
 //! and the one place a fix is verified. A [`VerifiedFix`] has a private field
 //! that only this module sets.
 
-use std::sync::OnceLock;
-
 use gd_core::{CatalogId, InstanceRef, Observed, PlainVersion, Untrusted};
 
 use super::{
@@ -13,7 +11,6 @@ use super::{
     read_scope, required_condition_damaged, scope_instance, version_answers,
 };
 use crate::osv::{Advisory, AffectedEntry, Event, RangeKind, Source};
-use crate::pins;
 use crate::range::{Place, VersionEvidence, event_boundary};
 use crate::version::{
     BitcoinCore, Calver, Candidate, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence,
@@ -112,8 +109,7 @@ fn low<S: VersionScheme + ?Sized>(scheme: &S, installed: &str) -> Option<S::Vers
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Boundary {
+enum Boundary {
     Fixed,
     LastAffected,
 }
@@ -212,18 +208,9 @@ fn smallest_last_affected<S: VersionScheme + ?Sized>(
         .map(|(text, _)| text)
 }
 
-/// Keep each reviewed id, scope and complete set of ranges together. An
-/// unreadable set of rows must never turn into permission to offer a fix.
-fn reviewed_advisories() -> Option<&'static [Advisory]> {
-    static REVIEWED: OnceLock<Option<Vec<Advisory>>> = OnceLock::new();
-    REVIEWED
-        .get_or_init(|| {
-            crate::corpus::FILES
-                .iter()
-                .map(|(stem, _)| Record::reviewed_advisory(stem, &pins::reviewed_rows(stem)))
-                .collect()
-        })
-        .as_deref()
+/// Apply this rule before reading any candidate, for both entries and subjects.
+pub(super) fn may_offer_fix(record: &Record) -> bool {
+    record.source() == Source::GuardDogCorpus
 }
 
 fn maps_to(product: &Product, entry: &AffectedEntry) -> bool {
@@ -234,7 +221,6 @@ fn maps_to(product: &Product, entry: &AffectedEntry) -> bool {
         .is_ok_and(|key| product.packages.contains(key))
 }
 
-/// The same test for the supplied record and its independent reviewed rows.
 /// An unknown scope still needs a definite exclusion by version.
 fn clears_entry(
     setup: &Setup,
@@ -258,74 +244,31 @@ fn clears_entry(
             ) == Some(VersionEvidence::OutOfRange))
 }
 
-/// One rule for entry answers, unverified lists and verified releases.
-/// Hidden text stays hidden. A contradictory release is withheld altogether,
-/// even when the caller did not supply the reviewed copy alongside it.
-pub(super) fn sendable_fix(
-    record: &Record,
-    setup: &Setup,
-    instance: Option<&InstanceRef>,
-    product: &Product,
-    role: Boundary,
-    text: &str,
-) -> Option<FixVersion> {
+/// A reviewed boundary must also be safe to display.
+pub(super) fn display_fix(product: &Product, text: &str) -> Option<FixVersion> {
     let v = PlainVersion::parse(text).ok()?;
-    if !display_shaped(&v, &product.scheme) {
-        return Some(FixVersion::SeeAdvisory);
-    }
-    if record.source() == Source::GuardDogCorpus {
-        return Some(FixVersion::Release(v));
-    }
-    let mut reviewed = false;
-    let mut other_role = false;
-    for advisory in reviewed_advisories()? {
-        for (index, entry) in advisory.affected.iter().enumerate() {
-            if !maps_to(product, entry) {
-                continue;
-            }
-            if role == Boundary::Fixed
-                && advisory.id == record.advisory().id
-                && !clears_entry(setup, instance, product, advisory, index, text)
-            {
-                return None;
-            }
-            for event in entry.ranges.iter().flat_map(|r| &r.events) {
-                let (kind, raw) = match event {
-                    Event::Fixed(t) => (Boundary::Fixed, t),
-                    Event::LastAffected(t) => (Boundary::LastAffected, t),
-                    _ => continue,
-                };
-                // expose_untrusted: compare only against a reviewed boundary.
-                if raw.expose_untrusted().trim_ascii() == text {
-                    reviewed |= role == kind;
-                    other_role |= role != kind;
-                }
-            }
-        }
-    }
-    if reviewed {
-        Some(FixVersion::Release(v))
-    } else if other_role {
-        None
+    Some(if display_shaped(&v, &product.scheme) {
+        FixVersion::Release(v)
     } else {
-        Some(FixVersion::SeeAdvisory)
-    }
+        FixVersion::SeeAdvisory
+    })
 }
 
 /// One answer's own fix candidate: from that entry alone, never "fixed in".
-pub(crate) fn entry_fix(
+pub(super) fn entry_fix(
     ctx: &Ctx,
     entry: &AffectedEntry,
     product: Option<&CatalogId>,
-    instance: Option<&InstanceRef>,
     outcome: &EntryOutcome,
     reported: Option<&PlainVersion>,
     rc: RcEvidence,
 ) -> EntryFix {
+    if !may_offer_fix(ctx.record) {
+        return EntryFix::NoneNamed;
+    }
     let Some(p) = product.and_then(|id| ctx.products.get(id)) else {
         return EntryFix::NoneNamed;
     };
-    let wrap = |role, text: &str| sendable_fix(ctx.record, ctx.setup, instance, p, role, text);
     match (fold_of(outcome), outcome) {
         (Fold::In, EntryOutcome::Version(VersionEvidence::InRange(at))) => {
             let Some(installed) = reported else {
@@ -337,7 +280,7 @@ pub(crate) fn entry_fix(
                 next_boundary(entry, at.place, installed.as_str())
             )
             .flatten()
-            .and_then(|(role, text)| wrap(role, &text).map(|v| (role, v)));
+            .and_then(|(role, text)| display_fix(p, &text).map(|v| (role, v)));
             match boundary {
                 Some((Boundary::Fixed, v)) => EntryFix::NextFixedBoundary(v),
                 Some((Boundary::LastAffected, v)) => EntryFix::LastAffected(v),
@@ -346,10 +289,7 @@ pub(crate) fn entry_fix(
         }
         (Fold::Unknown, _) => {
             let named = in_scheme!(&p.scheme, rc, named_fixes(entry)).unwrap_or_default();
-            let named: Vec<_> = named
-                .iter()
-                .filter_map(|t| wrap(Boundary::Fixed, t))
-                .collect();
+            let named: Vec<_> = named.iter().filter_map(|t| display_fix(p, t)).collect();
             if named.is_empty() {
                 EntryFix::NoneNamed
             } else {
@@ -363,16 +303,17 @@ pub(crate) fn entry_fix(
 /// What a finding may call "the fix" for one subject: a candidate is verified
 /// only when, for every entry that maps to the subject's product or answers for
 /// the subject, the entry's scope is False for the subject or the candidate is
-/// out of range there. External releases must also clear the reviewed entries
-/// for the same id and product. Record uncertainty or damage to a required
-/// condition leaves the candidates unverified. A subject with no answer or
-/// only contradictory candidates gives `NoneNamed`.
+/// out of range there. Record uncertainty or damage to a required condition
+/// leaves the candidates unverified. External records always give `NoneNamed`.
 pub fn fix_for_subject(
     setup: &Setup,
     products: &Products,
     record: &Record,
     subject: &AnswerSubject,
 ) -> FixAdvice {
+    if !may_offer_fix(record) {
+        return FixAdvice::NoneNamed;
+    }
     let answers: Vec<EntryAnswer> = version_answers(setup, products, record)
         .into_iter()
         .filter(|a| &a.subject == subject && !a.from_file())
@@ -419,10 +360,9 @@ pub fn fix_for_subject(
     let (candidates, filtered) =
         in_scheme!(scheme, rc, candidate_list(&own, floor)).unwrap_or_default();
     let instance = scope_instance(subject);
-    let wrap = |role, text: &str| sendable_fix(record, setup, instance, product, role, text);
     let candidates: Vec<_> = candidates
         .iter()
-        .filter_map(|text| wrap(Boundary::Fixed, text).map(|v| (text, v)))
+        .filter_map(|text| display_fix(product, text).map(|v| (text, v)))
         .collect();
 
     if candidates.is_empty() {
@@ -438,7 +378,7 @@ pub fn fix_for_subject(
             .collect();
         return in_scheme!(scheme, rc, smallest_last_affected(&hits))
             .flatten()
-            .and_then(|text| wrap(Boundary::LastAffected, &text))
+            .and_then(|text| display_fix(product, &text))
             .map_or(FixAdvice::NoneNamed, FixAdvice::LastAffected);
     }
     let unverified =

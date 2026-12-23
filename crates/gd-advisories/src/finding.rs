@@ -134,8 +134,8 @@ impl Finding {
         self.delivery
     }
 
-    /// Fix advice for the named product. On repeated records, every active
-    /// copy must support the same visible advice for this subject.
+    /// External records always give `NoneNamed`. For repeated corpus records,
+    /// every active copy must support the same visible advice for this subject.
     /// `NoneNamed` can also mean a named fix is withheld because copies
     /// disagree, a copy cannot confirm it or the question concerns a component.
     /// Never use it to claim that no fix exists.
@@ -263,7 +263,9 @@ impl Matched<'_> {
         Some(Withdrawal {
             advisory: self.pair.advisory().clone(),
             source: self.record.source(),
-            honoured: !self.damaged && !self.history_open,
+            honoured: self.record.source() == Source::GuardDogCorpus
+                && !self.damaged
+                && !self.history_open,
         })
     }
 
@@ -538,7 +540,8 @@ fn consolidate(mut group: Vec<Finding>, active: usize) -> Option<Finding> {
 }
 
 /// Match all the intakes on one setup and classify their findings for delivery.
-/// A withdrawal can suppress only its own record's findings, never its verdict.
+/// Only a corpus withdrawal can suppress its own findings. External withdrawals
+/// are listed for reference. Both sources keep their verdicts.
 /// Repeated copies produce one finding per source, readable id and subject.
 /// The strongest result and loudest delivery win independently. Open subjects
 /// carry every distinct question. Conditions and local prose come from the

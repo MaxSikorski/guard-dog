@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use common::*;
 use gd_advisories::{
-    AnswerSubject, BitcoinCore, ChannelScheme, ConditionReport, Delivery,
+    AnswerSubject, BitcoinCore, ChannelScheme, ConditionCall, ConditionReport, Delivery,
     Delivery::{Alert, Quiet, UnverifiedOnly},
     EntryOutcome, Finding, FixAdvice, FixVersion, Intake, MatchReport, NewRecord, PairVerdict,
     Pep440, Products, RcEvidence, Record, SchemeChoice, Setup, SeverityLevel, Source, Verdict,
@@ -101,9 +101,12 @@ fn split(report: &MatchReport) -> [usize; 3] {
 // PairVerdict and ConditionCall have no equality implementation. Compare
 // every field, including the facts supporting a clearance and the open gates.
 fn same_calls(a: &ConditionReport, b: &ConditionReport) -> bool {
-    a.required() == b.required()
-        && a.calls().len() == b.calls().len()
-        && a.calls().iter().zip(b.calls()).all(|(x, y)| {
+    a.required() == b.required() && same_conditions(a.calls(), b.calls())
+}
+
+fn same_conditions(a: &[ConditionCall], b: &[ConditionCall]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
             x.index() == y.index()
                 && x.name() == y.name()
                 // Test-only byte equality. Neither raw name is printed.
@@ -113,6 +116,32 @@ fn same_calls(a: &ConditionReport, b: &ConditionReport) -> bool {
                 && x.deciding() == y.deciding()
                 && x.question() == y.question()
         })
+}
+
+// Compare even the local fields, without printing untrusted text on failure.
+fn same_finding(a: &Finding, b: &Finding) -> bool {
+    let raw = gd_core::Untrusted::expose_untrusted;
+    a.advisory() == b.advisory()
+        && a.source() == b.source()
+        && a.shown_advisory() == b.shown_advisory()
+        && a.product() == b.product()
+        && a.product_name() == b.product_name()
+        && a.subject() == b.subject()
+        && a.shown_version() == b.shown_version()
+        && a.reported_version() == b.reported_version()
+        && a.result() == b.result()
+        && a.severity() == b.severity()
+        && a.delivery() == b.delivery()
+        && a.fix() == b.fix()
+        && a.questions() == b.questions()
+        && same_conditions(a.required(), b.required())
+        && same_conditions(a.exposure_notes(), b.exposure_notes())
+        && a.evidence() == b.evidence()
+        && a.summary().map(raw) == b.summary().map(raw)
+        && a.playbook()
+            .iter()
+            .map(raw)
+            .eq(b.playbook().iter().map(raw))
 }
 
 fn same_verdict(a: &PairVerdict, b: &PairVerdict) -> bool {
@@ -646,13 +675,265 @@ fn refusal_without_a_record_still_asks() {
     }
 }
 
+fn external_labs() -> impl Iterator<Item = (Setup, Products)> {
+    let labs = [OLD, REGTEST].map(|id| (setup(id, base_facts(id)), judge_b_products()));
+    labs.into_iter()
+        .chain(live_shaped().map(|(_, s, p)| (s, p)))
+}
+
+fn external_setups() -> impl Iterator<Item = (Setup, Products)> {
+    external_labs()
+        .chain(variants().into_iter().map(|v| (v.setup(), v.products)))
+        .chain(
+            condition_variants()
+                .into_iter()
+                .map(|v| (v.setup(), v.products)),
+        )
+}
+
+#[track_caller]
+fn check_external_fixes(s: &Setup, p: &Products, copies: &[Intake]) -> MatchReport {
+    use gd_advisories::{EntryFix, fix_for_subject, version_answers};
+    let report = findings(s, p, copies);
+    assert_eq!(report.verdicts().len(), copies.len());
+    assert!(
+        !report
+            .findings()
+            .iter()
+            .any(|f| matches!(f.fix(), FixAdvice::FixedIn(_))),
+        "external finding confirmed a fix"
+    );
+    for f in report.findings() {
+        assert_eq!(f.source(), Source::External);
+        assert!(f.fix() == &FixAdvice::NoneNamed, "finding offered advice");
+    }
+    for pair in report.verdicts() {
+        assert!(
+            pair.answers()
+                .iter()
+                .all(|a| a.fix() == &EntryFix::NoneNamed),
+            "report entry offered a candidate"
+        );
+    }
+    for copy in copies {
+        let r = copy.parsed().unwrap();
+        assert_eq!(r.source(), Source::External);
+        let answers = version_answers(s, p, r);
+        assert!(!answers.is_empty());
+        assert!(verdicts(s, p, std::slice::from_ref(r))[0].answers() == answers);
+        for a in answers {
+            assert!(a.fix() == &EntryFix::NoneNamed, "entry offered a candidate");
+            assert!(
+                fix_for_subject(s, p, r, a.subject()) == FixAdvice::NoneNamed,
+                "subject offered advice"
+            );
+        }
+    }
+    report
+}
+
+#[test]
+fn external_records_never_confirm_or_name_a_fix() {
+    let copies = ALL_IDS.map(|id| Intake::parse(&corpus_bytes(id)));
+    for (s, p) in external_setups() {
+        check_external_fixes(&s, &p, &copies);
+    }
+
+    let p = Products::reviewed().unwrap();
+    let hit = |s: &Setup, copy: Intake, product: &str| {
+        let report = check_external_fixes(s, &p, &[copy]);
+        let f = report
+            .findings()
+            .iter()
+            .find(|f| f.subject() == &instance(product))
+            .unwrap();
+        assert_alert(f, instance(product), Affected);
+    };
+    let old = setup(OLD, base_facts(OLD));
+    let mut facts = base_facts(OLD);
+    facts.retain(|f| !matches!(f.claim, gd_core::Claim::BlockStorage(_)));
+    let no_storage = setup(OLD, facts);
+    for (id, release, s) in [(C117346, "29.5", &no_storage), (C46598, "29.0", &old)] {
+        let alias = external_copy(id, |j| {
+            j["id"] = json!("GHSA-aaaa-bbbb-cccc");
+            j["aliases"] = json!([id]);
+            j["affected"].as_array_mut().unwrap().truncate(1);
+            j["affected"][0]["ranges"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+            j["affected"][0]["ranges"][0]["events"][1] = json!({"fixed":release});
+        });
+        hit(s, alias, "bitcoin-core");
+    }
+    let cases = condition_variants();
+    let case = |name| cases.iter().find(|c| c.short() == name).unwrap().setup();
+    let hidden = external_copy(TAPD, |j| {
+        let range = &mut j["affected"][0]["ranges"][0];
+        range["type"] = json!("ECOSYSTEM");
+        range["events"][1] = json!({"fixed":"v0.18.5-beta"});
+    });
+    hit(&case("CV15c"), hidden, "lnd");
+    hit(
+        &case("CV9b"),
+        external_boundary(ALBY, "1.18.5", false),
+        "alby-hub",
+    );
+    let g3 = by_name(&variants(), "G3").setup();
+    for id in [BRONTIDE, TAPD] {
+        let terminal = external_copy(TAPD, |j| {
+            j["id"] = json!(id);
+            j["affected"] = json!([j["affected"][2]]);
+        });
+        hit(&g3, terminal, "lightning-terminal");
+    }
+    for release in ["29.0", "30.0"] {
+        let mut copies = [
+            Intake::parse(&corpus_bytes(C52911)),
+            fixed_copy(C52911, release),
+        ];
+        for _ in 0..2 {
+            let report = check_external_fixes(&old, &p, &copies);
+            assert_alert(only(&report), instance("bitcoin-core"), Affected);
+            copies.reverse();
+        }
+    }
+}
+
+fn check_external_withdrawals(s: &Setup, p: &Products, active: &[Intake], dated: &[Intake]) {
+    let before = findings(s, p, active);
+    let after = findings(s, p, dated);
+    assert!(before.refused().is_empty() && after.refused().is_empty());
+    assert!(before.withdrawn().is_empty());
+    assert_eq!(before.findings().len(), after.findings().len());
+    for (a, b) in before.findings().iter().zip(after.findings()) {
+        assert!(same_finding(a, b), "withdrawal changed an external finding");
+    }
+    assert_eq!(before.verdicts().len(), after.verdicts().len());
+    for (a, b) in before.verdicts().iter().zip(after.verdicts()) {
+        assert!(same_verdict(a, b));
+    }
+    let mut listed = after.withdrawn().iter();
+    for copy in dated {
+        let advisory = copy.parsed().unwrap().advisory();
+        if advisory.is_withdrawn() {
+            let w = listed.next().unwrap();
+            assert!(w.advisory() == &advisory.id);
+            assert_eq!(w.source(), Source::External);
+            assert!(!w.honoured());
+        }
+    }
+    assert!(listed.next().is_none());
+}
+
+#[test]
+fn external_withdrawals_never_silence() {
+    let active = ALL_IDS.map(|id| Intake::parse(&corpus_bytes(id)));
+    let dated =
+        ALL_IDS.map(|id| external_copy(id, |j| j["withdrawn"] = json!("2026-12-11T00:00:00Z")));
+    assert!(
+        dated
+            .iter()
+            .all(|i| i.parsed().unwrap().advisory().is_withdrawn())
+    );
+    for (s, p) in external_setups() {
+        check_external_withdrawals(&s, &p, &active, &dated);
+    }
+    let s = setup(OLD, base_facts(OLD));
+    let p = judge_b_products();
+    for range in [
+        json!({"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"1.0"},{"fixed":"2.0"}]}),
+        json!({"type":"GIT","repo":"https://example.test/project",
+            "events":[{"introduced":"a".repeat(40)},{"fixed":"a".repeat(40)}]}),
+    ] {
+        let copy = |withdrawn: bool, release: &str| {
+            external_copy(C52911, |j| {
+                if withdrawn {
+                    j["withdrawn"] = json!("2026-11-17T12:34:59Z");
+                }
+                j["affected"][0]["ranges"][0]["events"][1]["fixed"] = json!(release);
+                j["affected"].as_array_mut().unwrap().push(json!({
+                    "package":{"ecosystem":"PyPI","name":"unmapped-test"}, "ranges":[range]
+                }));
+            })
+        };
+        let plain = [copy(false, "29.0")];
+        assert_eq!(findings(&s, &p, &plain).verdicts()[0].result(), Affected);
+        check_external_withdrawals(&s, &p, &plain, &[copy(true, "29.0")]);
+        let mut active = [fixed_copy(C52911, "29.0"), copy(false, "30.0")];
+        let mut dated = [fixed_copy(C52911, "29.0"), copy(true, "30.0")];
+        for _ in 0..2 {
+            check_external_withdrawals(&s, &p, &active, &dated);
+            active.reverse();
+            dated.reverse();
+        }
+    }
+}
+
+#[test]
+fn external_copies_never_change_corpus_findings() {
+    // Include a setup with nothing checked, so even products absent from
+    // every lab have a corpus finding to compare.
+    let setups: Vec<_> = external_labs()
+        .chain([(setup(OLD, vec![]), judge_b_products())])
+        .collect();
+    for id in ALL_IDS {
+        let mut seen = false;
+        for (s, p) in &setups {
+            let baseline = run(s, p, corpus_copy(id, |_| {}));
+            seen |= !baseline.findings().is_empty();
+            for other in [
+                Intake::parse(&corpus_bytes(id)),
+                external_copy(id, |j| {
+                    j["id"] = json!(j["aliases"][0].as_str().unwrap_or("GHSA-aaaa-bbbb-cccc"));
+                    j["aliases"] = json!([id]);
+                }),
+                external_copy(id, |j| j["withdrawn"] = json!("2026-12-11T00:00:00Z")),
+                external_boundary(id, "99.0.0", false),
+                external_copy(id, |j| j["id"] = json!("x_test-unrelated")),
+            ] {
+                assert!(other.parsed().is_some());
+                let mut copies = [corpus_copy(id, |_| {}), other];
+                for _ in 0..2 {
+                    let mixed = findings(s, p, &copies);
+                    let mut corpus = mixed
+                        .findings()
+                        .iter()
+                        .filter(|f| f.source() == Source::GuardDogCorpus);
+                    for expected in baseline.findings() {
+                        assert!(
+                            corpus.next().is_some_and(|f| same_finding(f, expected)),
+                            "{id} corpus finding changed"
+                        );
+                    }
+                    assert!(corpus.next().is_none());
+                    // Isolation goes both ways. A matching id cannot give the
+                    // outside copy a reviewed name or the corpus fix.
+                    for f in mixed
+                        .findings()
+                        .iter()
+                        .filter(|f| f.source() == Source::External)
+                    {
+                        assert!(
+                            f.shown_advisory().is_none() && f.fix() == &FixAdvice::NoneNamed,
+                            "{id} mixed report offered outside advice"
+                        );
+                    }
+                    copies.reverse();
+                }
+            }
+        }
+        assert!(seen, "{id} had no corpus finding to compare");
+    }
+}
+
 #[test]
 fn withdrawal_only_suppresses_its_own_intake() {
     let products = judge_b_products();
     let s = setup(OLD, base_facts(OLD));
     let withdraw = |j: &mut serde_json::Value| j["withdrawn"] = json!("2026-12-11T00:00:00Z");
-    // Same id, two sources. Only the external copy has a clean withdrawal.
-    // The refused corpus file must still match its reviewed entries.
+    // Neither an outside date nor a change to the reviewed file suppresses
+    // the hit. A refused corpus file must still match its reviewed entries.
     for copy in [
         corpus_copy(C52911, withdraw),
         Intake::__test_only_parse_as_corpus(b"{", C52911),
@@ -664,11 +945,20 @@ fn withdrawal_only_suppresses_its_own_intake() {
         assert_eq!(report.withdrawn().len(), if refused { 1 } else { 2 });
         for w in report.withdrawn() {
             assert!(w.advisory().as_str() == C52911);
-            assert_eq!(w.honoured(), w.source() == Source::External);
+            assert!(!w.honoured());
         }
-        assert_eq!(report.findings().len(), 1);
-        let f = &report.findings()[0];
-        assert_eq!(f.source(), Source::GuardDogCorpus);
+        assert_eq!(report.findings().len(), 2);
+        let from = |source| {
+            report
+                .findings()
+                .iter()
+                .find(|f| f.source() == source)
+                .unwrap()
+        };
+        let outside = from(Source::External);
+        assert_alert(outside, instance("bitcoin-core"), Affected);
+        assert!(outside.fix() == &FixAdvice::NoneNamed);
+        let f = from(Source::GuardDogCorpus);
         assert!(f.shown_advisory().unwrap().as_str() == C52911);
         assert_eq!(f.subject(), &instance("bitcoin-core"));
         assert_eq!(
@@ -705,7 +995,7 @@ mod duplicates {
             assert_eq!(report.verdicts().len(), 2);
             let f = only(report);
             assert_alert(f, instance("bitcoin-core"), Affected);
-            assert_eq!(fixed(f), &FixVersion::Release(v("29.0")));
+            assert!(f.fix() == &FixAdvice::NoneNamed);
         });
         both_orders([core(), corpus_copy(C52911, |_| {})], |report| {
             assert_eq!(report.findings().len(), 2);
@@ -726,10 +1016,7 @@ mod duplicates {
 
     #[test]
     fn conflicting_copies_cannot_verify_a_fix() {
-        assert_eq!(
-            fixed(only(&on_lab(OLD, fixed_copy(C52911, "30.0")))),
-            &FixVersion::Release(v("30.0"))
-        );
+        assert!(only(&on_lab(OLD, fixed_copy(C52911, "30.0"))).fix() == &FixAdvice::NoneNamed);
         // The second range can also exclude this setup yet include the
         // other copy's proposed upgrade. An empty finding list proves nothing.
         let later_range = || {
@@ -750,12 +1037,9 @@ mod duplicates {
                 assert!(f.fix() == &FixAdvice::NoneNamed);
             });
         }
-        // Two different boundaries may have the same display placeholder.
+        // Even a hidden boundary cannot be offered, alone or in a pair.
         for release in ["0.18.1", "0.19.1"] {
-            assert_eq!(
-                fixed(only(&on_lab(OLD, fixed_copy(PYSEC, release)))),
-                &FixVersion::SeeAdvisory
-            );
+            assert!(only(&on_lab(OLD, fixed_copy(PYSEC, release))).fix() == &FixAdvice::NoneNamed);
         }
         both_orders(
             [fixed_copy(PYSEC, "0.18.1"), fixed_copy(PYSEC, "0.19.1")],
@@ -813,15 +1097,11 @@ mod duplicates {
             });
             both_orders([core(), withdrawn], |report| {
                 assert_eq!(report.withdrawn().len(), 1);
-                assert_eq!(report.withdrawn()[0].honoured(), !damaged);
+                assert!(!report.withdrawn()[0].honoured());
                 assert_eq!(report.verdicts().len(), 2);
                 let f = only(report);
                 assert_alert(f, instance("bitcoin-core"), Affected);
-                if damaged {
-                    assert!(f.fix() == &FixAdvice::NoneNamed);
-                } else {
-                    assert_eq!(fixed(f), &FixVersion::Release(v("29.0")));
-                }
+                assert!(f.fix() == &FixAdvice::NoneNamed);
             });
         }
     }
@@ -1032,6 +1312,7 @@ mod intake_cases {
     fn core_finding(report: &MatchReport, result: Verdict) -> &Finding {
         let f = only(report);
         assert_alert(f, instance("bitcoin-core"), result);
+        assert_eq!(f.source(), Source::GuardDogCorpus);
         assert!(f.fix() == &unverified(&["29.0"]));
         f
     }
@@ -1076,6 +1357,15 @@ mod intake_cases {
         assert_eq!(w.source(), source);
         assert_eq!(w.honoured(), honoured);
         assert_eq!(report.findings().is_empty(), honoured);
+        if source == Source::External {
+            let core = report
+                .findings()
+                .iter()
+                .find(|f| f.subject() == &instance("bitcoin-core"))
+                .unwrap();
+            assert_alert(core, instance("bitcoin-core"), Affected);
+            assert!(core.fix() == &FixAdvice::NoneNamed);
+        }
     }
 
     #[test]
@@ -1192,7 +1482,7 @@ mod intake_cases {
             j["withdrawn"] = json!(WITHDRAWN);
             j.as_object_mut().unwrap().remove("database_specific");
         });
-        listed(&on_lab(OLD, external), CORE_ID, Source::External, true);
+        listed(&on_lab(OLD, external), CORE_ID, Source::External, false);
     }
 
     #[test]
@@ -1248,7 +1538,7 @@ mod intake_cases {
                 ),
             ] {
                 let mut j = base.clone();
-                let honoured = events.is_none();
+                let damaged = events.is_some();
                 if let Some(events) = events {
                     j["affected"][0]["ranges"]
                         .as_array_mut()
@@ -1268,13 +1558,11 @@ mod intake_cases {
                     .filter(|k| *k != GapKind::UnreviewedExtension)
                     .collect();
                 assert_eq!(other, expected_gap.as_slice());
-                assert_eq!(rec.__test_only_damaged(&judge_b_products()), !honoured);
+                assert_eq!(rec.__test_only_damaged(&judge_b_products()), damaged);
                 let report = on_lab(OLD, intake);
-                listed(&report, C52911, Source::External, honoured);
+                listed(&report, C52911, Source::External, false);
                 assert_eq!(report.verdicts()[0].result(), Affected);
-                if !honoured {
-                    core_finding(&report, Affected);
-                }
+                assert_eq!(report.findings().len(), 1);
             }
             base["database_specific"]["x_probe"] = json!(1);
             let probe = Intake::parse(base.to_string().as_bytes());
@@ -1282,7 +1570,7 @@ mod intake_cases {
             assert!(
                 !gaps.is_empty() && gaps.iter().all(|g| g.kind == GapKind::UnreviewedExtension)
             );
-            listed(&on_lab(OLD, probe), C52911, Source::External, true);
+            listed(&on_lab(OLD, probe), C52911, Source::External, false);
         }
     }
 
@@ -1292,30 +1580,29 @@ mod intake_cases {
             json!({"ecosystem":"PyPI","name":"unmapped-test"}),
             corpus_json(COLDCARD)["affected"][0]["package"].clone(),
         ] {
-            let check_entry = |mut entry: Value, honoured: bool| {
+            let check_entry = |mut entry: Value, readable: bool| {
                 let copy = external_copy(C52911, |j| {
                     j["withdrawn"] = json!(WITHDRAWN);
                     entry["package"] = package.clone();
                     j["affected"].as_array_mut().unwrap().push(entry);
                 });
+                assert_eq!(
+                    copy.parsed()
+                        .unwrap()
+                        .__test_only_damaged(&judge_b_products()),
+                    !readable
+                );
                 let report = on_lab(OLD, copy);
-                listed(&report, C52911, Source::External, honoured);
+                listed(&report, C52911, Source::External, false);
                 assert_eq!(report.verdicts()[0].result(), Affected);
-                if !honoured {
-                    let f = report
-                        .findings()
-                        .iter()
-                        .find(|f| f.subject() == &instance("bitcoin-core"))
-                        .unwrap();
-                    assert_alert(f, instance("bitcoin-core"), Affected);
-                    assert!(f.fix() == &unverified(&["29.0"]));
+                if !readable {
                     assert!(report.findings().iter().any(|f| !f.questions().is_empty()));
                 }
             };
             check_entry(json!({"versions":["1.0"]}), true);
             check_entry(json!({"versions":["1.0"," "]}), false);
-            let check = |kind: &str, events: Value, honoured: bool| {
-                check_entry(json!({"ranges":[{"type":kind,"events":events}]}), honoured);
+            let check = |kind: &str, events: Value, readable: bool| {
+                check_entry(json!({"ranges":[{"type":kind,"events":events}]}), readable);
             };
             check(
                 "SEMVER",
@@ -1384,7 +1671,7 @@ mod intake_cases {
                 })
             };
             let clean = on_lab(OLD, copy(None));
-            listed(&clean, C52911, Source::External, true);
+            listed(&clean, C52911, Source::External, false);
             assert_eq!(clean.verdicts()[0].result(), Affected);
 
             for field in ["withdrawn", "modified"] {
@@ -1416,10 +1703,10 @@ mod intake_cases {
         );
     }
 
-    // Keep a positive release range in every copy. Unreadable metadata or
-    // a second range must independently prevent suppression of that hit.
+    // Keep the same positive range while checking metadata and Git syntax
+    // independently of whether the source can withdraw a warning.
     #[track_caller]
-    fn check_external_withdrawal(edit: impl FnOnce(&mut Value), honoured: bool) {
+    fn check_external_withdrawal(edit: impl FnOnce(&mut Value), readable: bool) {
         let copy = external_copy(C52911, |j| {
             j["withdrawn"] = json!("2026-11-17T12:34:59Z");
             edit(j);
@@ -1431,12 +1718,10 @@ mod intake_cases {
             .iter()
             .any(|g| g.kind == GapKind::UnreadableField);
         let report = on_lab(OLD, copy);
-        listed(&report, C52911, Source::External, honoured);
+        listed(&report, C52911, Source::External, false);
         assert_eq!(report.verdicts()[0].result(), Affected);
-        assert_eq!(unreadable, !honoured);
-        if !honoured {
-            core_finding(&report, Affected);
-        }
+        assert_eq!(unreadable, !readable);
+        assert_eq!(report.findings().len(), 1);
     }
 
     #[test]
@@ -1495,7 +1780,7 @@ mod intake_cases {
 
     #[test]
     fn git_ranges_need_a_repository_and_full_commits() {
-        let check = |range: &Value, honoured| {
+        let check = |range: &Value, readable| {
             check_external_withdrawal(
                 |j| {
                     j["affected"][0]["ranges"]
@@ -1503,7 +1788,7 @@ mod intake_cases {
                         .unwrap()
                         .push(range.clone());
                 },
-                honoured,
+                readable,
             );
         };
         let mut git = json!({"type":"GIT","events":[{"introduced":"0"},{"fixed":"a".repeat(40)}]});
@@ -1953,10 +2238,13 @@ mod subjects {
         );
         let s = setup(REGTEST, facts);
         let products = reviewed_products();
-        for intake in [
-            corpus_copy(TAPD, |_| {}),
-            external_copy(TAPD, |_| {}),
-            external_copy(TAPD, |j| j["affected"].as_array_mut().unwrap().reverse()),
+        for (intake, expected) in [
+            (corpus_copy(TAPD, |_| {}), unverified(&["0.15.0-alpha"])),
+            (external_copy(TAPD, |_| {}), FixAdvice::NoneNamed),
+            (
+                external_copy(TAPD, |j| j["affected"].as_array_mut().unwrap().reverse()),
+                FixAdvice::NoneNamed,
+            ),
         ] {
             let report = run(&s, &products, intake);
             let f = only(&report);
@@ -1967,7 +2255,7 @@ mod subjects {
             assert_eq!(f.product_name(), Some("Lightning Terminal"));
             assert!(f.shown_version().is_none());
             assert!(f.reported_version() == Some(&v("0.15.0-alpha")));
-            assert!(f.fix() == &unverified(&["0.15.0-alpha"]));
+            assert!(f.fix() == &expected);
         }
     }
 
@@ -1983,7 +2271,7 @@ mod subjects {
         let subject = instance(LIT);
         assert!(
             gd_advisories::fix_for_subject(&s, &products, intake.parsed().unwrap(), &subject)
-                == unverified(&["0.15.0-alpha"])
+                == FixAdvice::NoneNamed
         );
         let report = run(&s, &products, intake);
         let f = only(&report);
@@ -2024,7 +2312,7 @@ mod subjects {
             .find(|f| f.subject() == &instance(LIT))
             .unwrap();
         assert_eq!(f.source(), Source::External);
-        assert!(f.fix() == &candidate);
+        assert!(f.fix() == &FixAdvice::NoneNamed);
     }
 
     fn condition_case(name: &str, id: &str) -> MatchReport {
@@ -3069,14 +3357,20 @@ mod curation {
     fn fix_is_never_verified_on_an_uncertain_record() {
         for key in ["schema_version", "database_specific"] {
             for bad in [json!(1), Value::Null] {
-                for intake in [
-                    external_copy(C52911, |j| j[key] = bad.clone()),
-                    corpus_copy(C52911, |j| j[key] = bad.clone()),
+                for (intake, expected) in [
+                    (
+                        external_copy(C52911, |j| j[key] = bad.clone()),
+                        FixAdvice::NoneNamed,
+                    ),
+                    (
+                        corpus_copy(C52911, |j| j[key] = bad.clone()),
+                        unverified(&["29.0"]),
+                    ),
                 ] {
                     let report = on_lab(OLD, intake);
                     let f = only(&report);
                     assert_eq!(f.delivery(), Alert);
-                    assert!(f.fix() == &unverified(&["29.0"]));
+                    assert!(f.fix() == &expected);
                 }
             }
         }
@@ -3084,7 +3378,7 @@ mod curation {
             OLD,
             external_copy(C62861, |j| j["schema_version"] = Value::Null),
         );
-        assert!(only(&report).fix() == &unverified(&["28.3", "29.2"]));
+        assert!(only(&report).fix() == &FixAdvice::NoneNamed);
     }
 }
 
@@ -3349,13 +3643,15 @@ fn external_last_affected_cannot_become_a_fix() {
         (&rtl, RTL, instance("rtl"), "0.15.11"),
         (&xz, XZ, package("bitcoin-core"), "5.6.1"),
     ] {
-        let control = run(s, &judge_b_products(), Intake::parse(&corpus_bytes(id)));
+        let p = judge_b_products();
+        let control = run(s, &p, corpus_copy(id, |_| {}));
         let f = control
             .findings()
             .iter()
             .find(|f| f.subject() == &subject)
             .unwrap();
         assert!(f.fix() == &FixAdvice::LastAffected(FixVersion::Release(v(release))));
+        assert_withheld(s, Intake::parse(&corpus_bytes(id)), subject.clone());
         for rename in [false, true] {
             assert_withheld(s, external_boundary(id, release, rename), subject.clone());
         }
@@ -3375,9 +3671,8 @@ fn external_fixes_must_clear_the_reviewed_advisory() {
             .truncate(1);
     });
     assert_withheld(&s, reopened, instance("bitcoin-core"));
-    // Later reviewed boundaries still qualify when this advisory clears them.
-    let later = on_lab(OLD, fixed_copy(BRONTIDE, "0.20.2-beta"));
-    assert_eq!(fixed(only(&later)), &FixVersion::Release(v("0.20.2-beta")));
+    // A later release from another reviewed record is also withheld.
+    assert_withheld(&s, fixed_copy(BRONTIDE, "0.20.2-beta"), instance("lnd"));
 }
 
 #[test]
@@ -3391,9 +3686,12 @@ fn external_fixes_respect_all_reviewed_scopes() {
                 .truncate(1);
         })
     };
-    // The unbounded 32-bit or FAT32 entry is excluded only with witnesses.
-    let clear = on_lab(OLD, copy());
-    assert_eq!(fixed(only(&clear)), &FixVersion::Release(v("29.5")));
+    // Withhold the release even with witnesses excluding the other scope.
+    assert_withheld(
+        &setup(OLD, base_facts(OLD)),
+        copy(),
+        instance("bitcoin-core"),
+    );
     let mut facts = base_facts(OLD);
     facts.retain(|f| !matches!(f.claim, gd_core::Claim::BlockStorage(_)));
     assert_withheld(&setup(OLD, facts), copy(), instance("bitcoin-core"));
@@ -3429,14 +3727,11 @@ fn external_unknown_answers_hide_contradictory_candidates() {
 fn advisory_fix_text_is_release_shaped() {
     let s = btcpay_setup();
     let p = judge_b_products();
-    for (text, want) in [
-        (BTCPAY_MARKED, FixVersion::SeeAdvisory),
-        ("2.4.7", FixVersion::Release(v("2.4.7"))),
-    ] {
+    for text in [BTCPAY_MARKED, "2.4.7"] {
         let report = run(&s, &p, fixed_copy(BTCPAY, text));
         let f = only(&report);
         assert_alert(f, instance("btcpay-server"), Affected);
-        assert!(fixed(f) == &want);
+        assert!(f.fix() == &FixAdvice::NoneNamed);
         assert_hidden(f, MARKER);
     }
     let report = run(&s, &p, reviewed_marker());
@@ -3451,10 +3746,7 @@ fn advisory_fix_text_is_release_shaped() {
 #[test]
 fn external_fix_text_is_reviewed() {
     use gd_advisories::{EntryFix, GapKind, display_shaped};
-    for (text, want) in [
-        (UNREVIEWED, FixVersion::SeeAdvisory),
-        ("0.18.0", FixVersion::Release(v("0.18.0"))),
-    ] {
+    for text in [UNREVIEWED, "0.18.0"] {
         let copy = fixed_copy(PYSEC, text);
         let rec = copy.parsed().unwrap();
         assert_eq!(rec.source(), Source::External);
@@ -3470,10 +3762,10 @@ fn external_fix_text_is_reviewed() {
         let f = only(&report);
         assert_alert(f, instance("nutshell"), Affected);
         assert!(f.shown_version() == Some(&v("0.17.0")));
-        assert!(fixed(f) == &want);
+        assert!(f.fix() == &FixAdvice::NoneNamed);
         let answers = report.verdicts()[0].answers();
         assert_eq!(answers.len(), 1);
-        assert!(answers[0].fix() == &EntryFix::NextFixedBoundary(want));
+        assert!(answers[0].fix() == &EntryFix::NoneNamed);
         assert_hidden(f, UNREVIEWED);
     }
 }
@@ -4091,10 +4383,12 @@ mod mutants {
         );
     }
 
-    // F2 and FX1 change only the last step for a verified boundary. Use
-    // the sole fixed event of the entry that verified. Check against all
-    // reviewed records naming this product, not just this advisory's id.
-    fn wrap(r: &Record, p: &Products, change: Change) -> FixVersion {
+    // These cases have one entry and a single fixed event. FX1 skips the
+    // source check. F2 skips only the display check on a reviewed boundary.
+    fn wrap(r: &Record, p: &Products, change: Change) -> Option<FixVersion> {
+        if change != FX1 && r.source() != Source::GuardDogCorpus {
+            return None;
+        }
         let entries = &r.advisory().affected;
         assert_eq!(entries.len(), 1);
         let owners = p.for_package(entries[0].package.key.as_ref().unwrap());
@@ -4115,33 +4409,29 @@ mod mutants {
         let text = fixed.next().unwrap().expose_untrusted().trim_ascii();
         assert!(fixed.next().is_none());
         let version = v(text);
-        let reviewed = r.source() == Source::GuardDogCorpus
-            || corpus().iter().any(|review| {
-                review.advisory().affected.iter().any(|entry| {
-                    entry.package.key.as_ref().is_ok_and(|key| {
-                    p.for_package(key)
-                        .iter()
-                        .any(|owner| owner.id == product.id)
-                }) && entry.ranges.iter().flat_map(|range| &range.events).any(
-                    |e| matches!(e, Event::Fixed(t) if t.expose_untrusted().trim_ascii() == text),
-                )
-                })
-            });
-        if (change == F2 || display_shaped(&version, &product.scheme))
-            && (change == FX1 || reviewed)
-        {
-            FixVersion::Release(version)
-        } else {
-            FixVersion::SeeAdvisory
-        }
+        Some(
+            if change == F2 || display_shaped(&version, &product.scheme) {
+                FixVersion::Release(version)
+            } else {
+                FixVersion::SeeAdvisory
+            },
+        )
     }
 
-    fn wrapped(s: &Setup, copy: Intake, want: FixVersion, change: Change) -> FixVersion {
+    fn wrapped(
+        s: &Setup,
+        copy: Intake,
+        want: Option<FixVersion>,
+        change: Change,
+    ) -> Option<FixVersion> {
         let p = judge_b_products();
         let report = findings(s, &p, std::slice::from_ref(&copy));
         let f = only(&report);
         assert_eq!(f.result(), Affected);
-        assert!(fixed(f) == &want);
+        match &want {
+            None => assert!(f.fix() == &FixAdvice::NoneNamed),
+            Some(v) => assert!(fixed(f) == v),
+        }
         let r = copy.parsed().unwrap();
         assert!(wrap(r, &p, Original) == want);
         wrap(r, &p, change)
@@ -4150,20 +4440,15 @@ mod mutants {
     #[test]
     fn fix_text_mutants() {
         let s = setup(OLD, base_facts(OLD));
-        let hidden = FixVersion::SeeAdvisory;
-        assert!(
-            wrapped(&s, fixed_copy(PYSEC, UNREVIEWED), hidden.clone(), FX1)
-                == FixVersion::Release(v(UNREVIEWED))
-        );
-        let release = FixVersion::Release(v("0.18.0"));
-        assert!(wrapped(&s, fixed_copy(PYSEC, "0.18.0"), release.clone(), FX1) == release);
+        for text in [UNREVIEWED, "0.18.0"] {
+            assert!(
+                wrapped(&s, fixed_copy(PYSEC, text), None, FX1)
+                    == Some(FixVersion::Release(v(text)))
+            );
+        }
         let s = btcpay_setup();
-        // K.4 discrepancy: F2 survives its named External case. Even with
-        // no shape check the independent reviewed-text guard blocks it.
-        let external = wrapped(&s, fixed_copy(BTCPAY, BTCPAY_MARKED), hidden.clone(), F2);
-        assert!(external == hidden);
-        // Change only provenance and reviewed rows, not the candidate.
-        let reviewed = wrapped(&s, reviewed_marker(), hidden, F2);
-        assert!(reviewed == FixVersion::Release(v(BTCPAY_MARKED)));
+        assert!(wrapped(&s, fixed_copy(BTCPAY, BTCPAY_MARKED), None, F2).is_none());
+        let reviewed = wrapped(&s, reviewed_marker(), Some(FixVersion::SeeAdvisory), F2);
+        assert!(reviewed == Some(FixVersion::Release(v(BTCPAY_MARKED))));
     }
 }
