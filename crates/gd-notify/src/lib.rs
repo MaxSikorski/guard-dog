@@ -80,6 +80,7 @@
 //! ```
 
 pub mod alert;
+pub mod content;
 pub mod encoding;
 pub mod event;
 pub mod keyfile;
