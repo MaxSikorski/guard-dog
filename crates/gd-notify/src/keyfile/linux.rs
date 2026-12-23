@@ -5,6 +5,7 @@ use super::{
     ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
     check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
     landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
+    should_upgrade,
 };
 use crate::encoding::hex_encode;
 use crate::{Entropy, Keys, NotifyError};
@@ -49,6 +50,7 @@ struct Seen {
     ino: u64,
     uid: u32,
     mode: u32,
+    links: Option<u32>,
     mtime: Option<i64>,
 }
 
@@ -64,6 +66,7 @@ impl Seen {
             ino: s.stx_ino,
             uid: s.stx_uid,
             mode: u32::from(s.stx_mode),
+            links: reported.contains(StatxFlags::NLINK).then_some(s.stx_nlink),
             mtime: reported
                 .contains(StatxFlags::MTIME)
                 .then_some(s.stx_mtime.tv_sec),
@@ -384,6 +387,8 @@ fn read_key(dir: &StateDir, euid: u32) -> Result<Keys, NotifyError> {
 struct Loaded {
     keys: Keys,
     file: Seen,
+    // Pin the inode through the upgrade so its number cannot be reused.
+    _opened: fs::File,
     legacy: bool,
     original: Zeroizing<[u8; 32]>,
 }
@@ -445,6 +450,7 @@ fn read_key_file(dir: &StateDir, euid: u32) -> Result<Loaded, NotifyError> {
     Ok(Loaded {
         keys: Keys::from_key_file(&parsed)?,
         file: after,
+        _opened: file,
         legacy: parsed.form == format::Form::V1,
         original: parsed.secret,
     })
@@ -584,11 +590,15 @@ fn load_or_create_at(
     sys: &dyn SysView,
 ) -> Result<Keys, NotifyError> {
     let dir = open_state_dir(state_dir, table, sys, euid)?;
-    let exists = probe_key(&dir)?.is_some();
-    remove_stale_temporaries(&dir);
-    if exists {
+    if probe_key(&dir)?.is_some() {
         let loaded = read_key_file(&dir, euid)?;
-        if !loaded.legacy {
+        let upgrade = should_upgrade(loaded.legacy, loaded.file.links);
+        // Even a stale temporary may be the other name of a version 1
+        // installation in progress. Preserve that evidence for later loads.
+        if !loaded.legacy || upgrade {
+            remove_stale_temporaries(&dir);
+        }
+        if !upgrade {
             return Ok(loaded.keys);
         }
         return match upgrade_v1(&dir, &loaded, euid, entropy)? {
@@ -632,6 +642,9 @@ fn load_or_create_at(
     match linked {
         Ok(()) => {
             verify_installed(&dir, &temp)?;
+            // Cleaning an empty store earlier could unlink a legacy writer's
+            // temporary just after it linked it to notify.key.
+            remove_stale_temporaries(&dir);
             Ok(keys)
         }
         Err(Errno::EXIST) => read_key(&dir, euid),
@@ -665,6 +678,7 @@ fn upgrade_v1(
         probe_key(dir),
         Ok(Some(s)) if s.mode & S_IFMT == S_IFREG
             && (s.mnt_id, s.ino) == (loaded.file.mnt_id, loaded.file.ino)
+            && should_upgrade(loaded.legacy, s.links)
     ) {
         let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
         return Ok(Upgrade::FileChanged);
@@ -1094,9 +1108,21 @@ mod tests {
         .unwrap()
     }
 
+    fn key_bytes(path: &Path) -> Zeroizing<Vec<u8>> {
+        let mut file = fs::File::open(path).unwrap();
+        let len = usize::try_from(file.metadata().unwrap().len()).unwrap();
+        assert!(len <= format::READ_BUF_BYTES);
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        file.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
     fn assert_only_key(dir: &Path, expected: &str, i: u64) {
         let path = dir.join(KEY_FILE_NAME);
-        assert!(fs::read(&path).unwrap() == expected.as_bytes(), "case {i}");
+        assert!(
+            key_bytes(&path).as_slice() == expected.as_bytes(),
+            "case {i}"
+        );
         assert!(
             fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
             "case {i}"
@@ -1121,7 +1147,7 @@ mod tests {
                 load_or_create_at(&dir, &mut entropy, &FixedClock(time), euid(), &table, &sys)
                     .unwrap_or_else(|_| panic!("case {i}"));
             let path = dir.join(KEY_FILE_NAME);
-            let bytes = fs::read(&path).unwrap();
+            let bytes = key_bytes(&path);
             assert!(bytes.len() == len, "case {i}");
             assert!(
                 fs::metadata(&path).unwrap().mode() & 0o7777 == 0o600,
@@ -1156,8 +1182,8 @@ mod tests {
         private_file(&temp, V2_1F_0);
         let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
         assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
-        assert!(fs::read(&path).unwrap() == V2_1F_0.as_bytes(), "case 0");
-        assert!(fs::read(&temp).unwrap() == V2_1F_0.as_bytes(), "case 0");
+        assert!(key_bytes(&path).as_slice() == V2_1F_0.as_bytes(), "case 0");
+        assert!(key_bytes(&temp).as_slice() == V2_1F_0.as_bytes(), "case 0");
 
         make_hour_old(&temp);
         let key = load_at_fixed_time(&dir, &mut Counter { seed: 2, calls: 0 });
@@ -1191,6 +1217,71 @@ mod tests {
         assert!(fs::metadata(&path).unwrap().ino() == ino, "case 0");
         assert_only_key(&dir, V2_1F_0, 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_version_1_install_survives_repeated_loads_and_stale_cleanup() {
+        for i in 0..2 {
+            let path = temp_dir(&format!("v1-install-{i}"));
+            let dir = state(&path, euid()).unwrap();
+            let old = Zeroizing::new(format!("{SECRET_1F}\n"));
+            let (name, writer, temp) = create_temporary(
+                &dir,
+                || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+                old.as_bytes(),
+            )
+            .unwrap();
+            if i == 1 {
+                writer.set_modified(UNIX_EPOCH).unwrap();
+            }
+
+            // Pause the version 1 creator after linking, before its inode check.
+            linkat(&dir.fd, &name, &dir.fd, KEY_FILE_NAME, AtFlags::empty()).unwrap();
+            let mut entropy = Counter { seed: 7, calls: 0 };
+            for _ in 0..2 {
+                let key = load_at_fixed_time(&path, &mut entropy);
+                assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+            }
+
+            // A mismatch here would make the old binary unlink notify.key.
+            let s = statx(&dir.fd, KEY_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW, STAT_MASK).unwrap();
+            let s = Seen::from_statx(s).unwrap();
+            assert!(
+                check_new_link((dir.mnt_id, dir.dev), temp.ino, (s.mnt_id, s.dev, s.ino)).is_ok(),
+                "case {i}"
+            );
+            assert!(writer.metadata().unwrap().nlink() == 2, "case {i}");
+            assert!(entropy.calls == 0, "case {i}");
+            unlinkat(&dir.fd, &name, AtFlags::empty()).unwrap();
+            assert!(verify_installed(&dir, &temp).is_ok(), "case {i}");
+            drop(writer);
+            assert_only_key(&path, &old, i);
+
+            let key = load_at_fixed_time(&path, &mut entropy);
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+            assert_only_key(&path, V2_1F_0, i);
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upgrade_rechecks_the_link_count_before_replacing_a_key() {
+        let path = temp_dir("upgrade-new-link");
+        let key = path.join(KEY_FILE_NAME);
+        private_file(&key, SECRET_1F);
+        let dir = state(&path, euid()).unwrap();
+        let loaded = read_key_file(&dir, euid()).unwrap();
+        let alias = path.join("another-name");
+        fs::hard_link(&key, &alias).unwrap();
+        let mut entropy = Counter { seed: 8, calls: 0 };
+        assert!(
+            upgrade_v1(&dir, &loaded, euid(), &mut entropy) == Ok(Upgrade::FileChanged),
+            "case 0"
+        );
+        assert!(fs::metadata(&alias).unwrap().nlink() == 2, "case 0");
+        fs::remove_file(&alias).unwrap();
+        assert_only_key(&path, SECRET_1F, 0);
+        fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
@@ -1410,7 +1501,7 @@ mod tests {
             let seen: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
             assert!(seen.iter().all(|k| k == &seen[0]), "different keys");
             let path = dir.join(KEY_FILE_NAME);
-            let bytes = fs::read(&path).unwrap();
+            let bytes = key_bytes(&path);
             assert!(
                 matches!(format::parse(&bytes).unwrap().form, format::Form::V2 { created, .. }
                     if bytes.len() == 220 + created.to_string().len()),

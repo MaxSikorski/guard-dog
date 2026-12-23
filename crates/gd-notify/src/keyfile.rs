@@ -11,13 +11,21 @@
 //! time in Unix seconds (0 if unknown), SHA-256 fingerprint and secret in hex.
 //! On first read, Guard Dog upgrades a valid hex-only file using a private
 //! 0600 temporary file and one atomic rename. If writing or renaming fails,
-//! the old key still works and the next start tries again. A process under
-//! the same user can replace the file between the last check and the rename
-//! without detection. Guard Dog never writes a different key there today. Future
-//! key rotation and this upgrade must both hold the same exclusive lock on
-//! the state folder descriptor while reading and replacing the file. A second
-//! run that sees the upgrade during open can get “the key file changed while
-//! it was being opened”. Its next start reads the new file.
+//! the old key still works and the next start tries again.
+//!
+//! An older Guard Dog can still be installing the key while its temporary
+//! name points to the same file. Until the hex-only key has exactly one
+//! known link, Guard Dog reads it and leaves both the key and temporaries
+//! alone, even after 60 seconds. Stop old processes before switching versions.
+//! Another old process could remove that link while the creator is paused.
+//!
+//! A process under the same user can replace the file between the last
+//! check and the rename without detection. Guard Dog never writes a different
+//! key there today. Future key rotation and this upgrade must both hold the
+//! same exclusive lock on the state folder descriptor while reading and
+//! replacing the file. Any run opening the file during another run's rename,
+//! including one checking its own upgrade, can get “the key file changed
+//! while it was being opened”. Its next start reads the new file.
 //!
 //! Before it reads or makes the key, the notifier marks itself not dumpable, so
 //! a core dump of the notifier never holds the key.
@@ -165,11 +173,9 @@ fn owners_match(file_uid: u32, euid: u32) -> bool {
 }
 
 const TEMP_PREFIX: &str = ".notify-key-tmp-";
-/// A temporary this old is from a run that was killed; a live run needs
-/// milliseconds. The age is wall-clock time against the file's mtime. If the
-/// clock jumps forward, a live temporary can look stale and be removed; that
-/// run's hard link then fails with `NotFound` and returns an error, never a
-/// wrong key. If the clock jumps back, cleanup just waits. Both fail safe.
+/// Cleanup uses wall-clock time against the file's mtime. A paused run or
+/// clock jump can make a live temporary look stale. Only clean up after a
+/// key is installed and a version 1 creator no longer needs its other link.
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn is_stale(mtime: Option<i64>, now_secs: u64) -> bool {
@@ -756,6 +762,12 @@ fn check_state_dir_meta(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Result<
         return Err(refuse(STATE_OWNER));
     }
     Ok(())
+}
+
+// A version 1 creator still checking its link will unlink notify.key if
+// we replace the inode. Age cannot tell us whether that check has finished.
+fn should_upgrade(legacy: bool, links: Option<u32>) -> bool {
+    legacy && links == Some(1)
 }
 
 fn check_new_link(
@@ -1757,6 +1769,20 @@ mod tests {
             ancestor_crossing_allowed(&table, b"/srv", &sys),
             Err(NotifyError::NotLocalFilesystem)
         ));
+    }
+
+    #[test]
+    fn only_a_version_1_key_with_one_known_link_can_be_upgraded() {
+        for (i, links) in [Some(2), Some(3), None, Some(0), Some(1)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                should_upgrade(true, links) == (links == Some(1)),
+                "case {i}"
+            );
+            assert!(!should_upgrade(false, links), "case {i}");
+        }
     }
 
     #[test]
