@@ -853,6 +853,35 @@ mod duplicates {
     }
 
     #[test]
+    fn malformed_unmapped_ranges_keep_their_fix_veto() {
+        for range in [
+            json!({"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"not-a-release"}]}),
+            json!({"type":"ECOSYSTEM","events":[{"introduced":"0"},{"limit":"0"}]}),
+        ] {
+            let withdrawn = external_copy(C52911, |j| {
+                j["withdrawn"] = json!("2026-11-17T12:34:59Z");
+                j["affected"][0]["ranges"][0]["events"][1]["fixed"] = json!("30.0");
+                j["affected"].as_array_mut().unwrap().push(json!({
+                    "package":{"ecosystem":"PyPI","name":"unmapped-test"},
+                    "ranges":[range]
+                }));
+            });
+            both_orders([core(), withdrawn], |report| {
+                assert_eq!(report.verdicts().len(), 2);
+                assert_eq!(report.withdrawn().len(), 1);
+                assert!(!report.withdrawn()[0].honoured());
+                let f = report
+                    .findings()
+                    .iter()
+                    .find(|f| f.subject() == &instance("bitcoin-core"))
+                    .unwrap();
+                assert_alert(f, instance("bitcoin-core"), Affected);
+                assert!(f.fix() == &FixAdvice::NoneNamed);
+            });
+        }
+    }
+
+    #[test]
     fn required_condition_damage_vetoes_a_verified_fix_in_either_order() {
         let damaged = || {
             corpus_copy(C52911, |j| {
@@ -1254,6 +1283,92 @@ mod intake_cases {
                 !gaps.is_empty() && gaps.iter().all(|g| g.kind == GapKind::UnreviewedExtension)
             );
             listed(&on_lab(OLD, probe), C52911, Source::External, true);
+        }
+    }
+
+    #[test]
+    fn withdrawals_check_ranges_without_a_version_scheme() {
+        for package in [
+            json!({"ecosystem":"PyPI","name":"unmapped-test"}),
+            corpus_json(COLDCARD)["affected"][0]["package"].clone(),
+        ] {
+            let check_entry = |mut entry: Value, honoured: bool| {
+                let copy = external_copy(C52911, |j| {
+                    j["withdrawn"] = json!(WITHDRAWN);
+                    entry["package"] = package.clone();
+                    j["affected"].as_array_mut().unwrap().push(entry);
+                });
+                let report = on_lab(OLD, copy);
+                listed(&report, C52911, Source::External, honoured);
+                assert_eq!(report.verdicts()[0].result(), Affected);
+                if !honoured {
+                    let f = report
+                        .findings()
+                        .iter()
+                        .find(|f| f.subject() == &instance("bitcoin-core"))
+                        .unwrap();
+                    assert_alert(f, instance("bitcoin-core"), Affected);
+                    assert!(f.fix() == &unverified(&["29.0"]));
+                    assert!(report.findings().iter().any(|f| !f.questions().is_empty()));
+                }
+            };
+            check_entry(json!({"versions":["1.0"]}), true);
+            check_entry(json!({"versions":["1.0"," "]}), false);
+            let check = |kind: &str, events: Value, honoured: bool| {
+                check_entry(json!({"ranges":[{"type":kind,"events":events}]}), honoured);
+            };
+            check(
+                "SEMVER",
+                json!([{"introduced":"0"},{"fixed":"1.0.0"}]),
+                true,
+            );
+            for events in [
+                json!([{"introduced":"0"},{"fixed":"29.0"},{"limit":"*"}]),
+                json!([{"introduced":"1"},{"last_affected":"1"}]),
+                json!([{"introduced":"0"},{"fixed":"2"},{"limit":"2"}]),
+                json!([{"introduced":"0"},{"last_affected":"2"},{"limit":"2"},{"limit":"*"}]),
+                json!([{"introduced":"1"},{"limit":"1"},{"limit":"2"}]),
+            ] {
+                check("ECOSYSTEM", events, true);
+            }
+            for events in [
+                json!([{"introduced":"0"},{"fixed":"not-a-release"}]),
+                json!([{"introduced":"0"},{"fixed":"v1.0.0"}]),
+                json!([{"introduced":"2.0.0"},{"fixed":"1.0.0"}]),
+                json!([{"introduced":"0"},{"last_affected":"1.0.0"},{"limit":"1.0.0"}]),
+            ] {
+                check("SEMVER", events, false);
+            }
+            for kind in ["SEMVER", "ECOSYSTEM"] {
+                // No ordering is needed when the same spelling gives a
+                // release two contradictory roles. A point is valid only
+                // when the range is closed before it.
+                for events in [
+                    json!([{"introduced":"1.0.0"},{"fixed":"1.0.0"}]),
+                    json!([{"fixed":" 1.0.0 "},{"introduced":"1.0.0"}]),
+                    json!([{"introduced":"0"},{"introduced":"1.0.0"},{"last_affected":"1.0.0"}]),
+                    json!([{"introduced":"1.0.0"},{"limit":"1.0.0"}]),
+                    json!([{"introduced":"0"},{"last_affected":"1.0.0"},{"limit":"1.0.0"}]),
+                    json!([{"introduced":"1.0.0"},{"limit":"1.0.0"},{"introduced":"2.0.0"},{"limit":"2.0.0"}]),
+                ] {
+                    check(kind, events, false);
+                }
+                for event in ["introduced", "fixed", "last_affected", "limit"] {
+                    for bad in ["", "  ", "0", " 0 ", "*"] {
+                        if (bad.trim() == "0" && event == "introduced")
+                            || (bad == "*" && event == "limit")
+                        {
+                            continue;
+                        }
+                        let events = if event == "introduced" {
+                            json!([{"introduced":bad}])
+                        } else {
+                            json!([{"introduced":"0"},{(event):bad}])
+                        };
+                        check(kind, events, false);
+                    }
+                }
+            }
         }
     }
 

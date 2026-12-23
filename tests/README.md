@@ -566,6 +566,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `duplicate_refusals_keep_their_evidence` | same | Repeated readable ids share a product alert. Every refusal stays local, anonymous files stay separate and a refusal cannot confirm a parsed copy’s fix. |
 | `withdrawn_duplicates_do_not_silence_active_copies` | same | In both orders a clean withdrawal affects only its own copy. A damaged withdrawal stays active and prevents a verified fix. |
 | `incomplete_withdrawals_keep_their_fix_veto` | same | In both orders a withdrawn copy that still flags Core 29.0 blocks that fix if its publication date is null or a Git range is malformed. |
+| `malformed_unmapped_ranges_keep_their_fix_veto` | same | A malformed range for an unmapped package keeps a withdrawn Core copy active and blocks a conflicting fix in both input orders. |
 | `required_condition_damage_vetoes_a_verified_fix_in_either_order` | same | A clean hit or clearance cannot restore a verified fix alongside a broken required condition. Two matching damaged copies keep the unverified candidate. Optional damage preserves a shared verified fix. |
 | `duplicate_questions_survive_in_either_order` | same | Two possible Nutshell findings combine into one alert with both distinct questions. |
 | `duplicate_damage_keeps_the_hit_and_loudest_delivery` | same | A refused corpus copy and a quiet confirmed hit on the same subject produce one affected alert with no verified fix. |
@@ -576,6 +577,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `open_history_blocks_version_only_delivery` | same | A version known only from a reply goes in the summary. An external copy carrying a history-bound id alerts while history is open. |
 | `gate_raised_findings_have_a_subject` | same | An absent Coldcard with open history still gets one product finding, both questions and no invented version or fix, even after withdrawal. |
 | `withdrawals_need_a_full_read` | same | An empty range or an unreadable boundary behind a positive range blocks an external withdrawal. Harmless extensions alone do not. |
+| `withdrawals_check_ranges_without_a_version_scheme` | same | Checks strict SemVer, blank versions, reserved values and contradictory endpoints on unmapped packages and products without an implemented order. Valid ranges still allow withdrawal. |
 | `an_impossible_withdrawal_never_silences` | same | A valid external withdrawal suppresses its own Core finding on lab-old-synthetic. Second 60 in any of the three dates keeps an alert. |
 | `null_withdrawn_is_a_refusal` | same | An explicit null withdrawal refuses the external file and keeps a Core product alert. |
 | `null_soft_fields_block_withdrawal_unless_nullable` | same | Nulls in non-nullable metadata, including nested fields, preserve the Core alert. Omitted fields and nullable lists allow a clean withdrawal. |

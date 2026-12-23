@@ -30,14 +30,14 @@ use gd_core::{
 use serde_json::{Value, json};
 
 use crate::osv::{
-    Advisory, AffectedEntry, GapKind, OsvError, Range, RangeKind, Refusal, Source,
+    Advisory, AffectedEntry, Event, GapKind, OsvError, Range, RangeKind, Refusal, Source,
     parse_advisory_from,
 };
 use crate::package::{PackageKey, canonical_package};
 use crate::pins::{self, Row};
 use crate::range::{VersionEvidence, evaluate_entry, range_problem};
 use crate::version::{
-    BitcoinCore, Calver, Channel, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence,
+    BitcoinCore, Calver, Channel, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence, SemVer,
     VersionScheme, channel_range_problem, evaluate_channel_entry,
 };
 
@@ -1348,15 +1348,73 @@ pub(crate) fn record_uncertain(record: &Record, products: &Products) -> bool {
         || external_unread(record, products)
 }
 
-/// For an `External` record: an entry that answers for a catalog product holds
-/// a boundary, range or listed version that product's own evaluator could not
-/// read. Read from the record, never from the installed version, so it does not
-/// depend on which range decided an answer.
+/// Check what the range declares itself, even without a catalog owner or an
+/// implemented product scheme. Only SEMVER supplies its own release order.
+/// Intake already checks Git syntax, unsupported kinds and missing openings.
+fn unread_range(index: usize, range: &Range) -> bool {
+    match range.kind {
+        RangeKind::Semver => return range_problem(&SemVer, index, range).is_some(),
+        RangeKind::Git | RangeKind::Unsupported(_) => return false,
+        RangeKind::Ecosystem => {}
+    }
+
+    // Without an ecosystem order, compare only identical spellings. Never
+    // infer which of two different versions is newer.
+    let mut introduced = BTreeSet::new();
+    let mut fixed = BTreeSet::new();
+    let mut last = BTreeSet::new();
+    let mut limits = BTreeSet::new();
+    for event in &range.events {
+        let (values, raw) = match event {
+            Event::Introduced(v) => (&mut introduced, v),
+            Event::Fixed(v) => (&mut fixed, v),
+            Event::LastAffected(v) => (&mut last, v),
+            Event::Limit(v) => (&mut limits, v),
+            Event::Unrecognised => return true,
+        };
+        // expose_untrusted: compare reserved values and exact ties only.
+        let text = raw.expose_untrusted().trim_ascii();
+        if text.trim().is_empty()
+            || (text == "0" && !matches!(event, Event::Introduced(_)))
+            || (text == "*" && !matches!(event, Event::Limit(_)))
+        {
+            return true;
+        }
+        values.insert(text);
+    }
+    // An opening can coincide with last_affected only as an isolated point.
+    // If the range starts open, at least one closing must precede any points.
+    !introduced.is_disjoint(&fixed)
+        || (introduced.contains("0") && !last.is_empty() && last.is_subset(&introduced))
+        // A limit must allow every affected endpoint. If every limit is
+        // itself affected, even the greatest fails. A '*' always passes.
+        || (!limits.is_empty() && limits.iter().all(|v| introduced.contains(v) || last.contains(v)))
+}
+
+/// Check every outside range before resolving its package, then apply each
+/// owner's evaluator to its ranges and listed versions. A positive answer in
+/// one entry cannot cover up an unreadable sibling and allow a withdrawal.
 fn external_unread(record: &Record, products: &Products) -> bool {
     if record.source != Source::External {
         return false;
     }
     record.advisory.affected.iter().any(|entry| {
+        // expose_untrusted: a blank listed version names no release in any scheme.
+        if entry
+            .versions
+            .iter()
+            .any(|v| v.expose_untrusted().trim().is_empty())
+        {
+            return true;
+        }
+        if entry
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(i, r)| unread_range(i, r))
+        {
+            return true;
+        }
         let Ok(key) = &entry.package.key else {
             return false;
         };
