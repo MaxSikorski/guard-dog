@@ -66,6 +66,7 @@ pub struct Finding {
     shown_version: Option<PlainVersion>,
     reported_version: Option<PlainVersion>,
     result: Verdict,
+    damaged: bool,
     severity: SeverityCall,
     delivery: Delivery,
     fix: FixAdvice,
@@ -351,6 +352,7 @@ impl Matched<'_> {
             shown_version: deciding.and_then(EntryAnswer::shown).cloned(),
             reported_version: deciding.and_then(EntryAnswer::reported).cloned(),
             result: subject.combined().result(),
+            damaged: self.damaged,
             severity: self.severity,
             delivery: self.delivery(subject, &answers),
             fix,
@@ -424,6 +426,7 @@ fn refused_finding(
         shown_version: None,
         reported_version: None,
         result: Verdict::PossiblyAffected,
+        damaged: true,
         severity: SeverityCall::UNKNOWN,
         delivery,
         fix: FixAdvice::NoneNamed,
@@ -505,7 +508,12 @@ fn consolidate(mut group: Vec<Finding>, active: usize) -> Option<Finding> {
     })?;
     let mut best = group.swap_remove(index);
     best.delivery = loudest;
-    best.severity = severity;
+    best.damaged |= group.iter().any(|f| f.damaged);
+    best.severity = if best.damaged {
+        SeverityCall::UNKNOWN
+    } else {
+        severity
+    };
     if count != active
         || !comparable(&best.fix)
         || group

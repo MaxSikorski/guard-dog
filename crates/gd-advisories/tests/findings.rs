@@ -865,6 +865,46 @@ mod duplicates {
             assert!(f.fix() == &FixAdvice::NoneNamed);
         });
     }
+
+    #[test]
+    fn duplicate_damage_makes_severity_unknown() {
+        let products = judge_b_products();
+        for (id, level, product, s) in [
+            (
+                C52911,
+                SeverityLevel::High,
+                "bitcoin-core",
+                setup(OLD, base_facts(OLD)),
+            ),
+            (
+                BTCPAY,
+                SeverityLevel::Critical,
+                "btcpay-server",
+                btcpay_setup(),
+            ),
+        ] {
+            let clean = || corpus_copy(id, |_| {});
+            let control = run(&s, &products, clean());
+            let hit = only(&control);
+            assert_eq!(hit.severity().level(), level);
+            assert!(hit.severity().stated());
+            assert_eq!(hit.result(), Affected);
+            assert_eq!(hit.delivery(), Alert);
+
+            for damaged in [
+                corpus_copy(id, |j| j["published"] = json!(false)),
+                Intake::__test_only_parse_as_corpus(b"{", id),
+            ] {
+                let mut copies = [clean(), damaged];
+                for _ in 0..2 {
+                    let report = findings(&s, &products, &copies);
+                    assert_eq!(report.verdicts().len(), 2);
+                    assert_alert(only(&report), instance(product), Affected);
+                    copies.reverse();
+                }
+            }
+        }
+    }
 }
 
 mod intake_cases {

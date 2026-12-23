@@ -567,6 +567,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `withdrawn_duplicates_do_not_silence_active_copies` | same | In both orders a clean withdrawal affects only its own copy. A damaged withdrawal stays active and prevents a verified fix. |
 | `duplicate_questions_survive_in_either_order` | same | Two possible Nutshell findings combine into one alert with both distinct questions. |
 | `duplicate_damage_keeps_the_hit_and_loudest_delivery` | same | A refused corpus copy and a quiet confirmed hit on the same subject produce one affected alert with no verified fix. |
+| `duplicate_damage_makes_severity_unknown` | same | Merging a High Core or Critical BTCPay hit with a damaged or refused copy in either order keeps one affected alert with Unknown severity and `stated` false. |
 | `findings_negative_controls` | same | The exact Judge B check rejects both a missing quiet finding and results rebuilt with every required condition taken as true. |
 | `withdrawn_records_are_listed_not_reported` | same | Only a reviewed, undamaged withdrawal suppresses the Core finding. A changed severity, a shape fault or an unreadable entry keeps the alert. |
 | `withdrawn_records_obey_the_gates` | same | Checks the Coldcard history gate, schema and curation edits, and the external omission control. Every withdrawal records whether it was honoured. |
