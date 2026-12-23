@@ -11,10 +11,13 @@ use std::io::Read;
 macro_rules! history_conditions {
     () => {
         "    1. Reuse tracking (avoid_reuse) was switched on first.
-    2. After that, a full rescan (rescanblockchain, from block 0 to the newest block) finished
-       without an error.
-    3. Since that rescan started, no address, key or descriptor has been imported, and the wallet
-       has not been restored from a backup.
+    2. You then ran two full rescans in a row, both without an error. Each used
+       rescanblockchain 0 with no stop height to check block 0 through the newest block
+       and the current mempool (unconfirmed transactions).
+       The wallet knew every address in this list before the second rescan started.
+       A rescan can miss old spends from addresses it learns along the way.
+    3. Since the first rescan started, no address, key or descriptor has been imported, and
+       the wallet has not been restored from a backup.
     4. Reuse tracking has stayed on ever since.
 "
     };
@@ -22,9 +25,10 @@ macro_rules! history_conditions {
 
 /// How to pipe one wallet's list and when to confirm its history.
 pub const HOW_TO: &str = concat!(
-    r#"How to use it: put your wallet's name in place of WALLET and run this on your node.
+    r#"Run this line as written in a shell such as Bash on your node. When it waits for input,
+type your wallet name on one line and press Enter.
 
-  bitcoin-cli -rpcwallet=WALLET listunspent 0 9999999 '[]' true '{"include_immature_coinbase":true}' | guard-dog coins
+  (IFS= read -r wallet && bitcoin-cli -rpcwallet="$wallet" listunspent 0 9999999 '[]' true '{"include_immature_coinbase":true}') | guard-dog coins
 
 Pipe the list straight in. It holds your addresses and your wallet's public keys, so don't save it
 to a file and don't paste it into a website or a chat. Guard Dog reads it, prints counts and keeps
@@ -121,8 +125,12 @@ fn read_list(
 }
 
 /// Show only counts, including why a history claim could not be used.
+/// A different claim from the one supplied at counting time gets a refusal instead.
 #[must_use]
 pub fn render(counts: &CoinCounts, history_complete: bool) -> String {
+    if history_complete != counts.history_claimed() {
+        return "Guard Dog can't show these counts because the history confirmation changed. Run the check again.\n".into();
+    }
     let mut out = format!(
         "Guard Dog coin check: which coins in your list have a public key people can already see\n\nCoins in the list: {}\n",
         counts.total()
@@ -132,7 +140,7 @@ pub fn render(counts: &CoinCounts, history_complete: bool) -> String {
   (guard-dog coins --help shows it).
 ");
     } else {
-        details(&mut out, counts, history_complete);
+        details(&mut out, counts);
     }
     out.push_str(
         "
@@ -140,7 +148,8 @@ This check can't see:
   - the same key used through another address type
   - an extended public key (xpub) or descriptor you shared with an app, a website or a person
   - the keys of announced Lightning channels, or coins held by LND, Core Lightning or other software
-  - spends your wallet never recorded
+  - spends your wallet never marked, such as an unconfirmed spend that left the mempool
+    before tracking began
   - coins missing from the list. Locked coins and coins being spent are never in it. Unconfirmed
     coins and new mining rewards are missing unless you asked for them (guard-dog coins --help has
     the command that asks). Every other wallet needs its own list.
@@ -158,7 +167,7 @@ Guard Dog used no network for this check, saved nothing and printed only counts.
 const HISTORY_UNKNOWN: KeyVisibility = KeyVisibility::Unknown(UnknownWhy::HistoryNotKnown);
 const OTHER_SCRIPT: KeyVisibility = KeyVisibility::Unknown(UnknownWhy::UnrecognizedScript);
 
-fn details(out: &mut String, counts: &CoinCounts, history_complete: bool) {
+fn details(out: &mut String, counts: &CoinCounts) {
     let visible = counts.with(KeyVisibility::Visible);
     let not_seen = counts.with(KeyVisibility::NotSeen);
     let uncertain = counts.with(HISTORY_UNKNOWN);
@@ -174,7 +183,7 @@ fn details(out: &mut String, counts: &CoinCounts, history_complete: bool) {
     if no_key > 0 {
         let _ = writeln!(out, "  No key in the script: {no_key}");
     }
-    if history_complete && !counts.history_used() {
+    if counts.history_claimed() && !counts.history_used() {
         out.push_str(
             "
 Guard Dog ignored --history-complete, because this list doesn't show reuse tracking (avoid_reuse)
@@ -205,7 +214,7 @@ switched on for every coin.
     if not_seen > 0 {
         let _ = writeln!(out, "\nKey not seen through this script: {not_seen}");
         rows(out, counts, KeyVisibility::NotSeen, |_| true,
-            "  You said this wallet's history is complete, and it has no record of a spend from these addresses.
+            "  You said this wallet's history is complete. It has no reuse mark for these addresses.
   This covers the coin's own script only, the lock behind its address. The same key may be visible
   in another way (see the list below).");
     }
@@ -213,10 +222,10 @@ switched on for every coin.
         let _ = writeln!(out, "\nUnknown: {unknown}");
         out.push_str("  Guard Dog can't tell for these. Don't read unknown as good news.\n");
         let reason = if counts.reuse_field_on_every_coin() {
-            "  Your wallet has no record of a spend from these addresses. That isn't proof, because it only
-  records spends while reuse tracking (avoid_reuse) is on:"
+            "  Your wallet has no reuse mark for these addresses. That doesn't rule out a spend. Bitcoin Core
+  only marks addresses while reuse tracking (avoid_reuse) is on:"
         } else {
-            "  The list doesn't show, for every coin, whether its address was spent from before. Bitcoin Core
+            "  The list doesn't say for every coin whether its address has a reuse mark. Bitcoin Core
   only shows that while reuse tracking (avoid_reuse) is on:"
         };
         rows(out, counts, HISTORY_UNKNOWN, |_| true, reason);

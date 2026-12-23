@@ -15,7 +15,7 @@ Key visible: 3
     Native SegWit, single key (short bc1q addresses): 1
 
 Key not seen through this script: 4
-  You said this wallet's history is complete, and it has no record of a spend from these addresses.
+  You said this wallet's history is complete. It has no reuse mark for these addresses.
   This covers the coin's own script only, the lock behind its address. The same key may be visible
   in another way (see the list below).
     Legacy (addresses starting with 1): 1
@@ -35,7 +35,8 @@ This check can't see:
   - the same key used through another address type
   - an extended public key (xpub) or descriptor you shared with an app, a website or a person
   - the keys of announced Lightning channels, or coins held by LND, Core Lightning or other software
-  - spends your wallet never recorded
+  - spends your wallet never marked, such as an unconfirmed spend that left the mempool
+    before tracking began
   - coins missing from the list. Locked coins and coins being spent are never in it. Unconfirmed
     coins and new mining rewards are missing unless you asked for them (guard-dog coins --help has
     the command that asks). Every other wallet needs its own list.

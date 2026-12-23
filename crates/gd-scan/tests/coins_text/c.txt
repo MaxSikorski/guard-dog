@@ -13,7 +13,7 @@ Key visible: 1
 
 Unknown: 2
   Guard Dog can't tell for these. Don't read unknown as good news.
-  The list doesn't show, for every coin, whether its address was spent from before. Bitcoin Core
+  The list doesn't say for every coin whether its address has a reuse mark. Bitcoin Core
   only shows that while reuse tracking (avoid_reuse) is on:
     Legacy (addresses starting with 1): 1
     Native SegWit script, such as multisig (long bc1q addresses): 1
@@ -25,10 +25,13 @@ What a visible key means
 Getting fewer unknowns
   Guard Dog counts a key as not seen only when you confirm that all four are true for this wallet:
     1. Reuse tracking (avoid_reuse) was switched on first.
-    2. After that, a full rescan (rescanblockchain, from block 0 to the newest block) finished
-       without an error.
-    3. Since that rescan started, no address, key or descriptor has been imported, and the wallet
-       has not been restored from a backup.
+    2. You then ran two full rescans in a row, both without an error. Each used
+       rescanblockchain 0 with no stop height to check block 0 through the newest block
+       and the current mempool (unconfirmed transactions).
+       The wallet knew every address in this list before the second rescan started.
+       A rescan can miss old spends from addresses it learns along the way.
+    3. Since the first rescan started, no address, key or descriptor has been imported, and
+       the wallet has not been restored from a backup.
     4. Reuse tracking has stayed on ever since.
   If you're sure of all four, run it again with --history-complete at the end. If you're not sure,
   leave it off. A pruned node can't do a full rescan, so there these coins stay unknown.
@@ -41,7 +44,8 @@ This check can't see:
   - the same key used through another address type
   - an extended public key (xpub) or descriptor you shared with an app, a website or a person
   - the keys of announced Lightning channels, or coins held by LND, Core Lightning or other software
-  - spends your wallet never recorded
+  - spends your wallet never marked, such as an unconfirmed spend that left the mempool
+    before tracking began
   - coins missing from the list. Locked coins and coins being spent are never in it. Unconfirmed
     coins and new mining rewards are missing unless you asked for them (guard-dog coins --help has
     the command that asks). Every other wallet needs its own list.

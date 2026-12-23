@@ -1,11 +1,12 @@
 //! Check the complete terminal text, the input boundary and where counts can go.
 
-use gd_core::coin_list::{CoinListError, MAX_LIST_BYTES};
+use gd_core::Untrusted;
+use gd_core::coin_list::{CoinListError, History, MAX_LIST_BYTES, count_coins};
 use gd_core::key_visibility::ScriptKind::{self, *};
 use gd_core::privilege::Refusal;
 use gd_notify::alert::CLOSING_LINES;
 use gd_scan::ScanError;
-use gd_scan::coins::{CoinsError, HOW_TO, report, report_with_euid};
+use gd_scan::coins::{CoinsError, HOW_TO, render, report, report_with_euid};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -88,9 +89,68 @@ fn check(coins: &[Coin], claim: bool) -> Result<String, CoinsError> {
 }
 
 #[test]
+fn the_pipe_reads_the_wallet_name_as_data() {
+    let command = r#"(IFS= read -r wallet && bitcoin-cli -rpcwallet="$wallet" listunspent 0 9999999 '[]' true '{"include_immature_coinbase":true}') | guard-dog coins"#;
+    assert_eq!(HOW_TO.matches("bitcoin-cli").count(), 1);
+    assert!(HOW_TO.lines().any(|line| line.trim() == command));
+    assert!(!HOW_TO.contains("WALLET"));
+    assert!(HOW_TO.contains("type your wallet name on one line"));
+}
+
+#[test]
+fn history_requires_two_passes_over_known_addresses() -> Result<(), CoinsError> {
+    let unconfirmed = check(&[(P2wpkh, Some(false))], false)?;
+    let missing = check(&[(P2wpkh, None)], true)?;
+    for text in [HOW_TO, &unconfirmed, &missing] {
+        assert!(text.contains("two full rescans in a row, both without an error"));
+        assert!(text.contains("knew every address in this list before the second rescan started"));
+        assert!(text.contains("Since the first rescan started"));
+    }
+    Ok(())
+}
+
+#[test]
+fn history_includes_the_mempool_and_explains_missing_marks() -> Result<(), CoinsError> {
+    let unconfirmed = check(&[(P2wpkh, Some(false))], false)?;
+    let confirmed = check(&[(P2wpkh, Some(false))], true)?;
+    let missing = check(&[(P2wpkh, None)], true)?;
+    for text in [HOW_TO, &unconfirmed, &missing] {
+        assert!(text.contains("rescanblockchain 0 with no stop height"));
+        assert!(text.contains("current mempool (unconfirmed transactions)"));
+    }
+    for text in [&unconfirmed, &confirmed] {
+        assert!(text.contains("no reuse mark for these addresses"));
+        assert!(!text.contains("no record of a spend"));
+        assert!(text.contains("spends your wallet never marked"));
+    }
+    assert!(missing.contains("whether its address has a reuse mark"));
+    Ok(())
+}
+
+#[test]
+fn render_refuses_a_changed_history_claim() -> Result<(), Box<dyn std::error::Error>> {
+    for field in [Some(false), Some(true), None] {
+        let coins = [(P2wpkh, field)];
+        let input = Untrusted::new(list(&coins).into_bytes());
+        for (history, claim) in [
+            (History::NotConfirmed, false),
+            (History::UserSaysComplete, true),
+        ] {
+            let counts = count_coins(&input, history)?;
+            assert!(render(&counts, claim) == check(&coins, claim)?);
+            assert!(
+                render(&counts, !claim)
+                    == "Guard Dog can't show these counts because the history confirmation changed. Run the check again.\n"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn the_four_reports_are_the_reviewed_text() -> Result<(), CoinsError> {
     for (coins, claim, expected) in samples() {
-        assert_eq!(check(&coins, claim)?, expected);
+        assert!(check(&coins, claim)? == expected, "coin report differs");
     }
     assert_eq!(HOW_TO, HELP);
     Ok(())
@@ -166,15 +226,15 @@ fn every_answer_has_its_row_and_its_sentence() -> Result<(), CoinsError> {
             ),
             Confirmed => (
                 "Key not seen through this script",
-                "You said this wallet's history is complete, and it has no record of a spend from these addresses.\n  This covers the coin's own script only, the lock behind its address. The same key may be visible\n  in another way (see the list below).",
+                "You said this wallet's history is complete. It has no reuse mark for these addresses.\n  This covers the coin's own script only, the lock behind its address. The same key may be visible\n  in another way (see the list below).",
             ),
             Incomplete => (
                 "Unknown",
-                "Your wallet has no record of a spend from these addresses. That isn't proof, because it only\n  records spends while reuse tracking (avoid_reuse) is on:",
+                "Your wallet has no reuse mark for these addresses. That doesn't rule out a spend. Bitcoin Core\n  only marks addresses while reuse tracking (avoid_reuse) is on:",
             ),
             Missing => (
                 "Unknown",
-                "The list doesn't show, for every coin, whether its address was spent from before. Bitcoin Core\n  only shows that while reuse tracking (avoid_reuse) is on:",
+                "The list doesn't say for every coin whether its address has a reuse mark. Bitcoin Core\n  only shows that while reuse tracking (avoid_reuse) is on:",
             ),
             Other => (
                 "Unknown",
@@ -274,6 +334,9 @@ fn errors() -> [(CoinsError, String); 8] {
 #[test]
 fn no_text_promises_safety_or_tells_anyone_to_act() -> Result<(), CoinsError> {
     let mut texts = all_reports()?;
+    let input = Untrusted::new(list(&[(P2wpkh, Some(false))]).into_bytes());
+    let counts = count_coins(&input, History::UserSaysComplete).map_err(CoinsError::List)?;
+    texts.push(render(&counts, false));
     texts.push(HOW_TO.to_owned());
     texts.extend(errors().map(|(error, _)| error.to_string()));
     let closing = format!("\n\n{}\n", CLOSING_LINES.join("\n"));
@@ -385,6 +448,17 @@ fn a_terminal_is_told_how_to_pipe_and_is_not_read() {
 
 #[test]
 fn root_is_refused_before_anything_is_read() {
+    // The injected uid only exercises the shared reader. Pin the production
+    // hook as well, so replacing it with an unconditional success fails here.
+    let (_, production) = include_str!("../src/coins.rs")
+        .split_once("pub fn report(")
+        .unwrap();
+    let (production, _) = production.split_once("\n}").unwrap();
+    let compact = production.split_whitespace().collect::<String>();
+    assert!(
+        compact
+            .ends_with("{read_list(input,input_is_terminal,history_complete,crate::refuse_root,)")
+    );
     for terminal in [false, true] {
         let result = report_with_euid(NeverRead, terminal, false, Some(0));
         assert!(matches!(
@@ -432,8 +506,10 @@ fn a_read_error_keeps_its_text_to_itself() {
     }
     // Even a complete array is unusable until the pipe ends normally.
     let error = report("[]".as_bytes().chain(Broken), false, false).unwrap_err();
-    assert!(!error.to_string().contains(MARK));
-    assert!(!format!("{error:?}").contains(MARK));
+    let text = format!("{error}\n{error:?}");
+    for part in MARK.as_bytes().windows(8) {
+        assert!(!text.as_bytes().windows(8).any(|window| window == part));
+    }
     assert!(matches!(error, CoinsError::CouldNotRead));
 }
 
@@ -443,7 +519,7 @@ fn nothing_from_the_list_is_printed() {
     let label = "planted-L29783";
     let txid = "37".repeat(32);
     let amount = "0.58172946";
-    let script = "ad".repeat(20);
+    let script = format!("a914{}87", "ad".repeat(20));
     let redeem = "de".repeat(12);
     let witness = "ac".repeat(16);
     let desc = "invented-D83719";
@@ -455,7 +531,7 @@ fn nothing_from_the_list_is_printed() {
     let marked = format!(
         r#"{{
         "address":"{address}","label":"{label}","txid":"{txid}","amount":{amount},
-        "scriptPubKey":"a914{script}87","redeemScript":"{redeem}","witnessScript":"{witness}",
+        "scriptPubKey":"{script}","redeemScript":"{redeem}","witnessScript":"{witness}",
         "desc":"{desc}","parent_descs":["{parent}"],"{name}":null,"reused":true
     }}"#
     );
@@ -493,15 +569,76 @@ fn nothing_from_the_list_is_printed() {
     }
 }
 
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+fn imports_match(source: &str, allowed: &[&str]) -> bool {
+    let mut imports = allowed.iter().copied();
+    for line in source.lines().map(str::trim) {
+        if line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with("use ") {
+            if imports.next() != Some(line) {
+                return false;
+            }
+            continue;
+        }
+        // Check identifiers outside the pinned imports too, including aliases,
+        // split imports and fully qualified calls that need no import.
+        let rest = line
+            .replace("std::error::Error", "")
+            .replace("crate::ScanError", "")
+            .replace("crate::refuse_root_with_euid", "")
+            .replace("crate::refuse_root", "");
+        // A quoted sentence can also contain the word "use".
+        if rest.split('"').step_by(2).flat_map(words).any(|word| {
+            matches!(
+                word,
+                "use" | "extern" | "super" | "crate" | "std" | "gd_notify" | "stdout" | "stderr"
+            )
+        }) {
+            return false;
+        }
+    }
+    imports.next().is_none()
+        && !source
+            .split_whitespace()
+            .collect::<String>()
+            .contains("include!")
+}
+
+fn mentions_coins(source: &str) -> bool {
+    ["coin_list", "key_visibility", "CoinCounts", "coins::"]
+        .iter()
+        .any(|item| source.contains(item))
+        || words(&source.replace(gd_notify::alert::SCAM_LINE, "")).any(|word| word == "coins")
+}
+
+#[test]
+fn source_guards_reject_aliases_and_indirect_paths() {
+    for code in [
+        "pub(crate) use std as host;",
+        "pub use std::{fs as files};",
+        "use\n std::fs;",
+        "extern crate std as host;",
+        "super::notify::send();",
+        "gd_notify::send_alerts();",
+        "std::os::unix::net::UnixStream",
+        "std::io::stdout()",
+        "include!(\"other.rs\");",
+    ] {
+        assert!(!imports_match(code, &[]));
+    }
+    assert!(mentions_coins("use crate::coins as local;"));
+    assert!(mentions_coins("use crate::{coins as local};"));
+}
+
 #[test]
 fn the_coin_code_names_no_network_file_or_environment() {
     fn check_source(source: &str, allowed: &[&str]) {
-        let imports: Vec<_> = source
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("use "))
-            .collect();
-        assert_eq!(imports, allowed);
+        assert!(imports_match(source, allowed));
         for item in [
             "std::net",
             "std::fs",
@@ -561,6 +698,13 @@ fn the_coin_code_names_no_network_file_or_environment() {
 
 #[test]
 fn coin_counts_never_reach_an_alert() -> io::Result<()> {
+    let (_, cli) = include_str!("../../guard-dog/src/main.rs")
+        .split_once("impl CoinsArgs {")
+        .unwrap();
+    let (cli, _) = cli.split_once("\n}").unwrap();
+    assert!(
+        !words(cli).any(|word| matches!(word, "notify" | "gd_notify" | "send" | "send_alerts"))
+    );
     fn check_tree(path: &Path) -> io::Result<()> {
         let kind = path.symlink_metadata()?.file_type();
         if kind.is_dir() {
@@ -570,13 +714,11 @@ fn coin_counts_never_reach_an_alert() -> io::Result<()> {
         } else {
             assert!(kind.is_file());
             let source = std::fs::read_to_string(path)?;
-            for item in ["coin_list", "key_visibility", "CoinCounts", "coins::"] {
-                assert!(
-                    !source.contains(item),
-                    "unexpected {item} in {}",
-                    path.display()
-                );
-            }
+            assert!(
+                !mentions_coins(&source),
+                "coin reference in {}",
+                path.display()
+            );
         }
         Ok(())
     }
