@@ -1315,6 +1315,15 @@ pub(crate) fn record_damaged(record: &Record, products: &Products) -> bool {
         || withheld_unreadable(record)
 }
 
+// An unreadable exposure note still raises delivery, but only a damaged
+// required condition prevents verifying a fix. Use the reviewed optionality.
+fn required_condition_damaged(record: &Record) -> bool {
+    crate::condition::read_condition_shapes(record)
+        .items
+        .iter()
+        .any(|item| item.required && item.parsed.is_none())
+}
+
 /// Binding rule 4: whether the record as a whole is uncertain, so no answer
 /// from it may clear. Positive answers stand.
 pub(crate) fn record_uncertain(record: &Record, products: &Products) -> bool {

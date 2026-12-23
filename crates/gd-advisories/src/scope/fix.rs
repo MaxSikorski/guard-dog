@@ -10,7 +10,7 @@ use gd_core::{CatalogId, Observed, PlainVersion, Untrusted};
 use super::{
     AnswerSubject, Ctx, EntryAnswer, EntryFix, EntryOutcome, FixAdvice, FixVersion, Fold, Products,
     Record, SchemeChoice, Setup, Tri, display_shaped, evaluate, fold_of, located_for, read_scope,
-    record_uncertain, scope_instance, version_answers,
+    required_condition_damaged, scope_instance, version_answers,
 };
 use crate::osv::{AffectedEntry, Event, RangeKind, Source};
 use crate::package::PackageKey;
@@ -322,8 +322,8 @@ pub(crate) fn entry_fix(
 /// What a finding may call "the fix" for one subject: a candidate is verified
 /// only when, for every entry that maps to the subject's product or answers for
 /// the subject, the entry's scope is False for the subject or the candidate is
-/// out of range there. Computes the subject's answers itself; a subject the
-/// setup has no answer for gives `NoneNamed`.
+/// out of range there. Record uncertainty or damage to a required condition
+/// leaves the candidates unverified. A subject with no answer gives `NoneNamed`.
 pub fn fix_for_subject(
     setup: &Setup,
     products: &Products,
@@ -444,27 +444,13 @@ pub fn fix_for_subject(
                     == Some(VersionEvidence::OutOfRange)
         });
         if verified {
-            let advice = FixAdvice::FixedIn(VerifiedFix {
+            if ctx.uncertain || required_condition_damaged(record) {
+                return FixAdvice::NoneVerified(wrap(&candidates));
+            }
+            return FixAdvice::FixedIn(VerifiedFix {
                 version: sendable_fix(record, products, &owners, scheme, text),
             });
-            return uncertain_fix(record, products, wrap(&candidates), advice);
         }
     }
     FixAdvice::NoneVerified(wrap(&candidates))
-}
-
-/// The one exit of a verified fix: a record that is uncertain as a whole never
-/// gets one; its candidates come back unverified, every one.
-fn uncertain_fix(
-    record: &Record,
-    products: &Products,
-    candidates: Vec<FixVersion>,
-    advice: FixAdvice,
-) -> FixAdvice {
-    match advice {
-        FixAdvice::FixedIn(_) if record_uncertain(record, products) => {
-            FixAdvice::NoneVerified(candidates)
-        }
-        other => other,
-    }
 }

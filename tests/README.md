@@ -566,6 +566,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `duplicate_refusals_keep_their_evidence` | same | Repeated readable ids share a product alert. Every refusal stays local, anonymous files stay separate and a refusal cannot confirm a parsed copy’s fix. |
 | `withdrawn_duplicates_do_not_silence_active_copies` | same | In both orders a clean withdrawal affects only its own copy. A damaged withdrawal stays active and prevents a verified fix. |
 | `incomplete_withdrawals_keep_their_fix_veto` | same | In both orders a withdrawn copy that still flags Core 29.0 blocks that fix if its publication date is null or a Git range is malformed. |
+| `required_condition_damage_vetoes_a_verified_fix_in_either_order` | same | A clean hit or clearance cannot restore a verified fix alongside a broken required condition. Two matching damaged copies keep the unverified candidate. Optional damage preserves a shared verified fix. |
 | `duplicate_questions_survive_in_either_order` | same | Two possible Nutshell findings combine into one alert with both distinct questions. |
 | `duplicate_damage_keeps_the_hit_and_loudest_delivery` | same | A refused corpus copy and a quiet confirmed hit on the same subject produce one affected alert with no verified fix. |
 | `duplicate_damage_makes_severity_unknown` | same | Merging a High Core or Critical BTCPay hit with a damaged or refused copy in either order keeps one affected alert with Unknown severity and `stated` false. |
@@ -598,6 +599,7 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `possibly_affected_findings_carry_questions` | same | Checks subject questions and tests each eligible injection payload, raw and inside version strings, on both live labs. |
 | `missing_curation_never_clears` | same | Across 46 setups, 464 edits in 28 forms, 792 single-field probes and 1,233 withdrawn copies preserve open subjects and force alerts on damage. Every newly opened subject must also have exactly one finding with its verdict and questions. |
 | `damage_judge_rejects_a_missing_new_finding` | same | Changing CVE-2024-35202’s High rating to Low invalidates a witnessed clearance. The judge rejects dropping the new Bitcoin Core alert. |
+| `unreadable_required_conditions_keep_candidates_unverified` | same | Broken required conditions leave Core 29.0 and 29.2 unverified in both the fix API and findings. Damage confined to an optional exposure note preserves the verified Core 30.0 fix. |
 | `fix_is_never_verified_on_an_uncertain_record` | same | Numeric and null gate fields prevent a verified fix and keep the release candidates. |
 | `lost_facts_join_the_summary` | same | Open Low and Medium findings join the summary, confirmed hits stay quiet, and a High finding with unresolved build scope alerts. |
 | `curation_missing_reaches_findings` | same | A new reviewed Core record missing its curation raises a witnessed clearance to a question. The external control clears. |

@@ -853,6 +853,46 @@ mod duplicates {
     }
 
     #[test]
+    fn required_condition_damage_vetoes_a_verified_fix_in_either_order() {
+        let damaged = || {
+            corpus_copy(C52911, |j| {
+                j["database_specific"]["guard_dog"]["conditions"][0]["x_probe"] = json!(1);
+            })
+        };
+        both_orders([corpus_copy(C52911, |_| {}), damaged()], |report| {
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), Affected);
+            assert!(f.fix() == &FixAdvice::NoneNamed);
+        });
+        both_orders([damaged(), damaged()], |report| {
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), PossiblyAffected);
+            assert!(f.fix() == &unverified(&["29.0"]));
+        });
+
+        // The intact peer condition clears this setup. That copy has no
+        // finding here to confirm the other copy's candidate.
+        let empty = corpus_copy(C62859, |j| {
+            j["database_specific"]["guard_dog"]["conditions"] = json!([]);
+        });
+        both_orders([corpus_copy(C62859, |_| {}), empty], |report| {
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), PossiblyAffected);
+            assert!(f.fix() == &FixAdvice::NoneNamed);
+        });
+
+        // Both copies can still confirm the same fix with optional damage.
+        let optional = corpus_copy(C46598, |j| {
+            j["database_specific"]["guard_dog"]["conditions"][1]["x_probe"] = json!(1);
+        });
+        both_orders([corpus_copy(C46598, |_| {}), optional], |report| {
+            let f = only(report);
+            assert_alert(f, instance("bitcoin-core"), Affected);
+            assert_eq!(fixed(f), &FixVersion::Release(v("30.0")));
+        });
+    }
+
+    #[test]
     fn duplicate_questions_survive_in_either_order() {
         let [(_, s, products), ..] = live_shaped();
         let mut copies = [
@@ -1045,6 +1085,7 @@ mod intake_cases {
         assert_eq!(f.required().len(), 1);
         assert_eq!(f.required()[0].name(), ConditionName::Unreadable);
         assert!(f.questions() == [UNREADABLE]);
+        assert!(f.fix() == &unverified(&["29.0"]));
 
         let gap = withdrawn_core(|j| j["affected"][0]["database_specific"] = json!(1));
         let report = on_lab(OLD, gap);
@@ -2743,6 +2784,12 @@ mod curation {
             assert!(!f.severity().stated());
             // Alert is the loudest class, including for an optional fault.
             assert_eq!(f.delivery(), Alert, "{id} {form}");
+            if f.required()
+                .iter()
+                .any(|c| c.name() == gd_advisories::ConditionName::Unreadable)
+            {
+                assert!(!matches!(f.fix(), FixAdvice::FixedIn(_)), "{id} {form}");
+            }
         }
     }
 
@@ -2867,6 +2914,40 @@ mod curation {
                 });
             }
         });
+    }
+
+    #[test]
+    fn unreadable_required_conditions_keep_candidates_unverified() {
+        let s = setup(OLD, base_facts(OLD));
+        let products = judge_b_products();
+        let core = instance("bitcoin-core");
+        let clean = run(&s, &products, corpus_copy(C62859, |_| {}));
+        assert_eq!(clean.verdicts()[0].result(), NotAffected);
+        assert!(clean.findings().is_empty());
+        for (copy, release) in [
+            (corpus_copy(C62859, |j| *conditions(j) = json!([])), "29.2"),
+            (
+                corpus_copy(C52911, |j| conditions(j)[0]["x_probe"] = json!(1)),
+                "29.0",
+            ),
+        ] {
+            let record = copy.parsed().unwrap();
+            assert!(record.__test_only_damaged(&products));
+            assert!(!record.__test_only_uncertain(&products));
+            let advice = gd_advisories::fix_for_subject(&s, &products, record, &core);
+            let report = run(&s, &products, copy);
+            let f = only(&report);
+            assert_alert(f, core.clone(), PossiblyAffected);
+            assert!(f.questions() == [UNREADABLE]);
+            assert!(f.fix() == &unverified(&[release]));
+            assert!(advice == *f.fix());
+        }
+
+        let optional = corpus_copy(C46598, |j| conditions(j)[1]["x_probe"] = json!(1));
+        let report = run(&s, &products, optional);
+        let f = only(&report);
+        assert_alert(f, core, Affected);
+        assert_eq!(fixed(f), &FixVersion::Release(v("30.0")));
     }
 
     #[test]

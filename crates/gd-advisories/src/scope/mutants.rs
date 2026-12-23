@@ -2453,7 +2453,10 @@ impl Pipe {
                         == Some(VersionEvidence::OutOfRange)
             });
             if verified {
-                if !self.is(Mutant::F3) && self.record_uncertain(record, products) {
+                if !self.is(Mutant::F3)
+                    && (self.record_uncertain(record, products)
+                        || required_condition_damaged(record))
+                {
                     return Advice::Other(FixAdvice::NoneVerified(wrap(&candidates)));
                 }
                 return Advice::FixedIn(fix::sendable_fix(record, products, &owners, scheme, text));
