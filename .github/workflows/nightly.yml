@@ -43,7 +43,7 @@ jobs:
   lab:
     name: lab
     runs-on: ubuntu-24.04
-    timeout-minutes: 35 # toolchain 10, build 10, lab 5, check 5, plus set-up and teardown
+    timeout-minutes: 56 # toolchain 10, build 10, lab 5, check 5, scanner pull 3, exposure judge 18, plus set-up and teardown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,16 +62,17 @@ jobs:
             echo "::error::Docker ${major} is too old: the lab's isolated network needs Docker 28 or later. Not weakening isolation; fix the runner."
             exit 1
           fi
-      # Two back ends, views must agree: build the check before the lab starts,
-      # so compiling neither eats the lab's 5 minutes nor runs beside it.
+      # Two back ends, views must agree; and the exposure judge. Build both
+      # checks before the lab starts, so compiling neither eats the lab's
+      # 5 minutes nor runs beside it.
       - name: Install the pinned toolchain
         timeout-minutes: 10
         run: |
           rustup toolchain install --no-self-update
           rustup show active-toolchain
-      - name: Build the two-back-ends check
+      - name: Build the two-back-ends check and the exposure judge
         timeout-minutes: 10
-        run: cargo test --locked -p gd-core --test two_backends --no-run
+        run: cargo test --locked -p gd-core --test two_backends --test exposure_oracle --no-run
       - name: Start the lab cold, fund and open a channel (5 minute limit)
         run: |
           set -euo pipefail
@@ -104,6 +105,68 @@ jobs:
           GD_LAB: "1"
         timeout-minutes: 5
         run: cargo test --locked -p gd-core --test two_backends
+      # The exposure judge (lab/exposure/judge.sh, exposure_oracle.rs): a pinned
+      # nmap container scans every TCP port of the five lab services from inside
+      # the lab's own internal network. Nothing outside the lab is scanned.
+      # The scanner image is pinned by digest in lab/exposure/compose.judge.yml
+      # and pulled from that file here (the digest is written nowhere else), so
+      # a registry problem fails this step and not the middle of the scan.
+      - name: Pull the pinned nmap image for the exposure judge
+        timeout-minutes: 3
+        run: |
+          docker compose --project-name gd-lab-exposure --env-file /dev/null \
+            --file lab/exposure/compose.judge.yml pull --quiet judge
+      - name: The exposure judge must see every expected listener (full port scan, about 6 minutes)
+        # GD_LAB=1: a missing lab fails instead of skipping. The output is
+        # public. The test prints only fixed messages, exit codes, and lab
+        # addresses (172.29.208.10 to .14) with port numbers; never nmap's raw
+        # output or judge.sh's error text. The scan asks no service for a banner.
+        # It fails on a missing listener, a port nmap calls filtered, a host
+        # nmap could not finish, or output that is not one complete scan.
+        # 18 minutes: the scan takes about 5.5 (it is capped at 1,000 ports a
+        # second) and nmap gives up on a host by itself after 15, which the test
+        # reports as a failure. This limit is only the backstop behind that.
+        env:
+          GD_LAB: "1"
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/exposure-judge.log"
+          start="$(date +%s)"
+          rc=0
+          cargo test --locked -p gd-core --test exposure_oracle -- --show-output --color never 2>&1 | tee "${out}" || rc=$?
+          elapsed=$(( $(date +%s) - start ))
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::The exposure judge failed after ${elapsed}s (exit code ${rc}). The test output above names the check that failed."
+            exit 1
+          fi
+          # A pass that scanned nothing must not stay green: without GD_LAB=1
+          # the live test returns early with a SKIPPED line and still passes.
+          if grep -q '^SKIPPED:' "${out}" ||
+             ! grep -q -x 'test live_reference_covers_the_seeded_listeners \.\.\. ok' "${out}"; then
+            echo "::error::The exposure judge passed without running its live scan (it was skipped, or the test was renamed)."
+            exit 1
+          fi
+          # Listeners beyond expected-ports.toml do not fail the judge (that is
+          # the judge's own rule), so show them: a green run must not hide one.
+          # Only lines of exactly this shape are repeated.
+          extra="$(grep -E -x 'NOTE: the live lab also answers on 172\.29\.208\.1[0-4]:[0-9]{1,5}, which expected-ports\.toml does not list' "${out}" || true)"
+          {
+            echo "### Exposure judge"
+            echo ""
+            echo "Passed in ${elapsed}s: nmap saw every listener in \`fixtures/exposure/expected-ports.toml\`."
+            echo ""
+            if [ -n "${extra}" ]; then
+              echo "Listeners beyond that list (not a failure, but look at them):"
+              echo ""
+              printf '%s\n' "${extra}" | sed 's/^NOTE: /- /'
+            else
+              echo "No listener beyond that list."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+          if [ -n "${extra}" ]; then
+            echo "::warning::The exposure judge passed, but nmap saw a listener that fixtures/exposure/expected-ports.toml does not list. See the job summary."
+          fi
       - name: Record the lab's manifest (versions only, no secrets)
         if: always()
         run: |
