@@ -10,6 +10,7 @@ mod catalog_files;
 mod catalog_scan;
 mod fact;
 mod json;
+pub mod key_visibility;
 pub mod privilege;
 pub mod signed;
 mod untrusted;
