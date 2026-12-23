@@ -11,6 +11,7 @@ mod catalog_scan;
 mod fact;
 mod json;
 pub mod privilege;
+pub mod signed;
 mod untrusted;
 mod view;
 

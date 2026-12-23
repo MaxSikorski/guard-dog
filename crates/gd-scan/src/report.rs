@@ -1,6 +1,6 @@
 use crate::lnd::{BLIND_SPOTS, Finding, LndReport, NO_CLEAR_FIX};
 use gd_core::Untrusted;
-use gd_notify::alert::{Chain, PLAYBOOK_CAP};
+use gd_notify::alert::{CLOSING_LINES, Chain, PLAYBOOK_CAP};
 use std::fmt::Write as _;
 
 fn quote(text: &Untrusted<impl AsRef<str>>) -> String {
@@ -128,6 +128,9 @@ pub fn render(report: &LndReport) -> String {
     for spot in report.blind_spots().iter().skip(BLIND_SPOTS.len()) {
         let _ = writeln!(out, "  - {spot}");
     }
-    out.push_str("\nNo known issues is not the same as secure.\n");
+    out.push('\n');
+    for line in CLOSING_LINES {
+        let _ = writeln!(out, "{line}");
+    }
     out
 }

@@ -1,0 +1,11 @@
+error[E0451]: fields `signed`, `payload` and `unchecked` of struct `Verified` are private
+ --> tests/ui/signed_verified_cannot_be_built_by_hand.rs:6:9
+  |
+5 |     let _verified = Verified {
+  |                     -------- in this type
+6 |         signed: b"x",
+  |         ^^^^^^ private field
+7 |         payload: b"x",
+  |         ^^^^^^^ private field
+8 |         unchecked: 0,
+  |         ^^^^^^^^^ private field

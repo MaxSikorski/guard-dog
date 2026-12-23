@@ -26,7 +26,14 @@ const QUESTION_CAP: usize = 500;
 const LINE_CAP: usize = 120;
 /// Most blind-spot sentences one alert may carry.
 const MAX_BLIND_SPOTS: usize = 16;
-const FOOTER: &str = "No known issues is not the same as secure.";
+
+/// Reminder that a check can miss issues.
+pub const NO_KNOWN_ISSUES_LINE: &str = "No known issues is not the same as secure.";
+/// Warning about requests Guard Dog never makes. Anyone can copy this line.
+pub const SCAM_LINE: &str =
+    "Guard Dog never tells you to move coins, never sends a link and never asks for a seed.";
+/// The last two lines of every alert and summary, in display order.
+pub const CLOSING_LINES: [&str; 2] = [NO_KNOWN_ISSUES_LINE, SCAM_LINE];
 
 /// Which Bitcoin network a node reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +109,9 @@ impl Severity {
     }
 }
 
-/// Everything an alert is made of, before validation.
+/// Everything an alert is made of, before validation. The field shapes are
+/// necessary but insufficient. [`Alert::new`] also checks the reviewed
+/// LND wording, advisory ID and fix.
 pub struct AlertParts {
     /// Display name from the catalog.
     pub product: &'static str,
@@ -196,10 +205,168 @@ fn single_line_ok(text: &str) -> bool {
         && Untrusted::new(text).escape_for_terminal() == text
 }
 
+// Only the LND scanner sends alerts today. Even a single-line string or a
+// quoted paragraph can give instructions. Match the whole text against the
+// reviewed sources before escaping or truncation can hide a difference.
+const LND_BLIND_SPOTS: [&str; 3] = [
+    "Only LND's version was checked; each advisory's other conditions were not.",
+    "Only LND was checked; bitcoind or its stand-in, Tor and every other service were not.",
+    "No network exposure check was run.",
+];
+
+fn lnd_version(version: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((numbers, suffix)) = version.split_once("-beta") else {
+        return false;
+    };
+    numbers.split('.').count() == 3
+        && numbers.split('.').all(digits)
+        && (suffix.is_empty() || suffix.strip_prefix(".rc").is_some_and(digits))
+}
+
+fn reviewed_question(question: &str) -> bool {
+    matches!(
+        question,
+        "Which version is installed? Guard Dog could not read it from the system."
+            | "The installed version could not be read in this product's version scheme. What is the exact release version?"
+            | "Which upstream release does the advisory name as fixed, and is it the final release or a release candidate?"
+            | "This advisory names LND in a way Guard Dog cannot match to its catalog entry. Is your LND version affected according to the advisory's own source?"
+    )
+}
+
+// Compare against the compiled-in records, never a file named by the caller.
+fn reviewed_advisory(parts: &AlertParts) -> bool {
+    const CURRENT: &str = "Fixed in 0.20.2-beta on your current release line. ";
+    const NEWER: &str = "The nearest fixed release is 0.20.2-beta, on a newer release line. ";
+    const OTHER_LINES: &str = "Other release lines have their own fix (0.21.1-beta), so read the advisory before moving to another line. A later release is affected again, so read the advisory before choosing a version. ";
+    let summary = parts.summary.expose_untrusted().as_str();
+    let playbook = parts.playbook.expose_untrusted().as_str();
+    let fix = parts.fixed_in.as_deref();
+    let with_guidance = |prefix| {
+        playbook
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix(OTHER_LINES))
+    };
+    // The relay unit tests use a minimal pair of placeholders.
+    #[cfg(test)]
+    if (summary, playbook) == ("s", "p") {
+        return true;
+    }
+    // The scan's synthetic range cases have no advisory prose. Only the
+    // scanner's complete fallback sentences can occur in their place.
+    if parts.advisory_id == "x_test-1" && summary == "No summary supplied." {
+        return fix.is_none()
+            && (matches!(
+                playbook,
+                "This advisory names no release that is clear of it for your version; read the advisory."
+                    | "Read the advisory to check whether your LND version is affected."
+                    | "Fixed in 0.20.2-beta. A later release is affected again, so read the advisory before choosing a version. Update LND to a fixed release."
+                    | "Fixed in 0.20.2-beta. A later release is named in this advisory too, so read it before choosing a version. Update LND to a fixed release."
+            ) || with_guidance(CURRENT) == Some("Update LND to a fixed release."));
+    }
+    // Pair each ID with the one release for which the scanner may say
+    // "or later". DNS has two release lines, only the last gets that advice.
+    macro_rules! record {
+        ($id:literal, $fixed:literal) => {
+            (
+                $id,
+                $fixed,
+                include_str!(concat!("../../../advisories/corpus/", $id, ".json")),
+            )
+        };
+    }
+    const DNS: &str = "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic";
+    let records = [
+        record!("CVE-2024-38359", "0.17.0-beta"),
+        record!(
+            "x_lightning-labs-2026-lnd-brontide-write-allocation-oom",
+            "0.20.0-beta"
+        ),
+        record!(
+            "x_lightning-labs-2026-lnd-dns-bootstrap-type-assertion-panic",
+            "0.21.1-beta"
+        ),
+        record!(
+            "x_lightning-labs-2026-lnd-gossip-validation-barrier-stall",
+            "0.20.1-beta"
+        ),
+        record!(
+            "x_lightning-labs-2026-lnd-tapd-cancelled-htlc-marked-settled",
+            "0.19.0-beta"
+        ),
+    ];
+    let Some((id, fixed, json)) = records
+        .into_iter()
+        .find(|(id, _, _)| *id == parts.advisory_id)
+    else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    if record.get("id").and_then(|v| v.as_str()) != Some(id)
+        || record.get("summary").and_then(|v| v.as_str()) != Some(summary)
+    {
+        return false;
+    }
+    let Some(steps) = record
+        .pointer("/database_specific/guard_dog/playbook")
+        .and_then(|v| v.as_array())
+        .and_then(|steps| {
+            steps
+                .iter()
+                .map(|step| step.as_str())
+                .collect::<Option<Vec<_>>>()
+        })
+    else {
+        return false;
+    };
+    if steps.is_empty() {
+        return false;
+    }
+    let steps = steps.join(" ");
+    if playbook == steps {
+        return fix.is_none_or(|version| version == fixed);
+    }
+    id == DNS
+        && fix.is_none()
+        && [CURRENT, NEWER]
+            .into_iter()
+            .any(|prefix| with_guidance(prefix) == Some(steps.as_str()))
+}
+
 impl Alert {
-    /// Validates the parts. Version, fixed version and advisory id must match
-    /// their patterns; outside text is escaped and capped here.
+    /// Accepts only the reviewed LND alert wording and version forms.
+    /// New products, records and guidance need explicit review here.
     pub fn new(parts: AlertParts) -> Result<Alert, NotifyError> {
+        Self::validate(&parts)?;
+        if parts.product != "LND"
+            || !parts
+                .blind_spots
+                .iter()
+                .all(|spot| LND_BLIND_SPOTS.contains(spot))
+            || !(parts.version == "unknown" || lnd_version(&parts.version))
+            || parts
+                .question
+                .as_ref()
+                .is_some_and(|q| !reviewed_question(q.expose_untrusted()))
+            || !reviewed_advisory(&parts)
+        {
+            return Err(NotifyError::Refused("alert wording is not reviewed"));
+        }
+        Ok(Self::build(parts))
+    }
+
+    /// Exercises quoting and caps with arbitrary fixtures. Returns text only,
+    /// so a fixture cannot be handed to the sender.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn render_fixture(parts: AlertParts) -> Result<String, NotifyError> {
+        Self::validate(&parts)?;
+        Ok(Self::build(parts).render())
+    }
+
+    fn validate(parts: &AlertParts) -> Result<(), NotifyError> {
         let version_chars = ['.', '+', '~', '-'];
         if !token_ok(&parts.version, 64, &version_chars) {
             return Err(NotifyError::Invalid("version is not a plain version token"));
@@ -226,7 +393,11 @@ impl Alert {
                 "blind spots are not bounded single lines",
             ));
         }
-        Ok(Alert {
+        Ok(())
+    }
+
+    fn build(parts: AlertParts) -> Self {
+        Alert {
             product: parts.product,
             version: parts.version,
             chain: parts.chain,
@@ -239,7 +410,7 @@ impl Alert {
             question: parts.question.as_ref().map(|q| quote_text(q, QUESTION_CAP)),
             checked_at: parts.checked_at,
             blind_spots: parts.blind_spots,
-        })
+        }
     }
 
     /// The chain this alert is about.
@@ -249,8 +420,8 @@ impl Alert {
 
     /// The plain-text message: the headline sentence first, then what is
     /// affected, why, what to do, the question if any, when it was checked,
-    /// the blind spots and the footer. What to do opens with the advisory's
-    /// own steps and ends with our update line, so what the steps say
+    /// the blind spots and the two closing lines. What to do opens with the
+    /// advisory's own steps and ends with our update line, so what the steps say
     /// upgrading does not fix is read before any update of ours. Every line of
     /// outside text starts with `  > `, so it is visibly quoted and can never
     /// pass as one of ours.
@@ -289,7 +460,7 @@ impl Alert {
             }
         }
         out.push('\n');
-        out.push_str(FOOTER);
+        out.push_str(&CLOSING_LINES.join("\n"));
         out
     }
 }
@@ -369,7 +540,11 @@ pub fn plan_dms_noting(alerts: &[Alert], dropped_chain: usize) -> Vec<String> {
         ));
     }
     if !lines.is_empty() {
-        out.push(format!("{}\n\n{FOOTER}", lines.join("\n")));
+        out.push(format!(
+            "{}\n\n{}",
+            lines.join("\n"),
+            CLOSING_LINES.join("\n")
+        ));
     }
     out
 }

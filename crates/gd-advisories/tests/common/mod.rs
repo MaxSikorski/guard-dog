@@ -2,9 +2,9 @@
 //! and the helpers the scope and verdict judges share: blurs, drops, corpus
 //! copies, the variant setups and the condition variants.
 //!
-//! Facts come only from the `[[setup]]` tables of `fixtures/expected-matches.toml`
-//! (their `[[setup.fact]]` rows included); the `[[expect]]` rows are read only
-//! by assertions.
+//! Judge B facts come only from the `[[setup]]` tables of `fixtures/expected-matches.toml`
+//! (their `[[setup.fact]]` rows included). The live-shaped setups use the two
+//! recorded labs. Only assertions read the `[[expect]]` rows.
 
 // Test-only module: each test binary uses a subset, and a panic here is a failed check.
 #![allow(
@@ -37,6 +37,9 @@ pub const AT: FactTime = FactTime(1_763_337_600);
 
 pub const OLD: &str = "lab-old-synthetic";
 pub const REGTEST: &str = "lab-regtest";
+pub const LS_REGTEST: &str = "ls-regtest";
+pub const LS_OLD: &str = "ls-old";
+pub const LS_SHARED: &str = "ls-old-shared-port";
 
 // The 23 advisories, by id.
 pub const XZ: &str = "CVE-2024-3094";
@@ -240,12 +243,33 @@ pub fn unrecognized(candidates: &[&str]) -> Claim {
 
 // ------------------------------------------------------------ the fixture
 
+/// The TOML error's Debug output includes the input, even service replies.
+pub fn fixture_table(text: &str) -> toml::Table {
+    toml::from_str(text).unwrap_or_else(|_| panic!("invalid fixture TOML"))
+}
+
+/// Only the lab recorder's known format can supply observations or absences.
+pub fn recorded_manifest(text: &str) -> toml::Table {
+    let lab = fixture_table(text);
+    assert!(
+        lab.get("format").and_then(toml::Value::as_integer) == Some(1),
+        "unsupported lab manifest format"
+    );
+    assert!(
+        s(&lab, "recorder") == "lab/up.sh format 1",
+        "unexpected recorder"
+    );
+    assert!(s(&lab, "source") == "lab", "unexpected recording source");
+    assert!(s(&lab, "chain") == "regtest", "expected regtest");
+    lab
+}
+
 /// The answer key, read once per test binary.
 pub fn judge_b_doc() -> toml::Table {
     static DOC: OnceLock<toml::Table> = OnceLock::new();
     DOC.get_or_init(|| {
         let text = std::fs::read_to_string(repo().join("fixtures/expected-matches.toml")).unwrap();
-        toml::from_str(&text).unwrap()
+        fixture_table(&text)
     })
     .clone()
 }
@@ -369,7 +393,7 @@ pub fn judge_b_setups(doc: &toml::Table, products: &Products) -> Vec<(String, Ve
 /// The recorder's own manifest must say what the answer key's lab setup says.
 fn check_manifest(t: &toml::Table) {
     let text = std::fs::read_to_string(repo().join("fixtures/lab-recorded/manifest.toml")).unwrap();
-    let m: toml::Table = toml::from_str(&text).unwrap();
+    let m = recorded_manifest(&text);
     for k in ["platform", "chain", "arch", "block_storage", "exposure"] {
         assert!(
             s(&m, k) == s(t, k),
@@ -637,8 +661,11 @@ pub fn setup(id: &str, facts: Vec<Fact>) -> Setup {
     Setup::new(setup_id(id), facts).expect("a setup")
 }
 
-/// The base facts of a Judge B setup, as written.
+/// The unedited facts of a Judge B setup or the old live lab.
 pub fn base_facts(id: &str) -> Vec<Fact> {
+    if id == LS_OLD {
+        return live_setup(id, &reviewed_products()).facts().to_vec();
+    }
     setup_facts(
         setup_table(&judge_b_doc(), id),
         &judge_b_products(),
@@ -1801,6 +1828,90 @@ pub fn live(sensor: SensorId) -> FactSource {
     Scan::begin(setup_id(REGTEST)).source(sensor)
 }
 
+/// Section 5.4: what a lab scan could observe, with the production catalog
+/// alone. Neither xz nor Coldcard has a local product row here.
+pub fn live_shaped() -> [(&'static str, Setup, Products); 3] {
+    let products = reviewed_products();
+    [LS_REGTEST, LS_OLD, LS_SHARED].map(|id| (id, live_setup(id, &products), products.clone()))
+}
+
+fn live_setup(id: &str, products: &Products) -> Setup {
+    let manifest = match id {
+        LS_REGTEST => include_str!("../../../../fixtures/lab-recorded/manifest.toml"),
+        LS_OLD | LS_SHARED => include_str!("../../../../fixtures/lab-old-recorded/manifest.toml"),
+        _ => panic!("unknown live-shaped setup"),
+    };
+    let lab = recorded_manifest(manifest);
+    let services = lab["service"].as_array().expect("lab service list");
+    // The five targets lab/up.sh reads. Check the whole list before treating
+    // any other catalog service as absent.
+    let targets = [
+        ("bitcoin-core", "bitcoind", 18443, SensorId::BitcoindRpc),
+        ("core-lightning", "cln", 3010, SensorId::ClnRest),
+        ("lnd", "lnd", 8080, SensorId::LndRest),
+        ("nutshell", "nutshell", 3338, SensorId::Nut06),
+        ("strfry", "strfry", 7777, SensorId::Nip11),
+    ];
+    assert_eq!(services.len(), targets.len(), "{id}: lab inventory");
+    let scan = Scan::begin(setup_id(id));
+    let mut facts = Vec::new();
+    for (name, host, port, sensor) in targets {
+        let row = services
+            .iter()
+            .map(|row| row.as_table().expect("lab service row"))
+            .find(|r| s(r, "id") == name)
+            .unwrap_or_else(|| panic!("{id}: missing {name}"));
+        let runs_as = RunsAs::Endpoint {
+            host: OutsideText::new(host),
+            port,
+        };
+        if id == LS_SHARED && name == "lnd" {
+            // The endpoint answered without identifying itself. Neither
+            // candidate owns the reply, and LND has no instance at all.
+            facts.push(fact(
+                Subject::Host,
+                Claim::Unrecognized {
+                    runs_as,
+                    candidates: vec![cid("alby-hub"), cid("lnd")],
+                    version_label: None,
+                    source_label: None,
+                },
+                scan.source(SensorId::EndpointProbe),
+            ));
+            continue;
+        }
+        facts.push(fact(
+            svc(name),
+            Claim::Service {
+                state: Observed::Seen(ServiceState::Running),
+                version: Observed::Seen(v(s(row, "version"))),
+                runs_as,
+                method: Method::ServiceReply,
+            },
+            scan.source(sensor),
+        ));
+    }
+    facts.push(fact(
+        svc("bitcoin-core"),
+        Claim::Chain(Observed::Seen(Chain::Regtest)),
+        scan.source(SensorId::BitcoindRpc),
+    ));
+    for p in products.iter() {
+        let name = p.id.as_str();
+        if p.kind == ProductKind::Service && !targets.iter().any(|t| t.0 == name) {
+            // LabManifest, Recorded becomes C1's absence sensor id and its own row, K15.
+            // On the shared port the candidate defeats Alby Hub's stand-in.
+            facts.push(fact(
+                svc(name),
+                not_found(name, RECORDED_ABSENT, Method::ServiceReply),
+                lab_src(id),
+            ));
+        }
+    }
+    // The test mixes live replies with recorded stand-ins.
+    Setup::new(scan.setup().clone(), facts).expect("a live-shaped setup")
+}
+
 /// The 45 variants of section 4.6, and the uncounted test setups G2b and LB,
 /// built once per test binary.
 pub fn variants() -> Vec<Variant> {
@@ -2427,7 +2538,9 @@ pub fn pins(ids: &[&'static str], result: &'static str) -> Vec<VerdictPin> {
 pub struct CondVariant {
     pub name: &'static str,
     pub form: &'static str,
-    /// The base: the setup id and the pairs every unpinned pair must equal.
+    /// The id on this setup's recorded facts. CV16b has its own id.
+    pub id: &'static str,
+    /// The setup every unpinned pair must equal.
     pub base: &'static str,
     pub facts: Vec<Fact>,
     pub products: Products,
@@ -2440,7 +2553,7 @@ pub struct CondVariant {
 
 impl CondVariant {
     pub fn setup(&self) -> Setup {
-        setup(self.base, self.facts.clone())
+        setup(self.id, self.facts.clone())
     }
     pub fn records(&self) -> Vec<Record> {
         self.records.clone().unwrap_or_else(corpus)
@@ -2478,7 +2591,17 @@ pub fn check_pins(v: &CondVariant) -> Vec<String> {
 /// pair per record of the variant, each id once (Astra L3 r1: a dropped
 /// unpinned pair escaped the loop below).
 pub fn check_pins_on(v: &CondVariant, produced: &[PairVerdict]) -> Vec<String> {
-    let base = expected_verdicts(v.base);
+    let base = if v.base == LS_OLD {
+        // Both live deltas must leave all three labels of every other pair
+        // unchanged from ls-old. Its exact verdicts have a separate hand-written key.
+        let products = reviewed_products();
+        verdicts(&live_setup(LS_OLD, &products), &products, &corpus())
+            .iter()
+            .map(|p| (p.advisory().as_str().to_owned(), labels_of(p)))
+            .collect()
+    } else {
+        expected_verdicts(v.base)
+    };
     let mut out = Vec::new();
     let ids: BTreeSet<&str> = produced.iter().map(|p| p.advisory().as_str()).collect();
     let records = v.records().len();
@@ -2545,6 +2668,7 @@ fn cond_variant(
     CondVariant {
         name,
         form,
+        id: base,
         base,
         facts,
         products: judge_b_products(),
@@ -2565,6 +2689,7 @@ fn from_variant(
     CondVariant {
         name,
         form,
+        id: base_id(v.base),
         base: base_id(v.base),
         facts: v.facts,
         products: v.products,
@@ -2647,16 +2772,15 @@ pub fn exposure(
     )
 }
 
-/// The condition variants of design M8a section 5.4 (Revision 17): 38 of the
-/// design's 40. CV16 and CV16b sit on the live-shaped setups, which the split
-/// rule moves to M8a2 with them. Built once per test binary.
+/// The 40 condition variants of design M8a section 5.4 (Revision 17),
+/// built once per test binary.
 pub fn condition_variants() -> Vec<CondVariant> {
     static VARIANTS: OnceLock<Vec<CondVariant>> = OnceLock::new();
     VARIANTS.get_or_init(build_condition_variants).clone()
 }
 
 /// The variant names (without forms) counted here.
-pub const CONDITION_VARIANTS: usize = 38;
+pub const CONDITION_VARIANTS: usize = 40;
 
 #[allow(clippy::too_many_lines)]
 fn build_condition_variants() -> Vec<CondVariant> {
@@ -3009,6 +3133,29 @@ fn build_condition_variants() -> Vec<CondVariant> {
             f.push(setting(svc("tapd"), INTERCEPTOR_KEY, "true", old()));
         },
     ));
+    let live_products = reviewed_products();
+    let live_variant = |name, id| CondVariant {
+        name,
+        form: "",
+        id,
+        base: LS_OLD,
+        facts: live_setup(id, &live_products).facts().to_vec(),
+        products: live_products.clone(),
+        records: None,
+        renamed: Vec::new(),
+        pins: pins(&LND_ALL, POSSIBLY),
+    };
+    let mut silent = live_variant("CV16 ls-old-lnd-silent", LS_OLD);
+    edit_state(&mut silent.facts, "lnd", |x| {
+        with_version(
+            &with_state(x, unknown(FactUnknown::NoReply)),
+            unknown(FactUnknown::NoReply),
+        )
+    });
+    out.push(silent);
+    let mut shared = live_variant("CV16b ls-old-shared-port", LS_SHARED);
+    shared.pins.push(pin(ALBY, POSSIBLY));
+    out.push(shared);
     out.push(cond_variant(
         "CV17 no-chain-fact",
         "",
@@ -3235,6 +3382,52 @@ pub fn cln_image_only() -> Vec<Fact> {
         )
     });
     facts
+}
+
+/// The two Judge B bases and the two live labs. The shared port is already
+/// a condition variant (CV16b), so each judge sees that setup once.
+pub fn bases() -> impl Iterator<Item = (&'static str, Setup, Products)> {
+    let products = judge_b_products();
+    [OLD, REGTEST]
+        .into_iter()
+        .map(move |id| (id, setup(id, base_facts(id)), products.clone()))
+        .chain(
+            live_shaped()
+                .into_iter()
+                .filter(|(id, ..)| *id != LS_SHARED),
+        )
+}
+
+/// The four bases, every condition variant form and `cln-image-only`.
+pub fn curation_setups() -> Vec<(String, Setup, Products)> {
+    let mut out: Vec<_> = bases()
+        .map(|(id, s, products)| (id.to_string(), s, products))
+        .collect();
+    for v in condition_variants() {
+        let s = v.setup();
+        // CV12 and CV13 change only the advisory. This judge supplies its
+        // own original and copy, so those two runs are exactly the OLD run.
+        // Prove the inputs still match before sharing it.
+        if matches!(v.short(), "CV12" | "CV13") {
+            let (_, old, products) = out.iter().find(|(name, ..)| name == OLD).unwrap();
+            assert!(
+                s.id() == old.id()
+                    && v.products.iter().eq(products.iter())
+                    && serde_json::to_vec(s.facts()).unwrap()
+                        == serde_json::to_vec(old.facts()).unwrap(),
+                "{}: curation inputs differ from {OLD}",
+                v.short()
+            );
+        } else {
+            out.push((v.title(), s, v.products));
+        }
+    }
+    out.push((
+        "cln-image-only".to_string(),
+        setup(REGTEST, cln_image_only()),
+        judge_b_products(),
+    ));
+    out
 }
 
 /// Every advisory id, in corpus order.

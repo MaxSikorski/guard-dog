@@ -737,7 +737,7 @@ fn the_verdict_copy_equals_match_pair() {
         for r in &records {
             let real = PairOut::of(&match_pair(&s, &products, r));
             let ours = copy.match_pair(&s, &products, r);
-            assert_eq!(ours, real, "{name} x {}", id_of(r));
+            assert!(ours == real, "{name} x {}: verdicts differ", id_of(r));
             pairs += 1;
         }
     }

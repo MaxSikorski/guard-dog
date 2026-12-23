@@ -1,9 +1,9 @@
 //! Phase 2.1, PR 7 (R7): Judge B's version subresults, the variant setups, and
 //! the judges that blur, drop and lose facts (design R7, section 4.6).
 //!
-//! The setups are built only from the `[[setup]]` tables of
-//! `fixtures/expected-matches.toml` (`tests/common`); the `[[expect]]` rows are
-//! read only to grade.
+//! Judge B's setups come from the `[[setup]]` tables of
+//! `fixtures/expected-matches.toml` and live-shaped setups from the lab
+//! manifests (`tests/common`). The `[[expect]]` rows are read only to grade.
 
 #![allow(
     clippy::unwrap_used,
@@ -253,8 +253,8 @@ impl Judged {
     }
 }
 
-/// Both base setups, the 45 variants and the uncounted test setups, each in its
-/// setup's canonical fact order (so indices are `FactRef` indices).
+/// Both bases, the 45 variants, G2b, LB and the three live-shaped setups,
+/// each in canonical fact order (so indices are `FactRef` indices).
 fn judged() -> Vec<Judged> {
     let products = judge_b_products();
     let records = corpus();
@@ -276,6 +276,22 @@ fn judged() -> Vec<Judged> {
             records: v.records(),
             products: v.products,
         });
+    }
+    for (id, live, products) in live_shaped() {
+        out.push(Judged {
+            name: id.to_string(),
+            id,
+            facts: live.facts().to_vec(),
+            products,
+            records: records.clone(),
+        });
+    }
+    for id in [LS_REGTEST, LS_OLD, LS_SHARED] {
+        assert_eq!(
+            out.iter().filter(|j| j.id == id).count(),
+            1,
+            "{id}: expected exactly one live-shaped setup in the version judges"
+        );
     }
     out
 }
@@ -454,7 +470,7 @@ fn random_run(seed: Option<u64>) {
         let (index, base) = &open[which];
         let j = &judged[*index];
         let facts = random_loss(&j.facts, &picks);
-        cases.borrow_mut().insert(format!("{which}:{picks:?}"));
+        cases.borrow_mut().insert((j.name.as_str(), picks));
         let s = j.setup(facts);
         let mut moved = false;
         for r in &j.records {
@@ -477,6 +493,14 @@ fn random_run(seed: Option<u64>) {
     });
     if let Err(e) = result {
         panic!("seed {:?}: {e}", seed.unwrap_or(0x0000_0000_2026_1117));
+    }
+    if seed.is_none() {
+        for id in [LS_REGTEST, LS_OLD, LS_SHARED] {
+            assert!(
+                cases.borrow().iter().any(|(name, _)| *name == id),
+                "{id}: the fixed seed missed this live-shaped setup"
+            );
+        }
     }
     assert!(
         cases.borrow().len() > 900,
