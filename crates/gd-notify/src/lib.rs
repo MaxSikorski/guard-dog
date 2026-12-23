@@ -15,6 +15,13 @@
 //! returns `NotifyError::UnsupportedPlatform`. No key and no message text ever reaches
 //! a log or `Debug` output.
 //!
+//! # Content check
+//!
+//! Before wrapping anything, [`send_alerts`] checks the final text of every
+//! planned message, including the summary. If [`content::check`] finds a
+//! sensitive value, the whole run is refused. The error names only its shape.
+//! See [`content`] for the limits of the check.
+//!
 //! # Logging
 //!
 //! Builds that link `gd-notify` cap the `log` crate at INFO at compile time.
@@ -125,6 +132,19 @@ pub mod test_support {
         crate::keyfile::load_or_create_with(state_dir, entropy)
     }
 
+    /// Plans and checks a run without wrapping or sending it.
+    pub fn planned_messages(
+        alerts: &[crate::alert::Alert],
+        chains: &[crate::alert::Chain],
+    ) -> Result<Vec<String>, NotifyError> {
+        crate::planned_messages(alerts, chains)
+    }
+
+    /// Checks final message text without handing it to the sender.
+    pub fn checked_messages(messages: Vec<String>) -> Result<Vec<String>, NotifyError> {
+        crate::checked_messages(messages)
+    }
+
     /// Sends with a fixture key and caller-supplied time and randomness.
     pub fn send_alerts_with(
         relay: &crate::relay::RelayUrl,
@@ -179,12 +199,15 @@ pub(crate) const NOTHING_ELIGIBLE: &str = "none of the alerts is about regtest o
 /// Uses the key store's sender key, a recipient from [`Recipient::from_npub`],
 /// the OS random generator and the system clock.
 ///
-/// Only the chain refusals happen before touching the network: it refuses
+/// Chain and content refusals happen before connecting. It refuses
 /// unless [`notify_allowed`] says the node's chains are regtest or signet only.
 /// An alert about any other chain (or one the node did not report) is dropped
 /// and never sent. When other alerts are sent, the summary counts the dropped
 /// ones. When alerts were given but none is eligible, nothing is sent and it
 /// returns `NotifyError::Refused`. An empty list returns an empty result.
+///
+/// If any planned message fails [`content::check`], the whole run is refused
+/// before reading the clock, drawing randomness or wrapping any message.
 ///
 /// The inbox refusals come after connecting: before sending anything it asks
 /// the relay for the recipient's kind-10050 inbox list and sends only if the
@@ -208,15 +231,11 @@ pub fn send_alerts(
     )
 }
 
-pub(crate) fn send_alerts_with(
-    relay: &RelayUrl,
-    sender: &Keys,
-    recipient: &[u8; 32],
+/// Apply the chain and delivery policies, then check the complete plan.
+pub(crate) fn planned_messages(
     alerts: &[Alert],
     chains: &[Chain],
-    clock: &dyn Clock,
-    entropy: &mut dyn Entropy,
-) -> Result<Vec<PublishOutcome>, NotifyError> {
+) -> Result<Vec<String>, NotifyError> {
     if !notify_allowed(chains) {
         return Err(NotifyError::Refused(
             "notifications are only sent when the node is on regtest or signet",
@@ -237,8 +256,30 @@ pub(crate) fn send_alerts_with(
         };
     }
     let allowed: Vec<Alert> = allowed.into_iter().cloned().collect();
+    checked_messages(plan_dms_noting(&allowed, dropped.len()))
+}
+
+/// Check every final message before wrapping any of them. Future message
+/// forms, including minimal alerts and digests, must pass through here too.
+pub(crate) fn checked_messages(messages: Vec<String>) -> Result<Vec<String>, NotifyError> {
+    for message in &messages {
+        content::check(message).map_err(|shape| NotifyError::Refused(shape.refusal()))?;
+    }
+    Ok(messages)
+}
+
+pub(crate) fn send_alerts_with(
+    relay: &RelayUrl,
+    sender: &Keys,
+    recipient: &[u8; 32],
+    alerts: &[Alert],
+    chains: &[Chain],
+    clock: &dyn Clock,
+    entropy: &mut dyn Entropy,
+) -> Result<Vec<PublishOutcome>, NotifyError> {
+    let messages = planned_messages(alerts, chains)?;
     let mut wraps = Vec::new();
-    for message in plan_dms_noting(&allowed, dropped.len()) {
+    for message in messages {
         wraps.push(event::gift_wrap_dm(
             sender, recipient, &message, clock, entropy,
         )?);

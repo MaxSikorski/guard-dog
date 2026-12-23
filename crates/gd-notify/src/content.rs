@@ -1,13 +1,17 @@
 //! Check alert text for details that should stay on the user's machine.
 //!
-//! The check recognizes shapes as programs print them. Deliberate
-//! disguises and seed phrases can get through. A four-part numeric
-//! version that looks like an IPv4 address is refused in every range. The
-//! words "port 8080" pass, while "host:8080" and ":8080" are refused.
-//! Short relative paths with fewer than three inner slashes can pass, as
-//! can paths with only backslashes and no drive letter.
+//! # Known limits
 //!
-//! This module does not yet guard the send path.
+//! The check recognizes details of the user's setup as programs print them.
+//! It assumes outside authors do not know those details. Deliberate disguises
+//! and seed phrases can get through. A four-part numeric version that looks like an
+//! IPv4 address is refused, even when it really is a version. The words
+//! "port 8080" in a reviewed playbook pass, while `host:8080` and `:8080`
+//! are refused. Relative paths with fewer than three inner slashes can pass,
+//! as can paths with only backslashes and no drive letter (`data\chain\x`).
+//!
+//! Every fixed question from `gd-advisories` is checked when sent. Tests
+//! cover only the one such question that `gd-scan` produces today.
 
 use std::net::Ipv6Addr;
 
