@@ -9,8 +9,9 @@
 //! is the one entry point the scanner uses, the conditions of Guard Dog's own
 //! advisories are read in three values ([`evaluate_conditions`]), and the
 //! verdict says affected, possibly affected or not affected, per subject and
-//! for the pair ([`match_pair`], [`verdicts`]); no public function accepts an
-//! outcome.
+//! for the pair ([`match_pair`], [`verdicts`]). [`severity()`] reads the vendor's
+//! rating from a reviewed advisory. [`findings`] attaches delivery and fix
+//! advice to each subject at risk. No public function accepts an outcome.
 //!
 //! Outcomes are read-only: nothing outside this crate can build one, edit one,
 //! or call the folds that make one.
@@ -134,6 +135,41 @@
 //! ```
 //!
 //! ```compile_fail
+//! // A caller can't make a severity call.
+//! let s = gd_advisories::SeverityCall { level: gd_advisories::SeverityLevel::Low, stated: true };
+//! ```
+//!
+//! ```compile_fail
+//! // A caller can't lower the level.
+//! fn edit(mut s: gd_advisories::SeverityCall) { s.level = gd_advisories::SeverityLevel::Low; }
+//! ```
+//!
+//! ```compile_fail
+//! // A caller can't mark a rating as stated.
+//! fn edit(mut s: gd_advisories::SeverityCall) { s.stated = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // The sendable advisory id cannot be replaced with a local id.
+//! fn edit(mut f: gd_advisories::Finding) { f.shown_advisory = f.advisory().cloned(); }
+//! ```
+//!
+//! ```compile_fail
+//! // The caller cannot suppress findings by editing the report.
+//! fn edit(mut r: gd_advisories::MatchReport) { r.findings.clear(); }
+//! ```
+//!
+//! ```compile_fail
+//! // Only the matcher decides whether to honour a withdrawal.
+//! fn edit(mut w: gd_advisories::Withdrawal) { w.honoured = true; }
+//! ```
+//!
+//! ```compile_fail
+//! // A caller cannot change the provenance of a refusal.
+//! fn edit(mut r: gd_advisories::RefusedRecord) { r.source = gd_advisories::Source::GuardDogCorpus; }
+//! ```
+//!
+//! ```compile_fail
 //! // A borrowed scan is not a scan.
 //! let id = gd_core::SetupId::parse("lab-regtest").unwrap();
 //! let scan = gd_core::Scan::begin(id);
@@ -142,18 +178,21 @@
 
 mod condition;
 pub mod corpus;
+mod finding;
 mod matcher;
 mod osv;
 mod package;
 mod pins;
 mod range;
 mod scope;
+mod severity;
 mod version;
 
 pub use condition::{
     CONDITION_NAMES, ConditionCall, ConditionName, ConditionReport, ConditionScope, SUBJECTS,
     SubjectRow, condition_setting, evaluate_conditions, setting_key,
 };
+pub use finding::{Delivery, Finding, MatchReport, RefusedRecord, Withdrawal, findings};
 pub use matcher::{
     Combined, HISTORY_BOUND, HistoryGate, PairVerdict, SubjectVerdict, Verdict, WITHHELD_BY_VENDOR,
     history_gate, match_pair, verdicts, withheld,
@@ -174,6 +213,7 @@ pub use scope::{
     display_shaped, fix_for_subject, may_clear, pair_version, presence, rc_evidence,
     version_answers,
 };
+pub use severity::{SeverityCall, SeverityLevel, severity};
 pub use version::{
     BitcoinCore, Calver, Candidate, Channel, ChannelScheme, ChannelVersion, ClnVersion, Commit,
     CoreVersion, Described, GitDescribe, GoTag, Pep440, Pep440Version, RcEvidence, SemVer,

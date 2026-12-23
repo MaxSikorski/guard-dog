@@ -913,7 +913,11 @@ fn stage_cases() -> Vec<Case> {
             "fix_advice_uses_the_evaluators_reader: an unknown answer's named fixes",
             |r| {
                 let json = r#"{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{"package":{"ecosystem":"Go","name":"github.com/lightningnetwork/lnd"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v0.20.0-beta"}]}]}]}"#;
-                let rec = Record::parse(json.as_bytes()).unwrap();
+                let rec = Record::__test_only_parse_as_new_corpus_record(
+                    json.as_bytes(),
+                    NewRecord::default(),
+                )
+                .unwrap();
                 let products = Products::reviewed().unwrap();
                 let s = unit(vec![]);
                 let ctx = Ctx::new(&s, &products, &rec);
@@ -1174,11 +1178,9 @@ fn stage_cases() -> Vec<Case> {
         ),
         kill(
             Mutant::F3,
-            "fix_is_never_verified_on_an_uncertain_record: External CVE-2024-52911, schema_version null",
+            "fix_is_never_verified_on_an_uncertain_record: corpus CVE-2024-52911, schema_version null",
             |r| {
-                let copy = parsed(&external_copy(C52911, |j| {
-                    j["schema_version"] = Value::Null
-                }));
+                let copy = parsed(&corpus_copy(C52911, |j| j["schema_version"] = Value::Null));
                 advice_text(&r.fix(
                     &base_setup(OLD),
                     &judge_b_products(),

@@ -2335,6 +2335,9 @@ impl Pipe {
         record: &Record,
         subject: &AnswerSubject,
     ) -> Advice {
+        if !fix::may_offer_fix(record) {
+            return Advice::Other(FixAdvice::NoneNamed);
+        }
         let all = self.answers(setup, products, record);
         let answers: Vec<&EntryAnswer> = all
             .iter()
@@ -2393,13 +2396,11 @@ impl Pipe {
         } else {
             floored
         };
-        let owners = [&product.id];
-        let wrap = |texts: &[String]| -> Vec<FixVersion> {
-            texts
-                .iter()
-                .map(|t| fix::sendable_fix(record, products, &owners, scheme, t))
-                .collect()
-        };
+        let instance = scope_instance(subject);
+        let candidates: Vec<_> = candidates
+            .iter()
+            .filter_map(|text| fix::display_fix(product, text).map(|v| (text, v)))
+            .collect();
         if candidates.is_empty() {
             let hits: Vec<(&AffectedEntry, Place, &str)> = answers
                 .iter()
@@ -2411,13 +2412,16 @@ impl Pipe {
                     _ => None,
                 })
                 .collect();
-            return match in_scheme!(scheme, rc, smallest_last_affected(&hits)).flatten() {
-                Some(text) => Advice::Other(FixAdvice::LastAffected(fix::sendable_fix(
-                    record, products, &owners, scheme, &text,
-                ))),
-                None => Advice::Other(FixAdvice::NoneNamed),
-            };
+            let last = in_scheme!(scheme, rc, smallest_last_affected(&hits))
+                .flatten()
+                .and_then(|text| fix::display_fix(product, &text));
+            return Advice::Other(last.map_or(FixAdvice::NoneNamed, FixAdvice::LastAffected));
         }
+        let unverified = || {
+            Advice::Other(FixAdvice::NoneVerified(
+                candidates.iter().map(|(_, v)| v.clone()).collect(),
+            ))
+        };
         let through_component = answers.iter().any(|a| {
             matches!(
                 a.outcome,
@@ -2425,7 +2429,7 @@ impl Pipe {
             )
         });
         if through_component || !filtered {
-            return Advice::Other(FixAdvice::NoneVerified(wrap(&candidates)));
+            return unverified();
         }
         let mut checked: Vec<usize> = advisory
             .affected
@@ -2439,8 +2443,7 @@ impl Pipe {
         }
         checked.sort_unstable();
         checked.dedup();
-        let instance = scope_instance(subject);
-        for text in &candidates {
+        for (text, version) in &candidates {
             let verified = checked.iter().all(|&e| {
                 let Some(entry) = advisory.affected.get(e) else {
                     return false;
@@ -2453,13 +2456,16 @@ impl Pipe {
                         == Some(VersionEvidence::OutOfRange)
             });
             if verified {
-                if !self.is(Mutant::F3) && self.record_uncertain(record, products) {
-                    return Advice::Other(FixAdvice::NoneVerified(wrap(&candidates)));
+                if !self.is(Mutant::F3)
+                    && (self.record_uncertain(record, products)
+                        || required_condition_damaged(record))
+                {
+                    return unverified();
                 }
-                return Advice::FixedIn(fix::sendable_fix(record, products, &owners, scheme, text));
+                return Advice::FixedIn(version.clone());
             }
         }
-        Advice::Other(FixAdvice::NoneVerified(wrap(&candidates)))
+        unverified()
     }
 
     /// `entry_fix`, with R34: an unknown answer's named fixes read with the
@@ -2473,6 +2479,9 @@ impl Pipe {
         reported: Option<&PlainVersion>,
         rc: RcEvidence,
     ) -> EntryFix {
+        if !fix::may_offer_fix(ctx.record) {
+            return EntryFix::NoneNamed;
+        }
         let channel = product
             .and_then(|id| ctx.products.get(id))
             .and_then(|p| match p.scheme {
@@ -2500,24 +2509,14 @@ impl Pipe {
                 }
             }
         }
-        let owners: Vec<&CatalogId> = match &entry.package.key {
-            Ok(key) => ctx
-                .products
-                .for_package(key)
-                .into_iter()
-                .map(|q| &q.id)
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+        let named: Vec<_> = named
+            .iter()
+            .filter_map(|t| fix::display_fix(p, t))
+            .collect();
         if named.is_empty() {
             EntryFix::NoneNamed
         } else {
-            EntryFix::NamedFixes(
-                named
-                    .iter()
-                    .map(|t| fix::sendable_fix(ctx.record, ctx.products, &owners, &p.scheme, t))
-                    .collect(),
-            )
+            EntryFix::NamedFixes(named)
         }
     }
 }

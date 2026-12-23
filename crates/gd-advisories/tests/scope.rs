@@ -2147,28 +2147,40 @@ fn error_types_have_no_derived_debug() {
 #[test]
 fn fix_versions_are_release_shaped() {
     let p = products();
-    let btcpay = |fixed: &str| {
-        external_copy(BTCPAY, |j| {
-            j["affected"][0]["ranges"][0]["events"][1] = json!({"fixed": fixed})
-        })
-        .parsed()
-        .unwrap()
-        .clone()
+    // Give the same closing event a test-local reviewed row so every
+    // display check still runs even though external advice is withheld.
+    let btcpay = |closing: Value| {
+        let mut j = corpus_json(BTCPAY);
+        j["affected"][0]["ranges"][0]["events"][1] = closing;
+        let external = Record::parse(j.to_string().as_bytes()).unwrap();
+        j["id"] = json!("x_test-btcpay-shape");
+        let reviewed = Record::__test_only_parse_as_new_corpus_record(
+            j.to_string().as_bytes(),
+            NewRecord::default(),
+        )
+        .unwrap();
+        (external, reviewed)
     };
     let mut f = all_absent_but(&["btcpay-server"]);
     f.push(run("btcpay-server", "2.4.6"));
     let s = unit(f);
-    let marked = btcpay("2.4.7-review-marker");
+    let advice = |r: &Record| fix_for_subject(&s, &p, r, &i_("btcpay-server"));
+    let (marked, reviewed) = btcpay(json!({"fixed":"2.4.7-review-marker"}));
+    let (clean, release_row) = btcpay(json!({"fixed":"2.4.7"}));
+    let (last, last_row) = btcpay(json!({"last_affected":"2.4.7-review-marker"}));
+    for external in [&marked, &clean, &last] {
+        assert_eq!(advice(external), FixAdvice::NoneNamed);
+    }
     assert_eq!(
-        fixed_text(&fix_for_subject(&s, &p, &marked, &i_("btcpay-server"))),
+        fixed_text(&advice(&reviewed)),
         Some(FixVersion::SeeAdvisory)
     );
-    let clean = btcpay("2.4.7");
+    assert_eq!(fixed_text(&advice(&release_row)), Some(release("2.4.7")));
     assert_eq!(
-        fixed_text(&fix_for_subject(&s, &p, &clean, &i_("btcpay-server"))),
-        Some(release("2.4.7"))
+        advice(&last_row),
+        FixAdvice::LastAffected(FixVersion::SeeAdvisory)
     );
-    // The unknown-answer shape: an unknown version names the fixes, all SeeAdvisory.
+    // An unknown installed version can still name reviewed candidates.
     let mut f = all_absent_but(&["btcpay-server"]);
     f.push(ff(
         svc("btcpay-server"),
@@ -2179,33 +2191,25 @@ fn fix_versions_are_release_shaped() {
             Method::UserEntered,
         ),
     ));
-    let a = version_answers(&unit(f), &p, &marked);
+    let unknown = unit(f);
+    let a = version_answers(&unknown, &p, &marked);
+    assert_eq!(a[0].fix(), &EntryFix::NoneNamed);
+    let b = version_answers(&unknown, &p, &reviewed);
     assert_eq!(
-        a[0].fix(),
+        b[0].fix(),
         &EntryFix::NamedFixes(vec![FixVersion::SeeAdvisory])
     );
-    // A last_affected copy.
-    let la = external_copy(BTCPAY, |j| {
-        j["affected"][0]["ranges"][0]["events"][1] = json!({"last_affected": "2.4.7-review-marker"})
-    });
-    assert_eq!(
-        fix_for_subject(&s, &p, la.parsed().unwrap(), &i_("btcpay-server")),
-        FixAdvice::LastAffected(FixVersion::SeeAdvisory)
-    );
     for text in [
-        format!(
-            "{:?}",
-            fix_for_subject(&s, &p, &marked, &i_("btcpay-server"))
-        ),
+        format!("{:?}", advice(&marked)),
+        format!("{:?}", advice(&reviewed)),
         format!("{a:?}"),
+        format!("{b:?}"),
     ] {
-        assert!(!text.contains("review-marker"), "{text}");
+        assert!(!text.contains("review-marker"));
     }
 }
 
-/// The reviewed-text half of the one wrap (PR #65 round 1, Opus L2): a
-/// display-shaped `External` boundary that no reviewed record names for the
-/// product is never shown, even when it verifies; a reviewed one is.
+/// Even a boundary identical to a reviewed release needs a corpus source.
 #[test]
 fn external_fix_text_is_reviewed() {
     let p = products();
@@ -2218,26 +2222,24 @@ fn external_fix_text_is_reviewed() {
         })
     };
     // A documentation address (RFC 5737) is a well-formed PEP 440 release.
-    let unreviewed = pysec("192.0.2.42");
-    let rec = unreviewed.parsed().unwrap();
+    for text in ["192.0.2.42", "0.18.0"] {
+        let external = pysec(text);
+        let rec = external.parsed().unwrap();
+        assert_eq!(
+            fix_for_subject(&s, &p, rec, &i_("nutshell")),
+            FixAdvice::NoneNamed
+        );
+        let a = version_answers(&s, &p, rec);
+        assert_eq!(a[0].fix(), &EntryFix::NoneNamed);
+        assert!(!format!("{a:?}").contains(text));
+    }
+    let rec = record(PYSEC);
     assert_eq!(
-        fixed_text(&fix_for_subject(&s, &p, rec, &i_("nutshell"))),
-        Some(FixVersion::SeeAdvisory)
-    );
-    let a = version_answers(&s, &p, rec);
-    assert_eq!(
-        a[0].fix(),
-        &EntryFix::NextFixedBoundary(FixVersion::SeeAdvisory)
-    );
-    assert!(!format!("{a:?}").contains("192.0.2.42"));
-    let reviewed = pysec("0.18.0");
-    let rec = reviewed.parsed().unwrap();
-    assert_eq!(
-        fixed_text(&fix_for_subject(&s, &p, rec, &i_("nutshell"))),
+        fixed_text(&fix_for_subject(&s, &p, &rec, &i_("nutshell"))),
         Some(release("0.18.0"))
     );
     assert_eq!(
-        version_answers(&s, &p, rec)[0].fix(),
+        version_answers(&s, &p, &rec)[0].fix(),
         &EntryFix::NextFixedBoundary(release("0.18.0"))
     );
 }
@@ -2376,7 +2378,7 @@ fn fix_advice_checks_every_entry() {
     .unwrap();
     assert_eq!(
         fix_for_subject(&g3, &p, &two, &i_("lightning-terminal")),
-        FixAdvice::NoneVerified(vec![release("0.15.0-alpha")])
+        FixAdvice::NoneNamed
     );
 }
 
@@ -2389,28 +2391,28 @@ fn fix_is_never_verified_on_an_uncertain_record() {
         fixed_text(&fix_for_subject(&s, &p, &record(C52911), &core)),
         Some(release("29.0"))
     );
-    let uncertain = [
+    for intake in [
         external_copy(C52911, |j| j["schema_version"] = Value::Null),
         external_copy(C52911, |j| j["schema_version"] = json!(1)),
         external_copy(C52911, |j| j["database_specific"] = Value::Null),
-        corpus_copy(C52911, |j| {
-            j.as_object_mut().unwrap().remove("database_specific");
-        }),
-    ];
-    for intake in &uncertain {
+        external_copy(C62861, |j| j["schema_version"] = Value::Null),
+    ] {
         let rec = intake.parsed().unwrap();
-        assert_eq!(
-            fix_for_subject(&s, &p, rec, &core),
-            FixAdvice::NoneVerified(vec![release("29.0")])
-        );
+        assert!(rec.__test_only_uncertain(&p));
+        assert_eq!(fix_for_subject(&s, &p, rec, &core), FixAdvice::NoneNamed);
         let a = version_answers(&s, &p, rec);
-        assert_eq!(a[0].fix(), &EntryFix::NextFixedBoundary(release("29.0")));
+        assert_eq!(a[0].fix(), &EntryFix::NoneNamed);
     }
-    let rec = external_copy(C62861, |j| j["schema_version"] = Value::Null);
+    let missing = corpus_copy(C52911, |j| {
+        j.as_object_mut().unwrap().remove("database_specific");
+    });
+    let rec = missing.parsed().unwrap();
     assert_eq!(
-        fix_for_subject(&s, &p, rec.parsed().unwrap(), &core),
-        FixAdvice::NoneVerified(vec![release("28.3"), release("29.2")])
+        fix_for_subject(&s, &p, rec, &core),
+        FixAdvice::NoneVerified(vec![release("29.0")])
     );
+    let a = version_answers(&s, &p, rec);
+    assert_eq!(a[0].fix(), &EntryFix::NextFixedBoundary(release("29.0")));
 }
 
 #[test]
@@ -2827,6 +2829,9 @@ fn public_fns_take_no_decision() {
         "Finding",
         "MatchReport",
         "Delivery",
+        "Withdrawal",
+        "RefusedRecord",
+        "SeverityLevel",
         "SeverityCall",
         "FixAdvice",
     ];
@@ -2870,6 +2875,13 @@ fn outcome_types_derive_no_constructors() {
         "Verdict",
         "SubjectVerdict",
         "PairVerdict",
+        "Finding",
+        "MatchReport",
+        "Delivery",
+        "Withdrawal",
+        "RefusedRecord",
+        "SeverityLevel",
+        "SeverityCall",
     ];
     for (path, text) in sources() {
         for ty in types {
@@ -2901,13 +2913,11 @@ fn fixed_in_is_built_in_one_place() {
             found.push((path.clone(), name));
         }
     }
-    // The verification step of `fix_for_subject`, and the guard at its one exit.
     assert!(
-        found.iter().all(|(path, name)| path.ends_with("fix.rs")
-            && (name == "fix_for_subject" || name == "uncertain_fix")),
+        matches!(found.as_slice(), [(path, name)]
+            if std::path::Path::new(path).ends_with("scope/fix.rs") && name == "fix_for_subject"),
         "{found:?}"
     );
-    assert!(found.iter().any(|(_, name)| name == "fix_for_subject"));
 }
 
 #[test]

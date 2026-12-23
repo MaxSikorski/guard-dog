@@ -367,6 +367,47 @@ fn hostile_and_oversized_records_are_refused_with_named_errors() {
 }
 
 #[test]
+fn impossible_seconds_are_refused() {
+    for date in ["2026-06-30", "2026-12-31"] {
+        for minute in ["12:34", "23:59"] {
+            for suffix in ["Z", ".123Z", "+00:00", ".123+00:00"] {
+                let good = format!("{date}T{minute}:59{suffix}");
+                let bad = format!("{date}T{minute}:60{suffix}");
+                for field in ["modified", "published", "withdrawn"] {
+                    let mut record = base();
+                    record[field] = json!(good);
+                    let adv = parse_value(&record).unwrap();
+                    let read = match field {
+                        "modified" => &adv.modified,
+                        "published" => adv.published.as_ref().unwrap(),
+                        _ => adv.withdrawn.as_ref().unwrap(),
+                    };
+                    assert_eq!(read.as_str(), good);
+                    assert!(adv.gaps.is_empty());
+
+                    record[field] = json!(bad);
+                    if field == "published" {
+                        let adv = parse_value(&record).unwrap();
+                        assert!(adv.published.is_none(), "{bad}");
+                        assert_eq!(adv.gaps.len(), 1);
+                        let gap = &adv.gaps[0];
+                        assert_eq!(gap.kind, GapKind::UnreadableField);
+                        assert!(gap.at.is_empty() && gap.name.as_ref().map(text) == Some(field));
+                    } else {
+                        assert!(
+                            matches!(parse_value(&record),
+                                Err(gd_advisories::OsvError::BadTimestamp(name)) if name == field
+                            ),
+                            "{field} {bad}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn malformed_records_are_refused_with_named_errors() {
     let with = |key: &str, value: Value| {
         let mut r = base();
@@ -390,11 +431,15 @@ fn malformed_records_are_refused_with_named_errors() {
         "2026-11-17",
         "2026-11-17T00:00:00",
         "2026-11-17T00:00:00+01:00",
+        "0000-11-17T00:00:00Z",
+        "2026-00-17T00:00:00Z",
         "2026-13-17T00:00:00Z",
+        "2026-11-00T00:00:00Z",
         "2026-02-30T00:00:00Z",
         "2026-11-17T24:00:00Z",
         "2026-11-17T00:60:00Z",
         "2026-11-17T00:00:00.Z",
+        "2026-11-17T00:00:00Zx",
     ] {
         assert_eq!(
             refused(&with("modified", json!(bad))),

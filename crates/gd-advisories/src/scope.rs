@@ -30,14 +30,14 @@ use gd_core::{
 use serde_json::{Value, json};
 
 use crate::osv::{
-    Advisory, AffectedEntry, GapKind, OsvError, Range, RangeKind, Refusal, Source,
+    Advisory, AffectedEntry, Event, GapKind, OsvError, Range, RangeKind, Refusal, Source,
     parse_advisory_from,
 };
 use crate::package::{PackageKey, canonical_package};
 use crate::pins::{self, Row};
 use crate::range::{VersionEvidence, evaluate_entry, range_problem};
 use crate::version::{
-    BitcoinCore, Calver, Channel, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence,
+    BitcoinCore, Calver, Channel, ChannelScheme, GitDescribe, GoTag, Pep440, RcEvidence, SemVer,
     VersionScheme, channel_range_problem, evaluate_channel_entry,
 };
 
@@ -959,11 +959,10 @@ impl Record {
     /// reviewed entries under its expected id, with no curation, marked as a
     /// refused file (so it is always uncertain).
     pub(crate) fn reviewed_after_refusal(expected: &str, rows: &[Row]) -> Option<Record> {
-        let affected = pins::reviewed_entry_objects(rows)?;
         let top = json!({
             "id": expected,
             "modified": "1970-01-01T00:00:00Z",
-            "affected": affected,
+            "affected": pins::reviewed_entry_objects(rows)?,
         });
         let advisory =
             parse_advisory_from(top.to_string().as_bytes(), Source::GuardDogCorpus).ok()?;
@@ -1297,6 +1296,12 @@ pub(crate) fn withheld_unreadable(record: &Record) -> bool {
         })
 }
 
+/// Whether the container for the vendor's ratings is unreadable. The severity
+/// reader checks the individual fields, which intake keeps as extension data.
+pub(crate) fn severity_unreadable(record: &Record) -> bool {
+    database_specific_unreadable(record)
+}
+
 /// Binding rule 4 for deliveries (design section 6.2): whether anything Guard
 /// Dog needs from the record could not be read as reviewed: record-wide
 /// uncertainty, unreadable curation, any structural fault in a corpus record's
@@ -1307,6 +1312,17 @@ pub(crate) fn record_damaged(record: &Record, products: &Products) -> bool {
         || curation_unreadable(record)
         || crate::condition::read_condition_shapes(record).damaged
         || withheld_unreadable(record)
+}
+
+// An unreadable exposure note still raises delivery, but only a damaged
+// required condition prevents verifying a fix. Use the reviewed optionality.
+// Catalog drift makes a parsed call unreadable during evaluation. It leaves
+// the advisory intact. The corpus judge checks that every service resolves.
+fn required_condition_damaged(record: &Record) -> bool {
+    crate::condition::read_condition_shapes(record)
+        .items
+        .iter()
+        .any(|item| item.required && item.parsed.is_none())
 }
 
 /// Binding rule 4: whether the record as a whole is uncertain, so no answer
@@ -1333,15 +1349,73 @@ pub(crate) fn record_uncertain(record: &Record, products: &Products) -> bool {
         || external_unread(record, products)
 }
 
-/// For an `External` record: an entry that answers for a catalog product holds
-/// a boundary, range or listed version that product's own evaluator could not
-/// read. Read from the record, never from the installed version, so it does not
-/// depend on which range decided an answer.
+/// Check what the range declares itself, even without a catalog owner or an
+/// implemented product scheme. Only SEMVER supplies its own release order.
+/// Intake already checks Git syntax, unsupported kinds and missing openings.
+fn unread_range(index: usize, range: &Range) -> bool {
+    match range.kind {
+        RangeKind::Semver => return range_problem(&SemVer, index, range).is_some(),
+        RangeKind::Git | RangeKind::Unsupported(_) => return false,
+        RangeKind::Ecosystem => {}
+    }
+
+    // Without an ecosystem order, compare only identical spellings. Never
+    // infer which of two different versions is newer.
+    let mut introduced = BTreeSet::new();
+    let mut fixed = BTreeSet::new();
+    let mut last = BTreeSet::new();
+    let mut limits = BTreeSet::new();
+    for event in &range.events {
+        let (values, raw) = match event {
+            Event::Introduced(v) => (&mut introduced, v),
+            Event::Fixed(v) => (&mut fixed, v),
+            Event::LastAffected(v) => (&mut last, v),
+            Event::Limit(v) => (&mut limits, v),
+            Event::Unrecognised => return true,
+        };
+        // expose_untrusted: compare reserved values and exact ties only.
+        let text = raw.expose_untrusted().trim_ascii();
+        if text.trim().is_empty()
+            || (text == "0" && !matches!(event, Event::Introduced(_)))
+            || (text == "*" && !matches!(event, Event::Limit(_)))
+        {
+            return true;
+        }
+        values.insert(text);
+    }
+    // An opening can coincide with last_affected only as an isolated point.
+    // If the range starts open, at least one closing must precede any points.
+    !introduced.is_disjoint(&fixed)
+        || (introduced.contains("0") && !last.is_empty() && last.is_subset(&introduced))
+        // A limit must allow every affected endpoint. If every limit is
+        // itself affected, even the greatest fails. A '*' always passes.
+        || (!limits.is_empty() && limits.iter().all(|v| introduced.contains(v) || last.contains(v)))
+}
+
+/// Check every outside range before resolving its package, then apply each
+/// owner's evaluator to its ranges and listed versions. A positive answer in
+/// one entry cannot cover up an unreadable sibling and allow a clearance.
 fn external_unread(record: &Record, products: &Products) -> bool {
     if record.source != Source::External {
         return false;
     }
     record.advisory.affected.iter().any(|entry| {
+        // expose_untrusted: a blank listed version names no release in any scheme.
+        if entry
+            .versions
+            .iter()
+            .any(|v| v.expose_untrusted().trim().is_empty())
+        {
+            return true;
+        }
+        if entry
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(i, r)| unread_range(i, r))
+        {
+            return true;
+        }
         let Ok(key) = &entry.package.key else {
             return false;
         };
@@ -1357,8 +1431,8 @@ fn external_unread(record: &Record, products: &Products) -> bool {
 /// it compares anything (the shared reader `range::range_problem`: the range
 /// kind, every boundary, and the range's shape; both halves of the dual check
 /// for a channel product), or a listed version the scheme's `parse` rejects. A
-/// `GIT` range is skipped: the evaluator never reads its events, and its
-/// `NoCommitGraph` never clears.
+/// `GIT` range is skipped here. Intake checks its repository and commit
+/// syntax, and the evaluator's `NoCommitGraph` never clears.
 fn scheme_unread(scheme: &SchemeChoice, entry: &AffectedEntry) -> bool {
     let ranges = |unread: &dyn Fn(usize, &Range) -> bool| {
         entry
@@ -1832,7 +1906,7 @@ pub enum EntryFix {
     LastAffected(FixVersion),
     /// For unknown answers: the entry's fixed boundaries, record order, deduplicated.
     NamedFixes(Vec<FixVersion>),
-    /// Nothing named.
+    /// No candidate offered. External records always give this answer.
     NoneNamed,
 }
 
@@ -1848,7 +1922,9 @@ pub enum FixAdvice {
     NamedFixes(Vec<FixVersion>),
     /// The record names fixes, but none could be verified for this setup.
     NoneVerified(Vec<FixVersion>),
-    /// Nothing named.
+    /// No fix offered here, including for every external record. A finding
+    /// can also withhold a named fix, as
+    /// described by [`Finding::fix`](crate::Finding::fix).
     NoneNamed,
 }
 
@@ -3233,7 +3309,9 @@ mod fix_reader {
     #[test]
     fn fix_advice_uses_the_evaluators_reader() {
         let json = r#"{"id":"x_test-1","modified":"2026-11-17T00:00:00Z","affected":[{"package":{"ecosystem":"Go","name":"github.com/lightningnetwork/lnd"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v0.20.0-beta"}]}]}]}"#;
-        let record = Record::parse(json.as_bytes()).unwrap();
+        let record =
+            Record::__test_only_parse_as_new_corpus_record(json.as_bytes(), NewRecord::default())
+                .unwrap();
         let products = Products::reviewed().unwrap();
         let setup = Setup::new(SetupId::parse("unit").unwrap(), vec![]).unwrap();
         let ctx = Ctx::new(&setup, &products, &record);
@@ -3344,11 +3422,13 @@ mod external_reads {
         let semver =
             json!({"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "30.0.0"}]});
         assert!(external_unread(&with_core_range(semver), &products));
-        // A range the evaluator reads is no damage, and a GIT range is never read.
+        // The evaluator skips Git. Intake still catches a malformed commit.
         let read = ecosystem(json!([{"introduced": "0"}, {"fixed": "30.0"}]));
         assert!(!external_unread(&with_core_range(read), &products));
         let git = json!({"type": "GIT", "repo": "https://github.com/bitcoin/bitcoin", "events": [{"introduced": "0"}, {"fixed": "not-a-commit"}]});
-        assert!(!external_unread(&with_core_range(git), &products));
+        let rec = with_core_range(git);
+        assert!(!external_unread(&rec, &products));
+        assert!(record_uncertain(&rec, &products));
     }
 }
 
