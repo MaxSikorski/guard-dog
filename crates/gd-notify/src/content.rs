@@ -1,9 +1,15 @@
 //! Check alert text for details that should stay on the user's machine.
 //!
-//! The check recognizes shapes as programs print them. It does not decode
-//! values, recognize deliberate disguises or look for seed phrases. Only
-//! the key, address, payment, hex, key block and token checks are active
-//! so far. This module does not yet guard the send path.
+//! The check recognizes shapes as programs print them. Deliberate
+//! disguises and seed phrases can get through. A four-part numeric
+//! version that looks like an IPv4 address is refused in every range. The
+//! words "port 8080" pass, while "host:8080" and ":8080" are refused.
+//! Short relative paths with fewer than three inner slashes can pass, as
+//! can paths with only backslashes and no drive letter.
+//!
+//! This module does not yet guard the send path.
+
+use std::net::Ipv6Addr;
 
 /// A reason to refuse a message, without any details from the message itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,13 +142,13 @@ impl Shape {
                 .windows(b"-----BEGIN".len())
                 .any(|window| window.eq_ignore_ascii_case(b"-----BEGIN")),
             Self::SecretToken => secret_token(bytes),
-            Self::OnionName
-            | Self::IpAddress
-            | Self::HostPort
-            | Self::Link
-            | Self::FilePath
-            | Self::Amount
-            | Self::ChannelId => false,
+            Self::OnionName => onion_name(bytes),
+            Self::IpAddress => ip_address(bytes),
+            Self::HostPort => host_port(bytes),
+            Self::Link => link(bytes),
+            Self::FilePath => file_path(bytes),
+            Self::Amount => amount(bytes),
+            Self::ChannelId => channel_id(bytes),
         }
     }
 }
@@ -209,8 +215,7 @@ fn base64(byte: &u8) -> bool {
     token_dash(byte) || matches!(byte, b'+' | b'/' | b'=')
 }
 
-// Each candidate gets only fixed-size lookaround. Check maximal runs
-// separately with split so an arbitrarily long run is traversed just once.
+// Keep lookaround fixed-size or scan a run only from its delimiter.
 fn at_any(bytes: &[u8], matches: impl Fn(&[u8], &[u8]) -> bool) -> bool {
     bytes.iter().enumerate().any(|(i, byte)| {
         byte.is_ascii()
@@ -399,4 +404,223 @@ fn telegram(before: &[u8], rest: &[u8]) -> bool {
         return false;
     };
     digits >= 6 && body(tail, 35, token_dash) && !tail.get(35).is_some_and(token_dash)
+}
+
+fn ending(rest: &[u8], choices: &[&[u8]], continuation: fn(&u8) -> bool) -> bool {
+    choices.iter().any(|choice| {
+        rest.split_at_checked(choice.len())
+            .is_some_and(|(head, tail)| {
+                head.eq_ignore_ascii_case(choice) && !tail.first().is_some_and(continuation)
+            })
+    })
+}
+
+fn onion_name(bytes: &[u8]) -> bool {
+    at_any(bytes, |before, rest| {
+        rest.starts_with(b".")
+            && before.last().is_some_and(u8::is_ascii_alphanumeric)
+            && ending(rest, &[b".onion"], word)
+    })
+}
+
+fn ip_address(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| !b.is_ascii_digit() && *b != b'.')
+        .any(ipv4_run)
+        || ipv6(bytes)
+}
+
+fn ipv4_run(run: &[u8]) -> bool {
+    // Leading zeros count. Three decimal digits sort in numeric order.
+    let mut consecutive = 0;
+    for octet in run.split(|&b| b == b'.') {
+        let valid =
+            matches!(octet.len(), 1 | 2) || (octet.len() == 3 && octet <= b"255".as_slice());
+        consecutive = if valid { consecutive + 1 } else { 0 };
+        if consecutive == 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ipv6(bytes: &[u8]) -> bool {
+    // Keep the separator to check both neighbours of each maximal run
+    // before trimming punctuation. Never retry from inside a failed run.
+    let separator = |b: &u8| !b.is_ascii_hexdigit() && !matches!(b, b':' | b'.');
+    let mut after_alnum = false;
+    bytes.split_inclusive(separator).any(|part| {
+        let (run, before_alnum) = match part.split_last() {
+            Some((b, run)) if separator(b) => (run, b.is_ascii_alphanumeric()),
+            _ => (part, false),
+        };
+        let found = !before_alnum && ipv6_run(run, after_alnum);
+        after_alnum = before_alnum;
+        found
+    })
+}
+
+fn ipv6_run(run: &[u8], after_alnum: bool) -> bool {
+    let Ok(mut candidate) = str::from_utf8(run) else {
+        return false;
+    };
+    if after_alnum {
+        // A label can end in hex letters. Only its first single colon
+        // separates it from an address, so a namespace separator fails.
+        let Some((_, tail)) = candidate.split_once(':') else {
+            return false;
+        };
+        if tail.starts_with(':') {
+            return false;
+        }
+        candidate = tail;
+    }
+    let candidate = candidate.trim_matches('.');
+    let parses = |s: &str| {
+        s.bytes().filter(|&b| b == b':').nth(1).is_some()
+            && s.as_bytes().iter().any(u8::is_ascii_hexdigit)
+            && s.parse::<Ipv6Addr>().is_ok()
+    };
+    parses(candidate) || (candidate.ends_with(':') && parses(candidate.trim_end_matches(':')))
+}
+
+fn host_byte(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn host_port(bytes: &[u8]) -> bool {
+    const LOCAL: &[&[u8]] = &[
+        b".local",
+        b".lan",
+        b".home",
+        b".internal",
+        b".localdomain",
+        b".home.arpa",
+    ];
+    at_any(bytes, |before, rest| {
+        if rest.starts_with(b".") {
+            return before
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                && ending(rest, LOCAL, token_dash);
+        }
+        let Some(port) = rest.strip_prefix(b":") else {
+            return false;
+        };
+        let digits = port
+            .iter()
+            .take(5)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits == 0 || port.get(digits).is_some_and(u8::is_ascii_alphanumeric) {
+            return false;
+        }
+        before
+            .last()
+            .is_none_or(|b| matches!(b, b' ' | b'\t'..=b'\r') || b"([]*\"'=,".contains(b))
+            || before
+                .iter()
+                .rev()
+                .take_while(|b| host_byte(b))
+                .any(u8::is_ascii_alphabetic)
+    })
+}
+
+fn link(bytes: &[u8]) -> bool {
+    at_any(bytes, |before, rest| match rest {
+        [b':', b'/', b'/', ..] => before.last().is_some_and(u8::is_ascii_alphanumeric),
+        [b'w' | b'W', ..] => {
+            !before.last().is_some_and(u8::is_ascii_alphanumeric)
+                && prefixed_any_case(rest, &[b"www."], 1, u8::is_ascii_alphanumeric)
+        }
+        [b'@', tail @ ..] => {
+            before
+                .last()
+                .is_some_and(|b| word(b) || b".%+-".contains(b))
+                && email_domain(tail)
+        }
+        _ => false,
+    })
+}
+
+fn email_domain(tail: &[u8]) -> bool {
+    // An @ cannot occur in the domain, so these runs never overlap.
+    let Some(domain) = tail.split(|b| !host_byte(b)).next() else {
+        return false;
+    };
+    let Ok(domain) = str::from_utf8(domain) else {
+        return false;
+    };
+    let Some((labels, last)) = domain.trim_end_matches(['.', '-']).rsplit_once('.') else {
+        return false;
+    };
+    last.len() >= 2
+        && last.as_bytes().iter().all(u8::is_ascii_alphabetic)
+        && labels.split('.').all(|label| !label.is_empty())
+}
+
+fn segment_byte(b: &u8) -> bool {
+    word(b) || matches!(b, b'.' | b'~' | b'-')
+}
+
+fn file_path(bytes: &[u8]) -> bool {
+    at_any(bytes, |before, rest| match rest {
+        [b'/', next, ..] => {
+            (word(next) || matches!(next, b'.' | b'~'))
+                && !before
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'/')
+        }
+        [drive, b':', b'\\', ..] => {
+            drive.is_ascii_alphabetic() && !before.last().is_some_and(u8::is_ascii_alphanumeric)
+        }
+        _ => false,
+    }) || bytes.split(|b| !segment_byte(b) && *b != b'/').any(|run| {
+        run.windows(3)
+            .filter(|part| matches!(part, [a, b'/', b] if segment_byte(a) && segment_byte(b)))
+            .nth(2)
+            .is_some()
+    })
+}
+
+fn amount(bytes: &[u8]) -> bool {
+    const UNITS: &[&[u8]] = &[
+        b"btc",
+        b"xbt",
+        b"tbtc",
+        b"sbtc",
+        b"sat",
+        b"sats",
+        b"satoshi",
+        b"satoshis",
+        b"msat",
+        b"msats",
+        b"millisat",
+        b"millisats",
+        b"millisatoshi",
+        b"millisatoshis",
+    ];
+    const SYMBOL: &[u8] = "\u{20bf}".as_bytes();
+    bytes.windows(SYMBOL.len()).any(|part| part == SYMBOL)
+        || at_any(bytes, |_, rest| {
+            let [b'0'..=b'9', tail @ ..] = rest else {
+                return false;
+            };
+            let unit = tail.strip_prefix(b" ").unwrap_or(tail);
+            ending(unit, UNITS, u8::is_ascii_alphanumeric)
+        })
+}
+
+fn channel_id(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| !b.is_ascii_digit())
+        .any(|run| run.len() >= 15)
+        || bytes.split(|b| !b.is_ascii_alphanumeric()).any(|run| {
+            let mut groups = run.split(|&b| b == b'x');
+            (0..3).all(|_| {
+                groups
+                    .next()
+                    .is_some_and(|g| !g.is_empty() && g.iter().all(u8::is_ascii_digit))
+            }) && groups.next().is_none()
+        })
 }
