@@ -1,7 +1,8 @@
 //! Guard Dog's scanner. In this version it holds one narrow, clearly labelled
 //! check for the live demo: LND's version, read over LND's own REST API on this
 //! machine, against the advisories compiled into Guard Dog. The full matcher
-//! replaces the check later. Spec: the demo slice D-2 and D-3.
+//! replaces the check later. Spec: the demo slice D-2 and D-3. A separate
+//! offline check reports public key visibility for a piped list of coins.
 
 use gd_core::{
     catalog::Unreadable,
@@ -9,6 +10,8 @@ use gd_core::{
 };
 use std::{fmt, net::SocketAddr};
 
+/// Counts coins from one piped wallet list and reports what the check cannot see.
+pub mod coins;
 mod corpus_files;
 /// Reads and checks LND's version for the live demo.
 pub mod lnd;
