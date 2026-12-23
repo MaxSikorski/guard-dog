@@ -27,6 +27,11 @@ Tell the person that plainly, and stop. Don't improvise an install. Instead you 
 - **Verify before you trust.** Once releases exist, download them only from this repository's GitHub Releases, and check the published `SHA256SUMS` and its signature before running anything.
 - **Be honest about what you did and didn't check.** "No known issues found" is never the same as "secure".
 
+**Guard Dog never tells you to move coins, never sends a link and never asks for a seed.**
+
+- An exchange or service moving its own coins needs nothing from the person.
+- A hardware-wallet fix comes only through the vendor's own app, which the person finds themselves.
+
 ## What installing will look like (once the first release is out)
 
 This section will hold the exact, tested steps. The plan is:
