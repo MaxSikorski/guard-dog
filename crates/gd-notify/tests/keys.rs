@@ -103,6 +103,19 @@ fn write_private(file: &Path, text: &str) {
 }
 
 #[cfg(target_os = "linux")]
+fn has_contents(path: &Path, expected: &str) -> bool {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).unwrap();
+    if usize::try_from(file.metadata().unwrap().len()).ok() != Some(expected.len()) {
+        return false;
+    }
+    let mut bytes = zeroize::Zeroizing::new(vec![0; expected.len()]);
+    file.read_exact(&mut bytes).unwrap();
+    bytes.as_slice() == expected.as_bytes()
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_version_1_key_file_is_upgraded_once_and_keeps_the_same_key() {
     for (i, ending) in ["\n", ""].into_iter().enumerate() {
@@ -111,7 +124,7 @@ fn a_version_1_key_file_is_upgraded_once_and_keeps_the_same_key() {
         write_private(&file, &("1f".repeat(32) + ending));
         let key = load_or_create_with(dir.path(), &mut SeqEntropy(1)).unwrap();
         assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
-        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+        assert!(has_contents(&file, V2_1F_0), "case {i}");
         assert!(mode(&file) == 0o600, "case {i}");
         assert!(fs::read_dir(dir.path()).unwrap().count() == 1, "case {i}");
 
@@ -124,7 +137,7 @@ fn a_version_1_key_file_is_upgraded_once_and_keeps_the_same_key() {
         );
         assert!(entropy.0 == 7, "case {i}");
         assert!(fs::metadata(&file).unwrap().ino() == inode, "case {i}");
-        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+        assert!(has_contents(&file, V2_1F_0), "case {i}");
     }
 }
 
@@ -139,7 +152,7 @@ fn refused_untouched(name: &str, text: &str, expected: &str, i: usize) {
         matches!(result, Err(NotifyError::KeyFile(t)) if t == expected),
         "case {i}"
     );
-    assert!(fs::read(&file).unwrap() == text.as_bytes(), "case {i}");
+    assert!(has_contents(&file, text), "case {i}");
     assert!(fs::metadata(&file).unwrap().ino() == inode, "case {i}");
     assert!(mode(&file) == 0o600, "case {i}");
     assert!(fs::read_dir(dir.path()).unwrap().count() == 1, "case {i}");
@@ -209,10 +222,7 @@ fn a_version_2_file_behind_a_symlink_or_with_group_or_other_bits_is_refused() {
         ),
         "case 0"
     );
-    assert!(
-        file.is_symlink() && fs::read(&other).unwrap() == V2_1F_0.as_bytes(),
-        "case 0"
-    );
+    assert!(file.is_symlink() && has_contents(&other, V2_1F_0), "case 0");
 
     fs::remove_file(&file).unwrap();
     fs::rename(&other, &file).unwrap();
@@ -234,7 +244,7 @@ fn a_version_2_file_behind_a_symlink_or_with_group_or_other_bits_is_refused() {
             "case {i}"
         );
         assert!(mode(&file) == bad, "case {i}");
-        assert!(fs::read(&file).unwrap() == V2_1F_0.as_bytes(), "case {i}");
+        assert!(has_contents(&file, V2_1F_0), "case {i}");
     }
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     let key = load_or_create_with(dir.path(), &mut SeqEntropy(1)).unwrap();
