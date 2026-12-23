@@ -1180,6 +1180,14 @@ mod tests {
         let temp = dir.join(format!("{TEMP_PREFIX}0123456789abcdef"));
         private_file(&path, &format!("{SECRET_1F}\n"));
         private_file(&temp, V2_1F_0);
+        // Even a pause longer than the cleanup threshold must leave this
+        // fixture fresh. The production cleanup clock is the system clock.
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800))
+            .unwrap();
         let key = load_at_fixed_time(&dir, &mut Counter { seed: 1, calls: 0 });
         assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 0");
         assert!(key_bytes(&path).as_slice() == V2_1F_0.as_bytes(), "case 0");
