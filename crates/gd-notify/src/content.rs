@@ -2,13 +2,17 @@
 //!
 //! # Known limits
 //!
-//! The check recognizes details of the user's setup as programs print them.
-//! It assumes outside authors do not know those details. Deliberate disguises
-//! and seed phrases can get through. A four-part numeric version that looks like an
-//! IPv4 address is refused, even when it really is a version. The words
-//! "port 8080" in a reviewed playbook pass, while `host:8080` and `:8080`
-//! are refused. Relative paths with fewer than three inner slashes can pass,
-//! as can paths with only backslashes and no drive letter (`data\chain\x`).
+//! The check looks for common forms printed by node software. It assumes
+//! outside authors do not know the user's setup. Deliberate disguises, seed
+//! phrases and fragments left by the renderer's length cap can get through.
+//! Bare host names can look like configuration file names. Some pass, as do
+//! `user@host`, some network shares, relative paths with fewer than three
+//! inner slashes and backslash paths without a drive letter (`data\chain\x`).
+//!
+//! The words "port 8080" in a reviewed playbook pass, while `host:8080` and
+//! `:8080` are refused. A four-part version that looks like an IPv4 address
+//! is refused too. ISO timestamps containing a T, slash punctuation such as
+//! `(and)/or` and fee rates in sat/vB can also cause a refusal.
 //!
 //! Every fixed question from `gd-advisories` is checked when sent. Tests
 //! cover only the one such question that `gd-scan` produces today.
@@ -281,9 +285,11 @@ fn nostr_key(bytes: &[u8]) -> bool {
 }
 
 fn bitcoin_address(bytes: &[u8]) -> bool {
+    // Include silent payment addresses on both networks.
+    const PREFIXES: &[&[u8]] = &[b"bc1", b"tb1", b"bcrt1", b"sp1", b"tsp1"];
     at_any(bytes, |before, rest| {
         !before.last().is_some_and(u8::is_ascii_alphanumeric)
-            && prefixed_any_case(rest, &[b"bc1", b"tb1", b"bcrt1"], 11, bech)
+            && prefixed_any_case(rest, PREFIXES, 11, bech)
     }) || bytes.split(|byte| !base58(byte)).any(|run| {
         (26..=35).contains(&run.len())
             && matches!(run.first(), Some(b'1' | b'2' | b'3' | b'm' | b'n'))
@@ -424,7 +430,10 @@ fn onion_name(bytes: &[u8]) -> bool {
         rest.starts_with(b".")
             && before.last().is_some_and(u8::is_ascii_alphanumeric)
             && ending(rest, &[b".onion"], word)
-    })
+    }) || bytes
+        // The renderer can cut off the suffix but leave the whole v3 label.
+        .split(|b| !b.is_ascii_alphabetic() && !matches!(b, b'2'..=b'7'))
+        .any(|run| run.len() == 56 && matches!(run.last(), Some(b'd' | b'D')))
 }
 
 fn ip_address(bytes: &[u8]) -> bool {
@@ -519,14 +528,17 @@ fn host_port(bytes: &[u8]) -> bool {
         if digits == 0 || port.get(digits).is_some_and(u8::is_ascii_alphanumeric) {
             return false;
         }
-        before
-            .last()
-            .is_none_or(|b| matches!(b, b' ' | b'\t'..=b'\r') || b"([]*\"'=,".contains(b))
-            || before
+        // Punctuation can introduce a bare port. A double colon belongs
+        // to compressed IPv6, while a third colon introduces a listener port.
+        match before.last() {
+            Some(b':') => before.ends_with(b"::"),
+            Some(b) if b.is_ascii_alphanumeric() => before
                 .iter()
                 .rev()
-                .take_while(|b| host_byte(b))
-                .any(u8::is_ascii_alphabetic)
+                .take_while(|b| host_byte(b) || **b == b'_')
+                .any(u8::is_ascii_alphabetic),
+            _ => true,
+        }
     })
 }
 
@@ -593,6 +605,10 @@ fn amount(bytes: &[u8]) -> bool {
         b"xbt",
         b"tbtc",
         b"sbtc",
+        b"mbtc",
+        b"ubtc",
+        "\u{00b5}btc".as_bytes(),
+        "\u{03bc}btc".as_bytes(),
         b"sat",
         b"sats",
         b"satoshi",
@@ -606,12 +622,29 @@ fn amount(bytes: &[u8]) -> bool {
     ];
     const SYMBOL: &[u8] = "\u{20bf}".as_bytes();
     bytes.windows(SYMBOL.len()).any(|part| part == SYMBOL)
-        || at_any(bytes, |_, rest| {
+        || at_any(bytes, |before, rest| {
             let [b'0'..=b'9', tail @ ..] = rest else {
                 return false;
             };
-            let unit = tail.strip_prefix(b" ").unwrap_or(tail);
-            ending(unit, UNITS, u8::is_ascii_alphanumeric)
+            // Escaped tabs and line breaks become two spaces in the second view.
+            if ending(tail.trim_ascii_start(), UNITS, u8::is_ascii_alphanumeric) {
+                return true;
+            }
+            // JSON and key=value output put the unit last in the field
+            // name. Walk back only over separators and letters, never past
+            // another digit, so successive numbers do not rescan a run.
+            let mut field = before;
+            while let Some((last, head)) = field.split_last()
+                && (last.is_ascii_whitespace()
+                    || matches!(last, b'"' | b'\'' | b':' | b'=' | b'+' | b'-'))
+            {
+                field = head;
+            }
+            let unit = field
+                .rsplit(|b| !b.is_ascii_alphabetic())
+                .next()
+                .unwrap_or_default();
+            UNITS.iter().any(|u| unit.eq_ignore_ascii_case(u))
         })
 }
 
@@ -619,12 +652,25 @@ fn channel_id(bytes: &[u8]) -> bool {
     bytes
         .split(|b| !b.is_ascii_digit())
         .any(|run| run.len() >= 15)
-        || bytes.split(|b| !b.is_ascii_alphanumeric()).any(|run| {
-            let mut groups = run.split(|&b| b == b'x');
-            (0..3).all(|_| {
-                groups
-                    .next()
-                    .is_some_and(|g| !g.is_empty() && g.iter().all(u8::is_ascii_digit))
-            }) && groups.next().is_none()
-        })
+        || bytes
+            .split(|b| !b.is_ascii_alphanumeric())
+            .any(|run| short_channel_id(run, b'x'))
+        || bytes
+            .split(|b| !b.is_ascii_alphanumeric() && *b != b':')
+            .any(|run| short_channel_id(run, b':'))
+}
+
+fn short_channel_id(run: &[u8], separator: u8) -> bool {
+    let mut groups = run.split(|&b| b == separator);
+    let Some(block) = groups.next() else {
+        return false;
+    };
+    // LND's colon form can look like a clock time. Require a block height
+    // of five to seven digits in that form only.
+    let digits = |g: &[u8]| !g.is_empty() && g.iter().all(u8::is_ascii_digit);
+    (separator != b':' || (5..=7).contains(&block.len()))
+        && digits(block)
+        && groups.next().is_some_and(digits)
+        && groups.next().is_some_and(digits)
+        && groups.next().is_none()
 }

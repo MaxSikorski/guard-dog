@@ -200,15 +200,7 @@ fn frames(value: &str) -> [String; 5] {
 fn planted_key_and_address_values_are_each_caught_as_their_own_shape() {
     let rows = table_a();
     assert_eq!(rows.len(), 82);
-    for (row, (shape, value)) in rows.into_iter().enumerate() {
-        for (frame, text) in frames(&value).into_iter().enumerate() {
-            assert_eq!(
-                shapes(&text),
-                vec![shape],
-                "row {row} {shape:?} frame {frame}"
-            );
-        }
-    }
+    check_frames(rows.into_iter().map(|(shape, value)| (vec![shape], value)));
 }
 
 #[test]
@@ -220,6 +212,11 @@ fn planted_network_place_and_money_values_are_each_caught_as_their_own_shape() {
         .into_iter()
         .map(|(shape, value)| (vec![shape], value))
         .chain([table_c]);
+    check_frames(cases);
+}
+
+#[track_caller]
+fn check_frames(cases: impl Iterator<Item = (Vec<Shape>, String)>) {
     // Report every affected row when a scanner is disabled, without its text.
     let mut failures = Vec::new();
     for (row, (expected, value)) in cases.enumerate() {
@@ -233,6 +230,116 @@ fn planted_network_place_and_money_values_are_each_caught_as_their_own_shape() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn node_output_is_refused_by_shape() {
+    let cases = [
+        (ChannelId, "channel 821432:1234:1 failed"),
+        (ChannelId, "12345:0:0"),
+        (ChannelId, "1234567:42:2"),
+        (HostPort, "lightning_lnd_1:10009"),
+        (HostPort, "tcp6 0 0 :::9735 :::* LISTEN"),
+        (HostPort, "listens on `:9735`"),
+        (HostPort, "<:9735>"),
+        (HostPort, r"\u{200b}:9735"),
+        (HostPort, "|:18443"),
+        (Amount, "1.50 mBTC"),
+        (Amount, "15.0 \u{00b5}BTC"),
+        (Amount, "15.0 \u{03bc}BTC"),
+        (Amount, "15uBTC"),
+        (Amount, "150000\tsats"),
+        (Amount, "150000\nsats"),
+        (Amount, "150000  sats"),
+        (Amount, r"150000\tsats"),
+        (Amount, r"150000\nsats"),
+        (Amount, r"150000\rsats"),
+        (Amount, r#""amount_msat": 25000"#),
+        (Amount, r#""num_satoshis": "250""#),
+        (Amount, "fee_sat=17"),
+        (Amount, "BTC 0.15"),
+    ];
+    let addresses = [("sp1q", "q"), ("tsp1q", "q"), ("TSP1Q", "Q")]
+        .into_iter()
+        .map(|(prefix, digit)| {
+            (
+                vec![BitcoinAddress],
+                format!("{prefix}{}", digit.repeat(112)),
+            )
+        });
+    check_frames(
+        cases
+            .into_iter()
+            .map(|(shape, text)| (vec![shape], text.to_owned()))
+            .chain(addresses)
+            .chain([(vec![HostPort, Amount], r#""amount_msat":25000"#.to_owned())]),
+    );
+}
+
+#[test]
+fn other_credential_prefixes_and_port_delimiters_are_caught() {
+    let tokens = [
+        ("gho_", "a", 30),
+        ("ghs_", "a", 30),
+        ("ghu_", "a", 30),
+        ("ghr_", "a", 30),
+        ("sk_test_", "a", 20),
+        ("rk_live_", "a", 20),
+        ("xoxa-", "a", 10),
+        ("xoxp-", "a", 10),
+        ("xoxr-", "a", 10),
+        ("9", "H", 50),
+        ("L", "y", 51),
+        ("c", "y", 51),
+        ("S", "z", 29),
+        ("api/bot123456:", "z", 35),
+    ]
+    .into_iter()
+    .map(|(prefix, body, count)| (vec![SecretToken], format!("{prefix}{}", body.repeat(count))));
+    let ports = "([]*\"'=,"
+        .chars()
+        .map(|prefix| (vec![HostPort], format!("{prefix}:9735")));
+    check_frames(tokens.chain(ports));
+}
+
+#[test]
+fn rendered_node_output_refuses_the_whole_run() {
+    let clean = Alert::render_fixture(parts()).unwrap();
+    for (row, (shape, value)) in [
+        (Amount, "150000\tsats"),
+        (Amount, "150000\nsats"),
+        (Amount, "150000\rsats"),
+        (HostPort, "\u{200b}:9735"),
+        (HostPort, "peer:::1"),
+        (ChannelId, "channel 821432:1234:1 failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = Alert::render_fixture(AlertParts {
+            playbook: Untrusted::new(value.to_owned()),
+            ..parts()
+        })
+        .unwrap_or_else(|_| panic!("row {row} {shape:?}"));
+        let messages = vec![clean.clone(), text, clean.clone()];
+        assert!(
+            test_support::checked_messages(messages) == Err(NotifyError::Refused(shape.refusal())),
+            "row {row} {shape:?}"
+        );
+    }
+}
+
+#[test]
+fn a_full_onion_label_at_the_renderer_cap_is_refused() {
+    let label = format!("{}d", "q".repeat(55));
+    let padding = " ".repeat(gd_notify::alert::PLAYBOOK_CAP - 3 - label.len());
+    let text = Alert::render_fixture(AlertParts {
+        playbook: Untrusted::new(format!("{padding}{label}.onion")),
+        ..parts()
+    })
+    .unwrap();
+    assert!(text.contains(&format!("{label}...")) && !text.contains(".onion"));
+    assert_eq!(shapes(&text), vec![OnionName]);
 }
 
 #[test]
@@ -289,6 +396,8 @@ fn plain_prose_has_no_shape() {
         "Checked: 2026-11-17 12:00 UTC.",
         "Reach it over a .onion address, at home or on the LAN.",
         "Wait until 12:00:05 to check the balance in sats.",
+        "At 9:30:05 check 3:1 ratios, then see section 1234:12:1.",
+        "Check the sats field and restart in 2 hours. Results: 3 errors.",
     ];
     for (row, text) in clean.into_iter().enumerate() {
         let found = shapes(text);
@@ -624,6 +733,13 @@ impl SplitMix64 {
                 self.pick(&["npub1", "NOTE1", "naddr1"]),
                 self.body(BECH, 20, 48)
             ),
+            BitcoinAddress if self.below(2) == 0 => {
+                format!(
+                    "{}{}",
+                    self.pick(&["m", "n", "2"]),
+                    self.body(BASE58, 25, 34)
+                )
+            }
             BitcoinAddress => format!("bcrt1{}", self.body(BECH, 11, 42)),
             PaymentString => format!("lnbcrt{}{}", self.below(10), self.body(BECH, 1, 32)),
             LongHex => self.body(b"0123456789abcdefABCDEF", 32, 64),
@@ -650,13 +766,25 @@ impl SplitMix64 {
             }
             HostPort => format!("gd-test.example:{}", 1 + self.below(65_535)),
             Link => format!("https://example.invalid/{}", self.below(1000)),
-            FilePath => format!("/data/gd/{}", self.below(1000)),
+            FilePath => format!(
+                "{}{}",
+                self.pick(&["/data/gd/", r"C:\nodes\", "data/chain/regtest/"]),
+                self.below(1000)
+            ),
             Amount => format!(
                 "{}{}{}",
                 self.below(1_000_000),
                 self.pick(&["", " "]),
                 self.pick(&["BTC", "sats", "msat", "satoshi"])
             ),
+            ChannelId if self.below(2) == 0 => {
+                format!(
+                    "{}x{}x{}",
+                    self.below(1_000_000),
+                    self.below(1_000),
+                    self.below(10)
+                )
+            }
             ChannelId => self.body(b"0123456789", 15, 20),
         }
     }

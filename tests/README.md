@@ -831,6 +831,10 @@ Oracle tests:
 | `names_and_refusals_are_fixed` | `crates/gd-notify/tests/alert_content.rs` | Pins the order, names and fixed refusal sentences of all 14 shapes. |
 | `planted_key_and_address_values_are_each_caught_as_their_own_shape` | `crates/gd-notify/tests/alert_content.rs` | Each of 82 synthetic values gives exactly its expected shape alone and in four surrounding texts. |
 | `planted_network_place_and_money_values_are_each_caught_as_their_own_shape` | `crates/gd-notify/tests/alert_content.rs` | Each of 55 synthetic values gives exactly its own shape in five frames. A bracketed IPv6 address with a port gives both shapes in refusal order in all five. |
+| `node_output_is_refused_by_shape` | `crates/gd-notify/tests/alert_content.rs` | In five frames, the check finds colon-separated channel IDs, container and listener ports, amounts in tables and JSON, and silent payment addresses. |
+| `other_credential_prefixes_and_port_delimiters_are_caught` | `crates/gd-notify/tests/alert_content.rs` | Pins the remaining credential variants and all eight original punctuation marks before a bare port. |
+| `rendered_node_output_refuses_the_whole_run` | `crates/gd-notify/tests/alert_content.rs` | A rendered playbook with an amount across an escaped break, a port or a channel ID stops the entire message plan. |
+| `a_full_onion_label_at_the_renderer_cap_is_refused` | `crates/gd-notify/tests/alert_content.rs` | The check catches a complete v3 onion label even when the playbook cap removes its suffix. |
 | `every_shape_has_planted_rows` | `crates/gd-notify/tests/alert_content.rs` | Each of the 14 shapes has at least two rows in the two tables of single-shape values. |
 | `a_value_after_an_escaped_line_break_is_still_caught` | `crates/gd-notify/tests/alert_content.rs` | An escaped newline, carriage return or tab before a value preserves the first refusal for each of the 14 shapes. |
 | `plain_alert_text_has_no_shape` | `crates/gd-notify/tests/alert_content.rs` | Empty text, advisory IDs, versions, ordinary port advice and non-ASCII prose pass the check. |
