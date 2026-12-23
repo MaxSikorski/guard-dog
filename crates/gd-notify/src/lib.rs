@@ -158,7 +158,8 @@ pub mod test_support {
         crate::send_alerts_with(relay, sender, recipient, alerts, chains, clock, entropy)
     }
 
-    /// Builds the gift wrap for one direct message (no network).
+    /// Raw gift wrap for protocol tests. This helper skips the sender's
+    /// content check and cannot publish. Test the gate with [`send_alerts_with`].
     pub fn gift_wrap_dm(
         sender: &crate::Keys,
         recipient: &[u8; 32],
