@@ -9,18 +9,24 @@
 //!
 //! The five lines give the version, algorithm (`secp256k1-bip340`), creation
 //! time in Unix seconds (0 if unknown), SHA-256 fingerprint and secret in hex.
-//! On first read, Guard Dog upgrades a valid hex-only file using a private
-//! 0600 temporary file and one atomic rename. If writing or renaming fails,
-//! the old key still works and the next start tries again.
+//! On each read, Guard Dog checks whether it can safely upgrade a valid
+//! hex-only file through a private 0600 temporary and one atomic rename.
+//! While waiting, or if writing or renaming fails, the old key still works
+//! and the next start tries again.
 //!
-//! Stop older Guard Dog processes before switching versions. A paused
-//! installer can delete a replacement if its final inode check fails.
-//! Guard Dog leaves a hex-only key and its temporaries alone until it sees
-//! exactly one link. Another old process can remove the extra link after
-//! 60 seconds, while the installer still has the file open for writing.
-//! Before replacing the key, Guard Dog also checks Linux process and file
-//! descriptor information. If it finds a possible writer or cannot complete
-//! that check, it keeps using the old key and tries again at the next start.
+//! A paused older installer can delete a replacement if its final inode
+//! check fails. Guard Dog leaves a hex-only key and its temporaries alone
+//! until it sees exactly one link. Another old process can remove the extra
+//! link after 60 seconds while the installer still has the file open for
+//! writing. Guard Dog checks for writers running as the same user. An
+//! ID-mapped mount can show the folder to another user and hide an older
+//! copy running as that user, so stop older copies before switching versions.
+//!
+//! A possible writer or an incomplete process check delays the upgrade.
+//! Containers, login sessions and Linux kernels before 5.14 often limit
+//! what Guard Dog can check, so the file can stay in the old format
+//! indefinitely. The old key keeps working. Guard Dog does not yet report
+//! a pending upgrade.
 //!
 //! A process under the same user can replace the file between the last
 //! check and the rename without detection. Guard Dog never writes a different
@@ -804,12 +810,12 @@ fn writes_inode(info: &[u8], inode: u64) -> Option<bool> {
 }
 
 // A descriptor opened under the temporary name keeps that name after
-// unlink. Compare the kernel's text in memory only, never follow it.
-fn deleted_temporary(folder: &[u8], target: &[u8]) -> bool {
+// unlink. Bind mounts can show the same directory under different paths.
+// Only look at the basename in memory, never follow the link.
+fn deleted_temporary(target: &[u8]) -> bool {
     target
-        .strip_prefix(folder)
-        .and_then(|tail| tail.strip_prefix(b"/"))
-        .and_then(|name| name.strip_suffix(b" (deleted)"))
+        .strip_suffix(b" (deleted)")
+        .and_then(|path| path.rsplit(|&b| b == b'/').next())
         .is_some_and(|name| is_temp_name(OsStr::from_bytes(name)))
 }
 
@@ -829,8 +835,10 @@ pub(crate) mod format;
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::load_or_create_with;
+// Only lib.rs's test_support helper calls this. The public store always
+// checks for a real writer, even when Cargo unifies the test feature.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub(crate) use linux::load_fixture_with as load_or_create_with;
 
 /// Reads Guard Dog's key, creating it on first use. `state_dir` must already
 /// exist with mode 0700 and belong to the user running Guard Dog, and must be
@@ -838,7 +846,7 @@ pub(crate) use linux::load_or_create_with;
 /// `state_dir` must be the folder's real path: no symlink anywhere on it.
 #[cfg(target_os = "linux")]
 pub fn load_or_create(state_dir: &Path) -> Result<SenderKey, NotifyError> {
-    load_or_create_with(state_dir, &mut crate::OsEntropy).map(SenderKey::new)
+    linux::load_or_create_with(state_dir, &mut crate::OsEntropy).map(SenderKey::new)
 }
 
 /// The key store is available on Linux only.
@@ -1843,20 +1851,30 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_installers_temporary_can_have_another_mount_path() {
+        for (i, target) in [
+            "/other/.notify-key-tmp-0123456789abcdef (deleted)",
+            "/nested/bind/.notify-key-tmp-0123456789abcdef (deleted)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(deleted_temporary(target.as_bytes()), "case {i}");
+        }
+    }
+
+    #[test]
     fn a_writer_check_needs_an_unrestricted_process_view_and_complete_fields() {
         for (i, (name, expected)) in [
             ("/state/.notify-key-tmp-0123456789abcdef (deleted)", true),
-            ("/state2/.notify-key-tmp-0123456789abcdef (deleted)", false),
+            ("/state2/.notify-key-tmp-0123456789abcdef (deleted)", true),
             ("/state/.notify-key-tmp-0123456789abcdef", false),
             ("/state/.notify-key-tmp-0123456789abcdeg (deleted)", false),
         ]
         .into_iter()
         .enumerate()
         {
-            assert!(
-                deleted_temporary(b"/state", name.as_bytes()) == expected,
-                "case {i}"
-            );
+            assert!(deleted_temporary(name.as_bytes()) == expected, "case {i}");
         }
         for (i, (pid, user, options, expected)) in [
             ("pid:[4026531836]", "user:[4026531837]", "rw", true),

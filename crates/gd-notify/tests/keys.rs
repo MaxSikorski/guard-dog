@@ -122,7 +122,9 @@ fn a_version_1_key_file_is_upgraded_once_and_keeps_the_same_key() {
         let dir = Dir::new(&format!("upgrade-{i}"));
         let file = dir.path().join(KEY_FILE_NAME);
         write_private(&file, &("1f".repeat(32) + ending));
-        let key = load_or_create_with(dir.path(), &mut SeqEntropy(1)).unwrap();
+        let mut first = SeqEntropy(1);
+        let key = load_or_create_with(dir.path(), &mut first).unwrap();
+        assert!(first.0 == 2, "case {i}");
         assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
         assert!(has_contents(&file, V2_1F_0), "case {i}");
         assert!(mode(&file) == 0o600, "case {i}");
