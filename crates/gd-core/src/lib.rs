@@ -8,6 +8,7 @@
 pub mod catalog;
 mod catalog_files;
 mod catalog_scan;
+pub mod coin_list;
 mod fact;
 mod json;
 pub mod key_visibility;

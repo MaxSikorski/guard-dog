@@ -8,7 +8,7 @@ use clap::{
 use gd_scan::{lnd::scan_lnd, lnd_rest::LndRest, notify::send, report::render};
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
@@ -36,6 +36,34 @@ struct Cli {
 enum Command {
     /// Check a local service's version against the built-in advisory list.
     Scan(ScanArgs),
+    /// Count which coins in your Bitcoin Core wallet have a public key people can already see.
+    Coins(CoinsArgs),
+}
+
+#[derive(Args)]
+#[command(after_help = gd_scan::coins::HOW_TO)]
+struct CoinsArgs {
+    /// Say that this wallet's history is complete. Only if all four points below are true.
+    #[arg(long)]
+    history_complete: bool,
+}
+
+impl CoinsArgs {
+    fn run(self) -> Result<u8, String> {
+        let input = io::stdin().lock();
+        let terminal = input.is_terminal();
+        let text = gd_scan::coins::report(input, terminal, self.history_complete)
+            .map_err(|err| err.to_string())?;
+        let mut out = io::stdout().lock();
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(output_error)?;
+        Ok(0)
+    }
+}
+
+fn output_error(_: io::Error) -> String {
+    "Guard Dog could not write its scan output.".to_owned()
 }
 
 #[derive(Args)]
@@ -95,7 +123,6 @@ impl ScanArgs {
         let rest =
             LndRest::from_files(self.lnd_rest, &cert, &macaroon).map_err(|err| err.to_string())?;
         let report = scan_lnd(&rest).map_err(|err| err.to_string())?;
-        let output_error = |_| "Guard Dog could not write its scan output.".to_owned();
         let mut out = io::stdout().lock();
         out.write_all(render(&report).as_bytes())
             .and_then(|()| out.flush())
@@ -153,8 +180,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Command::Scan(scan) = cli.command;
-    match scan.run() {
+    let result = match cli.command {
+        Command::Scan(scan) => scan.run(),
+        Command::Coins(coins) => coins.run(),
+    };
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "{error}");
