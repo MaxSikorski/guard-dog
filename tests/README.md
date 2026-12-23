@@ -103,6 +103,16 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 | `only_listed_rpc_methods_and_media_types_are_sent` | same | Only `getnetworkinfo`, `getblockchaininfo` and the three canaries can become a JSON-RPC call, and only the JSON and Nostr JSON media types an `Accept` header. |
 | `json_media_types_are_read_and_others_are_not` | same | A reply is read only as `application/json` or `application/nostr+json`, in any letter case, with at most `; charset=utf-8`. |
 | `every_blind_spot_hint_parses` | `crates/gd-sensors/src/scan.rs` | Every blind-spot hint the scan writes parses as a `HintId`, so none is ever dropped. |
+| `kinds_are_the_reviewed_list` | `crates/gd-core/tests/key_visibility.rs` | Pins the nine script kinds in reporting order. Adding a kind requires reviewing the list. |
+| `every_cell_of_the_table` | `crates/gd-core/tests/key_visibility.rs` | Checks all 27 combinations of script kind and spend history, including both reasons for an unknown answer. |
+| `each_template_is_recognised` | `crates/gd-core/tests/key_visibility.rs` | Recognises each supported locking script, including both public key lengths. |
+| `near_misses_are_unrecognized` | `crates/gd-core/tests/key_visibility.rs` | Checks every strict prefix, a trailing byte and every change to a fixed byte. Only the listed changes still form recognised scripts. |
+| `witness_versions_and_lengths` | `crates/gd-core/tests/key_visibility.rs` | Checks all 663 combinations of witness versions 0 to 16 and program lengths 2 to 40 with fixed filler bytes. |
+| `key_shapes_by_length_and_first_byte` | `crates/gd-core/tests/key_visibility.rs` | Checks all 256 first bytes at both public key lengths and four neighbouring lengths in P2PK and bare multisig. |
+| `multisig_accepts_what_core_accepts` | `crates/gd-core/tests/key_visibility.rs` | Accepts mixed key lengths, all three long push forms and counts up to 20 encoded as Bitcoin Core requires. |
+| `multisig_refuses_what_core_refuses` | `crates/gd-core/tests/key_visibility.rs` | Rejects invalid or inconsistent counts, malformed keys and pushes, a wrong final opcode and trailing bytes. |
+| `two_classifiers_agree` | `crates/gd-core/tests/key_visibility.rs` | The classifier agrees with an independent instruction decoder on generated scripts, edits and arbitrary bytes (property test, pinned seed, 2,048 cases). |
+| `unknown_never_becomes_not_seen` | `crates/gd-core/tests/key_visibility.rs` | Only a hash with confirmed complete history and no recorded spend can give `NotSeen`. An unrecognised script always gives `Unknown` (property test, pinned seed, 2,048 cases). |
 | `terminal_escaping_neutralises_attacks` | `crates/gd-core/src/untrusted.rs` | Colour codes, cursor moves, OSC 8 hyperlinks, title changes, the C1 escape starter and NEL, newlines, NUL, bidirectional overrides, zero-width and tag characters, smuggling variation selectors, blank look-alikes and a leading combining mark all come out as visible text. |
 | `terminal_escaping_leaves_ordinary_text_alone` | same | Accents, emoji (with their one presentation selector), quotes, arrows and right-to-left scripts pass through unchanged. |
 | `html_escaping_neutralises_markup` | same | Script tags, event-handler attributes and quote breakouts are escaped, exactly once. |
