@@ -413,25 +413,25 @@ fn every_corpus_record_passes_as_an_alert() {
         .collect();
     files.sort();
     assert_eq!(files.len(), 23);
+    // A filename can contain the same sensitive value as the advisory ID.
     for (row, path) in files.iter().enumerate() {
-        let name = path.file_name().expect("corpus file name");
-        let bytes = fs::read(path).unwrap_or_else(|_| panic!("{name:?} row {row}"));
+        let bytes = fs::read(path).unwrap_or_else(|_| panic!("read corpus row {row}"));
         let record: serde_json::Value =
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{name:?} row {row}"));
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("parse corpus row {row}"));
         let id = record["id"]
             .as_str()
-            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+            .unwrap_or_else(|| panic!("id in corpus row {row}"));
         let summary = record["summary"]
             .as_str()
-            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+            .unwrap_or_else(|| panic!("summary in corpus row {row}"));
         let steps = record["database_specific"]["guard_dog"]["playbook"]
             .as_array()
-            .unwrap_or_else(|| panic!("{name:?} row {row}"));
+            .unwrap_or_else(|| panic!("playbook in corpus row {row}"));
         let playbook = steps
             .iter()
             .map(|step| {
                 step.as_str()
-                    .unwrap_or_else(|| panic!("{name:?} row {row}"))
+                    .unwrap_or_else(|| panic!("step in corpus row {row}"))
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -441,8 +441,8 @@ fn every_corpus_record_passes_as_an_alert() {
             playbook: Untrusted::new(playbook),
             ..parts()
         })
-        .unwrap_or_else(|_| panic!("{name:?} row {row}"));
-        assert_eq!(check(&text), Ok(()), "{name:?} row {row}");
+        .unwrap_or_else(|_| panic!("render corpus row {row}"));
+        assert_eq!(check(&text), Ok(()), "corpus row {row}");
     }
 }
 
