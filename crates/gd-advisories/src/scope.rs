@@ -1297,6 +1297,12 @@ pub(crate) fn withheld_unreadable(record: &Record) -> bool {
         })
 }
 
+/// Whether the container for the vendor's ratings is unreadable. The severity
+/// reader checks the individual fields, which intake keeps as extension data.
+pub(crate) fn severity_unreadable(record: &Record) -> bool {
+    database_specific_unreadable(record)
+}
+
 /// Binding rule 4 for deliveries (design section 6.2): whether anything Guard
 /// Dog needs from the record could not be read as reviewed: record-wide
 /// uncertainty, unreadable curation, any structural fault in a corpus record's

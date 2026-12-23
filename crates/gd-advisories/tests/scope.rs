@@ -2870,6 +2870,8 @@ fn outcome_types_derive_no_constructors() {
         "Verdict",
         "SubjectVerdict",
         "PairVerdict",
+        "SeverityLevel",
+        "SeverityCall",
     ];
     for (path, text) in sources() {
         for ty in types {
