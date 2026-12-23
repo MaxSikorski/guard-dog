@@ -1,0 +1,46 @@
+Guard Dog coin check: which coins in your list have a public key people can already see
+
+Coins in the list: 8
+  Key visible: 3
+  Key not seen through this script: 4
+  Unknown: 0
+  No key in the script: 1
+
+Key visible: 3
+  These types show the key as soon as a coin arrives:
+    Taproot (bc1p addresses): 1
+  Your wallet recorded an earlier spend from the same address. A spend shows the key, or a script
+  that nearly always holds it:
+    Script or wrapped SegWit (addresses starting with 3): 1
+    Native SegWit, single key (short bc1q addresses): 1
+
+Key not seen through this script: 4
+  You said this wallet's history is complete, and it has no record of a spend from these addresses.
+  This covers the coin's own script only, the lock behind its address. The same key may be visible
+  in another way (see the list below).
+    Legacy (addresses starting with 1): 1
+    Native SegWit, single key (short bc1q addresses): 2
+    Native SegWit script, such as multisig (long bc1q addresses): 1
+
+No key in the script: 1
+  These are anchor outputs. They have no key, and anyone can spend them.
+
+What a visible key means
+  A public key is the half of a key pair that others can see. It does not show your seed or your
+  private key. It matters if someone finds a way to work out a private key from a public one.
+
+Address beginnings above are for Bitcoin's main network. Test networks use different ones.
+
+This check can't see:
+  - the same key used through another address type
+  - an extended public key (xpub) or descriptor you shared with an app, a website or a person
+  - the keys of announced Lightning channels, or coins held by LND, Core Lightning or other software
+  - spends your wallet never recorded
+  - coins missing from the list. Locked coins and coins being spent are never in it. Unconfirmed
+    coins and new mining rewards are missing unless you asked for them (guard-dog coins --help has
+    the command that asks). Every other wallet needs its own list.
+  - whether the list is complete. A short or empty list doesn't mean there are no other coins.
+Guard Dog used no network for this check, saved nothing and printed only counts.
+
+No known issues is not the same as secure.
+Guard Dog never tells you to move coins, never sends a link and never asks for a seed.

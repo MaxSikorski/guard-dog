@@ -1,0 +1,16 @@
+How to use it: put your wallet's name in place of WALLET and run this on your node.
+
+  bitcoin-cli -rpcwallet=WALLET listunspent 0 9999999 '[]' true '{"include_immature_coinbase":true}' | guard-dog coins
+
+Pipe the list straight in. It holds your addresses and your wallet's public keys, so don't save it
+to a file and don't paste it into a website or a chat. Guard Dog reads it, prints counts and keeps
+nothing. It needs no wallet login and uses no network.
+
+Add --history-complete at the end only if all four are true for this wallet:
+    1. Reuse tracking (avoid_reuse) was switched on first.
+    2. After that, a full rescan (rescanblockchain, from block 0 to the newest block) finished
+       without an error.
+    3. Since that rescan started, no address, key or descriptor has been imported, and the wallet
+       has not been restored from a backup.
+    4. Reuse tracking has stayed on ever since.
+If you're not sure, leave it off. Coins Guard Dog can't tell about are counted as unknown.
