@@ -153,6 +153,33 @@ fn a_missing_or_symlinked_state_dir_is_refused() {
 }
 
 #[test]
+fn the_fingerprint_is_public_and_matches_the_vectors() {
+    // Independent vectors, starting with the key from BIP-340 test vector 0.
+    for (index, (secret, public, fingerprint)) in [
+        (
+            "0000000000000000000000000000000000000000000000000000000000000003",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+            "5d7c2467b25529cccc485b249d98ecdff887fad8476ed0d30f4e67fbbc896aae",
+        ),
+        (
+            "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+            "505f234a81fe3af88625ebda259dbaec44c72b181e2f64735f8b8ec8d7cf7377",
+            "a1ad400e6948bee3bf50b6a7416909a853c91b1c73c1a153f748eeef190c7f52",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let keys = keys_from_secret_hex(secret).unwrap_or_else(|_| panic!("case {index}"));
+        assert!(keys.public_hex().as_deref() == Ok(public), "case {index}");
+        assert!(
+            keys.fingerprint_hex().as_deref() == Ok(fingerprint),
+            "case {index}"
+        );
+    }
+}
+
+#[test]
 fn nothing_secret_reaches_debug_or_error_text() {
     let secret = "1f".repeat(32);
     let keys = keys_from_secret_hex(&secret).unwrap();
@@ -160,6 +187,10 @@ fn nothing_secret_reaches_debug_or_error_text() {
     assert!(shown.contains("<redacted>"));
     assert!(!shown.contains(&secret));
     assert!(!shown.contains(&keys.public_hex().unwrap()));
+    assert!(
+        keys.fingerprint_hex().is_ok_and(|fp| !shown.contains(&fp)),
+        "case 0"
+    );
     // Error values for a bad key never echo the text they were given.
     let err = keys_from_secret_hex(&"zz".repeat(32)).unwrap_err();
     let text = format!("{err} {err:?}");
