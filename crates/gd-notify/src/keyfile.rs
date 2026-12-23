@@ -757,6 +757,9 @@ fn check_new_link(
     Err(refuse(DIR_CHANGED_INSTALL))
 }
 
+#[allow(dead_code)] // PQ06a stage 2 removes this
+pub(crate) mod format;
+
 #[cfg(target_os = "linux")]
 mod linux;
 
