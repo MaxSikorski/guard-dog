@@ -139,7 +139,24 @@ fn the_scam_line_is_the_reviewed_sentence() {
     }
 }
 
-const SCAM_LINE_PAGES: &[(&str, &str)] = &[("README.md", "## What it will never do")];
+const SCAM_LINE_PAGES: &[(&str, &str, &str, &str)] = &[
+    (
+        "README.md",
+        "## What it will never do",
+        " Every alert and every scan report carries that sentence. If a message that claims to come from Guard Dog does any of those three things, treat it as a scam.",
+        "",
+    ),
+    (
+        "INSTALL-WITH-AI.md",
+        "## Rules for any agent helping with Guard Dog (now and later)",
+        "",
+        concat!(
+            "\n\n",
+            "- An exchange or service moving its own coins needs nothing from the person.\n",
+            "- A hardware-wallet fix comes only through the vendor's own app, which the person finds themselves.\n",
+        ),
+    ),
+];
 
 // This page uses plain paragraphs. Reject comments and code fences around
 // the snapshot, including ones opened before the section heading.
@@ -179,7 +196,7 @@ fn has_warning(page: &str, heading: &str, paragraph: &str) -> bool {
 fn the_public_pages_carry_the_scam_line() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let bold = format!("**{SCAM_LINE}**");
-    for &(file, heading) in SCAM_LINE_PAGES {
+    for &(file, heading, rest, following) in SCAM_LINE_PAGES {
         let page =
             fs::read_to_string(root.join(file)).unwrap_or_else(|_| panic!("cannot read {file}"));
         assert!(
@@ -190,12 +207,14 @@ fn the_public_pages_carry_the_scam_line() {
             page.matches(SCAM_LINE).count() == 1,
             "wrong warning count in {file}"
         );
-        let paragraph = format!(
-            "{bold} Every alert and every scan report carries that sentence. If a message that claims to come from Guard Dog does any of those three things, treat it as a scam."
-        );
+        let paragraph = format!("{bold}{rest}");
         assert!(
             has_warning(&page, heading, &paragraph),
             "missing warning in {file}"
+        );
+        assert!(
+            page.contains(&format!("{paragraph}{following}")),
+            "wrong text after warning in {file}"
         );
         for (case, (open, close)) in [("<!--", "-->"), ("```", "```"), ("~~~", "~~~")]
             .into_iter()
@@ -204,7 +223,7 @@ fn the_public_pages_carry_the_scam_line() {
             let hidden = page.replace(&paragraph, &format!("{open}\n\n{paragraph}\n\n{close}"));
             assert!(
                 !has_warning(&hidden, heading, &paragraph),
-                "hidden warning case {case}"
+                "hidden warning case {case} in {file}"
             );
         }
     }
