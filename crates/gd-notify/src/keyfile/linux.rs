@@ -2,10 +2,10 @@ use super::format;
 use super::{
     ABOVE_UNREADABLE, DIR_CHANGED_INSTALL, KEY_FILE_NAME, KEY_OTHER_FS, Mount, OLD_KERNEL,
     STATE_MISSING, STATE_MODE, SYMLINK_ON_PATH, SysView, TEMP_PREFIX, TEMP_SUFFIX_BYTES,
-    ancestor_crossing_allowed, check_new_link, check_passed_dir, check_path_text,
-    check_state_dir_meta, check_state_mount, crossing_allowed, fs_magic, is_stale, is_temp_name,
-    landed_on, owners_match, parse_mountinfo, proc_fs_may_be_crossed, refuse, segments,
-    should_upgrade,
+    all_digits, ancestor_crossing_allowed, can_replace_legacy, check_new_link, check_passed_dir,
+    check_path_text, check_state_dir_meta, check_state_mount, crossing_allowed, deleted_temporary,
+    fs_magic, full_process_view, is_stale, is_temp_name, landed_on, owners_match, parse_mountinfo,
+    proc_field, proc_fs_may_be_crossed, refuse, segments, should_upgrade, writes_inode,
 };
 use crate::encoding::hex_encode;
 use crate::{Entropy, Keys, NotifyError};
@@ -18,7 +18,7 @@ use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -659,12 +659,197 @@ enum Upgrade {
     FileChanged,
 }
 
+// An old creator holds its O_WRONLY descriptor from before linkat until
+// after the last possible unlink. Once this particular inode is installed,
+// no other Guard Dog can start creating it. Its number is pinned by Loaded.
+// A second old loader can erase the temporary name, but not this descriptor.
+fn legacy_writer(dir: &StateDir, loaded: &Loaded, uid: u32) -> Option<bool> {
+    let proc = open_proc().ok()?;
+    let mount = seen(proc.as_fd()).ok()?.mnt_id;
+    let table = read_mount_table(proc.as_fd()).ok()?;
+    let root = table
+        .iter()
+        .find(|m| m.id == mount && m.fstype == b"proc")?;
+    let me = openat2(
+        &proc,
+        "self",
+        PROC_DIR,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+    )
+    .ok()?;
+    let namespace = |name: &str| {
+        let fd = open_name(me.as_fd(), OsStr::new(name), WALK).ok()?;
+        Some(readlinkat(fd, "", Vec::new()).ok()?.into_bytes())
+    };
+    if !full_process_view(
+        &namespace("ns/pid")?,
+        &namespace("ns/user")?,
+        &root.super_opts,
+    ) {
+        return None;
+    }
+
+    // Bound the work on a busy host. Only kernel-generated numeric IDs
+    // are used, never a descriptor's target path or a process name.
+    let mut remaining = 65_536usize;
+    if local_installer(me.as_fd(), dir, &mut remaining).ok()? {
+        return Some(true);
+    }
+
+    let mut found_self = false;
+    let result = any_proc_entry(proc.as_fd(), ".", &mut remaining, |pid, remaining| {
+        if pid == std::process::id() {
+            found_self = true;
+            return Ok(false);
+        }
+        let task = openat2(&proc, pid.to_string(), PROC_DIR, Mode::empty(), WALK)?;
+        peer_writer(task.as_fd(), uid, loaded.file.ino, remaining)
+    })
+    .ok()?;
+    (result || found_self).then_some(result)
+}
+
+fn local_installer(
+    me: BorrowedFd<'_>,
+    dir: &StateDir,
+    remaining: &mut usize,
+) -> Result<bool, Errno> {
+    // A non-dumpable process may lack access even to its own fdinfo.
+    // Its fd links are accessible to the process itself. Never follow one.
+    let local = openat2(me, "fd", PROC_DIR, Mode::empty(), WALK)?;
+    let folder = readlinkat(&local, dir.fd.as_raw_fd().to_string(), Vec::new())?;
+    any_proc_entry(local.as_fd(), ".", remaining, |number, _| {
+        let name = number.to_string();
+        let link = open_name(local.as_fd(), OsStr::new(&name), WALK)?;
+        let s = statx(
+            &link,
+            "",
+            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+            STAT_MASK,
+        )?;
+        if !StatxFlags::from_bits_retain(s.stx_mask).contains(StatxFlags::MODE) {
+            return Err(Errno::INVAL);
+        }
+        if s.stx_mode & 0o200 == 0 {
+            return Ok(false);
+        }
+        let target = readlinkat(link, "", Vec::new())?;
+        Ok(deleted_temporary(folder.to_bytes(), target.to_bytes()))
+    })
+}
+
+fn peer_writer(
+    task: BorrowedFd<'_>,
+    uid: u32,
+    inode: u64,
+    remaining: &mut usize,
+) -> Result<bool, Errno> {
+    // A thread can have its own descriptor table.
+    any_proc_entry(task, "task", remaining, |tid, remaining| {
+        let thread = openat2(task, format!("task/{tid}"), PROC_DIR, Mode::empty(), WALK)?;
+        let mut status = Zeroizing::new([0u8; 512]);
+        let header = proc_header(thread.as_fd(), "status", status.as_mut_slice())?;
+        let owner = proc_field(header, b"Uid:")
+            .and_then(|ids| ids.split_ascii_whitespace().nth(1))
+            .and_then(|id| id.parse::<u32>().ok())
+            .ok_or(Errno::INVAL)?;
+        if owner != uid {
+            return Ok(false);
+        }
+        // An older Guard Dog normally forbids inspection. Permission
+        // denied, missing fields and other incomplete evidence all defer.
+        any_proc_entry(thread.as_fd(), "fdinfo", remaining, |number, _| {
+            let mut info = Zeroizing::new([0u8; 128]);
+            let name = format!("fdinfo/{number}");
+            let header = proc_header(thread.as_fd(), &name, info.as_mut_slice())?;
+            writes_inode(header, inode).ok_or(Errno::INVAL)
+        })
+    })
+}
+
+fn proc_header<'a>(dir: BorrowedFd<'_>, name: &str, buf: &'a mut [u8]) -> Result<&'a [u8], Errno> {
+    let fd = openat2(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )?;
+    let n = rustix::io::read(fd, &mut *buf)?;
+    buf.get(..n).ok_or(Errno::INVAL)
+}
+
+fn any_proc_entry(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    remaining: &mut usize,
+    mut check: impl FnMut(u32, &mut usize) -> Result<bool, Errno>,
+) -> Result<bool, Errno> {
+    let fd = openat2(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        WALK,
+    )?;
+    for entry in Dir::read_from(&fd)? {
+        let entry = entry?;
+        let id = entry.file_name().to_bytes();
+        if !all_digits(id) {
+            continue;
+        }
+        *remaining = remaining.checked_sub(1).ok_or(Errno::OVERFLOW)?;
+        let number = std::str::from_utf8(id)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or(Errno::INVAL)?;
+        match check(number, remaining) {
+            // A process that exited or a descriptor that closed can no
+            // longer belong to an installer paused before its check.
+            Ok(false) => {}
+            Err(Errno::NOENT | Errno::SRCH) => {
+                // A missing child (such as fdinfo) of a *live* task
+                // instead means we couldn't inspect it.
+                if !matches!(
+                    entry.file_type(),
+                    rustix::fs::FileType::RegularFile | rustix::fs::FileType::Symlink
+                ) && !matches!(
+                    open_name(fd.as_fd(), OsStr::new(&number.to_string()), WALK),
+                    Err(Errno::NOENT | Errno::SRCH)
+                ) {
+                    return Err(Errno::INVAL);
+                }
+            }
+            Ok(true) => return Ok(true),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
 fn upgrade_v1(
     dir: &StateDir,
     loaded: &Loaded,
     euid: u32,
     entropy: &mut dyn Entropy,
 ) -> Result<Upgrade, NotifyError> {
+    let still_installed = || {
+        matches!(
+            probe_key(dir),
+            Ok(Some(s)) if s.mode & S_IFMT == S_IFREG
+                && (s.mnt_id, s.ino) == (loaded.file.mnt_id, loaded.file.ino)
+                && should_upgrade(loaded.legacy, s.links)
+        )
+    };
+    let writer = legacy_writer(dir, loaded, euid);
+    if !can_replace_legacy(loaded.legacy, loaded.file.links, writer) {
+        return Ok(if still_installed() {
+            Upgrade::NotWritten
+        } else {
+            Upgrade::FileChanged
+        });
+    }
     // Version 1 has no creation time. Zero makes concurrent upgrades identical.
     let Ok(text) = loaded.keys.upgraded_key_file_text(&loaded.original) else {
         return Ok(Upgrade::NotWritten);
@@ -674,12 +859,7 @@ fn upgrade_v1(
     else {
         return Ok(Upgrade::NotWritten);
     };
-    if !matches!(
-        probe_key(dir),
-        Ok(Some(s)) if s.mode & S_IFMT == S_IFREG
-            && (s.mnt_id, s.ino) == (loaded.file.mnt_id, loaded.file.ino)
-            && should_upgrade(loaded.legacy, s.links)
-    ) {
+    if !still_installed() {
         let _ = unlinkat(&dir.fd, &temporary, AtFlags::empty());
         return Ok(Upgrade::FileChanged);
     }
@@ -1270,6 +1450,81 @@ mod tests {
             assert_only_key(&path, V2_1F_0, i);
             fs::remove_dir_all(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_cleanup_cannot_hide_a_creator_still_checking_its_key() {
+        let path = temp_dir("v1-cleanup-during-install");
+        let dir = state(&path, euid()).unwrap();
+        let old = Zeroizing::new(format!("{SECRET_1F}\n"));
+        let (name, writer, temp) = create_temporary(
+            &dir,
+            || Ok(format!("{TEMP_PREFIX}0123456789abcdef")),
+            old.as_bytes(),
+        )
+        .unwrap();
+        writer.set_modified(UNIX_EPOCH).unwrap();
+        linkat(&dir.fd, &name, &dir.fd, KEY_FILE_NAME, AtFlags::empty()).unwrap();
+
+        // A second old loader cleans before reading. The first still has
+        // its writable descriptor and has yet to check the installed inode.
+        remove_stale_temporaries(&dir);
+        assert!(writer.metadata().unwrap().nlink() == 1, "case 0");
+        assert!(
+            read_key(&dir, euid()).unwrap().public_hex().as_deref() == Ok(PUBLIC_1F),
+            "case 0"
+        );
+        let mut entropy = Counter { seed: 9, calls: 0 };
+        for i in 0..2 {
+            let key = load_at_fixed_time(&path, &mut entropy);
+            assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case {i}");
+        }
+
+        // Resume the old creator, including its unlink on mismatch.
+        let installed = probe_key(&dir).unwrap().unwrap();
+        if check_new_link(
+            (dir.mnt_id, dir.dev),
+            temp.ino,
+            (installed.mnt_id, installed.dev, installed.ino),
+        )
+        .is_err()
+        {
+            fs::remove_file(path.join(KEY_FILE_NAME)).unwrap();
+        }
+        assert!(
+            unlinkat(&dir.fd, &name, AtFlags::empty()) == Err(Errno::NOENT),
+            "case 2"
+        );
+        assert!(verify_installed(&dir, &temp).is_ok(), "case 2");
+        assert!(entropy.calls == 0, "case 2");
+        drop(writer);
+        assert_only_key(&path, &old, 2);
+        let key = load_at_fixed_time(&path, &mut entropy);
+        assert!(key.public_hex().as_deref() == Ok(PUBLIC_1F), "case 3");
+        assert_only_key(&path, V2_1F_0, 3);
+        fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_writer_or_an_incomplete_descriptor_table_defers_the_upgrade() {
+        let path = temp_dir("v1-writer-view");
+        let dir = state(&path, euid()).unwrap();
+        let thread = path.join("task/42");
+        let table = thread.join("fdinfo");
+        fs::create_dir_all(&table).unwrap();
+        fs::write(thread.join("status"), b"Uid:\t7\t7\t7\t7\n").unwrap();
+        let info = table.join("3");
+        fs::write(&info, b"flags:\t02100001\nino:\t123\n").unwrap();
+        let check = |mut limit| peer_writer(dir.fd.as_fd(), 7, 123, &mut limit);
+        assert!(check(2) == Ok(true), "case 0");
+        assert!(check(1).is_err(), "case 1");
+        fs::write(&info, b"flags:\t0100000\nino:\t123\n").unwrap();
+        assert!(check(2) == Ok(false), "case 2");
+        fs::write(&info, b"flags:\t02100001\n").unwrap();
+        assert!(check(2).is_err(), "case 3");
+        fs::remove_dir_all(&table).unwrap();
+        assert!(check(2).is_err(), "case 4");
+        fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
