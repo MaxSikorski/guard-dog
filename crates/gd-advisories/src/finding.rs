@@ -135,6 +135,9 @@ impl Finding {
 
     /// Fix advice for the named product. On repeated records, every active
     /// copy must support the same visible advice for this subject.
+    /// `NoneNamed` can also mean a named fix is withheld because copies
+    /// disagree, a copy is damaged or the question concerns a component.
+    /// Never use it to claim that no fix exists.
     pub fn fix(&self) -> &FixAdvice {
         &self.fix
     }
