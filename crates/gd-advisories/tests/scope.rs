@@ -2827,6 +2827,9 @@ fn public_fns_take_no_decision() {
         "Finding",
         "MatchReport",
         "Delivery",
+        "Withdrawal",
+        "RefusedRecord",
+        "SeverityLevel",
         "SeverityCall",
         "FixAdvice",
     ];
@@ -2870,6 +2873,11 @@ fn outcome_types_derive_no_constructors() {
         "Verdict",
         "SubjectVerdict",
         "PairVerdict",
+        "Finding",
+        "MatchReport",
+        "Delivery",
+        "Withdrawal",
+        "RefusedRecord",
         "SeverityLevel",
         "SeverityCall",
     ];
